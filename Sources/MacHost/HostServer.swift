@@ -413,7 +413,12 @@ final class HostServer {
             try await pipeline.start()
         } catch {
             hostLog.error("Capture start failed: \(error.localizedDescription, privacy: .public)")
-            if self.pipeline === pipeline { endSession() }
+            if self.pipeline === pipeline {
+                let reason = CGPreflightScreenCaptureAccess() ? "Capture failed" : "Screen Recording required"
+                session?.send(.bye(reason: reason))
+                try? await Task.sleep(for: .milliseconds(100))
+                endSession()
+            }
             return
         }
         guard self.pipeline === pipeline else { return }
