@@ -20,6 +20,10 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private let encoder: VTCompressionSession
     private let captureQueue = DispatchQueue(label: "com.neosei.host.capture", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "com.neosei.host.audio", qos: .userInteractive)
+    /// Consecutive near-silent audio frames, confined to `audioQueue`.
+    private var silentFrames = 0
+    private static let silencePeak = 12
+    private static let silenceHoldFrames = 12_000 // 250 ms at 48 kHz
 
     private let lock = NSLock()
     private var stream: SCStream?
@@ -64,6 +68,7 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.showsCursor = true
         config.queueDepth = 3
+        config.colorSpaceName = CGColorSpace.displayP3
         config.capturesAudio = true
         config.sampleRate = 48_000
         config.channelCount = 2
@@ -200,13 +205,17 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     private func handleAudio(_ sampleBuffer: CMSampleBuffer) {
-        guard !lock.withLock({ stopped }), let pcm = Self.interleavedStereoInt16(sampleBuffer) else { return }
+        guard !lock.withLock({ stopped }), let (pcm, frames, peak) = Self.interleavedStereoInt16(sampleBuffer) else { return }
+        // Skip sustained silence entirely; the first audible buffer is sent as-is, so resumption clips nothing.
+        silentFrames = peak < Self.silencePeak ? silentFrames + frames : 0
+        guard silentFrames <= Self.silenceHoldFrames else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         sender.sendFrame(payload: pcm, kind: .audio, flags: [], timestampUs: UInt64(max(0, CMTimeGetSeconds(pts)) * 1_000_000))
     }
 
-    /// Converts SCK's 48 kHz PCM (Float32 or Int16, interleaved or planar) to the wire's interleaved stereo Int16 LE.
-    private static func interleavedStereoInt16(_ sampleBuffer: CMSampleBuffer) -> Data? {
+    /// Converts SCK's 48 kHz PCM (Float32 or Int16, interleaved or planar) to the wire's interleaved stereo Int16 LE,
+    /// also reporting the frame count and peak absolute sample.
+    private static func interleavedStereoInt16(_ sampleBuffer: CMSampleBuffer) -> (pcm: Data, frames: Int, peak: Int)? {
         guard let format = CMSampleBufferGetFormatDescription(sampleBuffer),
               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
               asbd.mFormatID == kAudioFormatLinearPCM, asbd.mSampleRate == 48_000
@@ -241,6 +250,7 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         else { return nil }
 
         var pcm = Data(count: frames * 4)
+        var peak = 0
         pcm.withUnsafeMutableBytes { raw in
             let out = raw.bindMemory(to: Int16.self)
             for frame in 0..<frames {
@@ -255,11 +265,12 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                     } else {
                         sample = data.assumingMemoryBound(to: Int16.self)[index]
                     }
+                    peak = max(peak, abs(Int(sample)))
                     out[frame * 2 + outChannel] = sample.littleEndian
                 }
             }
         }
-        return pcm
+        return (pcm, frames, peak)
     }
 
     // MARK: - Encode & Send
@@ -369,6 +380,9 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_P3_D65)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: refreshRate))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2))
         VTCompressionSessionPrepareToEncodeFrames(session)
