@@ -233,6 +233,7 @@ public final class ControlServer: @unchecked Sendable {
     ) throws {
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
+        params.includePeerToPeer = true
         if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
             tcp.noDelay = true
         }
@@ -277,6 +278,7 @@ public enum ControlClient {
 
     public static func connect(endpoint: NWEndpoint) -> ControlSession {
         let params = NWParameters.tcp
+        params.includePeerToPeer = true
         if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
             tcp.noDelay = true
         }
@@ -321,6 +323,7 @@ public final class MediaStreamServer: MediaFrameSink, @unchecked Sendable {
         self.onFrameDropped = onFrameDropped
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
+        params.includePeerToPeer = true
         params.serviceClass = .interactiveVideo
         if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
             tcp.noDelay = true
@@ -418,6 +421,7 @@ public final class MediaStreamClient: @unchecked Sendable {
     public init(host: String, port: UInt16 = NeoseiProtocol.defaultMediaPort, cipher: SessionCipher? = nil) {
         self.cipher = cipher
         let params = NWParameters.tcp
+        params.includePeerToPeer = true
         params.serviceClass = .interactiveVideo
         if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
             tcp.noDelay = true

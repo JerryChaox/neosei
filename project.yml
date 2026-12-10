@@ -27,6 +27,13 @@ targets:
       - path: Sources/AppleClient
       - path: Sources/MacHost
       - path: Resources/Assets.xcassets
+    info:
+      path: Resources/Info-macOS.plist
+      properties:
+        NSScreenCaptureUsageDescription: "Stream virtual display to your devices."
+        NSLocalNetworkUsageDescription: "Discover and connect to nearby Neosei devices."
+        NSBonjourServices:
+          - _neosei._tcp
     dependencies:
       - package: NeoseiKit
         product: SharedCore
@@ -39,10 +46,6 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.jerrychaox.neosei
         PRODUCT_NAME: Neosei
         ENABLE_APP_SANDBOX: NO
-        INFOPLIST_KEY_NSScreenCaptureUsageDescription: "Stream virtual display to your devices."
-        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Discover and connect to nearby Neosei devices."
-        INFOPLIST_KEY_NSBonjourServices:
-          - _neosei._tcp
 
   Neosei_iOS:
     type: application
@@ -50,6 +53,25 @@ targets:
     sources:
       - path: Sources/AppleClient
       - path: Resources/Assets.xcassets
+    info:
+      path: Resources/Info-iOS.plist
+      properties:
+        NSLocalNetworkUsageDescription: "Discover and connect to your Macs."
+        NSBonjourServices:
+          - _neosei._tcp
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+        UILaunchScreen: {}
+        UIStatusBarHidden: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
     dependencies:
       - package: NeoseiKit
         product: SharedCore
@@ -59,11 +81,3 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.jerrychaox.neosei
         PRODUCT_NAME: Neosei
-        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Discover and connect to your Macs."
-        INFOPLIST_KEY_NSBonjourServices:
-          - _neosei._tcp
-        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
-        INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        INFOPLIST_KEY_UIStatusBarHidden: YES
-        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
-        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
