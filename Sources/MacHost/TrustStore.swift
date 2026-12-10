@@ -9,6 +9,9 @@ final class TrustStore {
     @ObservationIgnored let autoTrustToken: Data
     private(set) var trustedClients: [TrustedClient]
     private(set) var pairingCode = ""
+    var trustSameTailscaleAccount: Bool {
+        didSet { UserDefaults.standard.set(trustSameTailscaleAccount, forKey: Self.tailscaleTrustKey) }
+    }
 
     /// A 6-digit code falls to brute force in minutes without a cap on wrong guesses.
     private static let maxFailedAttempts = 5
@@ -16,12 +19,18 @@ final class TrustStore {
     @ObservationIgnored private var failedAttempts: [Date] = []
 
     private static let defaultsKey = "trustedClients"
+    private static let tailscaleTrustKey = "trustSameTailscaleAccount"
     private static let codeFile = URL.applicationSupportDirectory.appending(path: "Neosei/pairing-code.txt")
 
     init() {
         autoTrustToken = DeviceIdentity.hostAutoTrustToken(for: identity.deviceID)
         trustedClients = UserDefaults.standard.data(forKey: Self.defaultsKey)
             .flatMap { try? JSONDecoder().decode([TrustedClient].self, from: $0) } ?? []
+        if UserDefaults.standard.object(forKey: Self.tailscaleTrustKey) == nil {
+            trustSameTailscaleAccount = true
+        } else {
+            trustSameTailscaleAccount = UserDefaults.standard.bool(forKey: Self.tailscaleTrustKey)
+        }
         rotatePairingCode()
     }
 

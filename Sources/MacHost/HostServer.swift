@@ -226,9 +226,11 @@ final class HostServer {
         let client = TrustedClient(id: clientID, name: clientName, publicKeyData: publicKey)
         if trust.isTrusted(clientID: clientID, publicKey: publicKey) {
             hostLog.info("Trusted client \(clientName, privacy: .public) authenticated")
+            completeAuthentication(pending, clientID: clientID, sharedSecret: sharedSecret)
         } else if let proof, DeviceIdentity.verifyAutoTrustProof(proof, token: trust.autoTrustToken, nonce: pending.nonce) {
             trust.trust(client)
             hostLog.info("Auto-trusted iCloud client \(clientName, privacy: .public)")
+            completeAuthentication(pending, clientID: clientID, sharedSecret: sharedSecret)
         } else if let code = code?.filter(\.isNumber), !code.isEmpty {
             guard trust.redeemPairingCode(code) else {
                 // Stay open so the user can retype the code against the same challenge.
@@ -237,11 +239,27 @@ final class HostServer {
             }
             trust.trust(client)
             hostLog.info("Paired client \(clientName, privacy: .public) with code")
+            completeAuthentication(pending, clientID: clientID, sharedSecret: sharedSecret)
+        } else if trust.trustSameTailscaleAccount, let remoteHost = source.remoteHostString, TailscaleTrust.isTailscaleIP(remoteHost) {
+            let connID = ObjectIdentifier(source)
+            Task { [weak self] in
+                let sameAccount = await TailscaleTrust.isSameAccountPeer(remoteHost)
+                guard let self, self.pendingConnections[connID] === pending, !pending.authenticated else { return }
+                if sameAccount {
+                    self.trust.trust(client)
+                    hostLog.info("Auto-trusted same-account Tailscale client \(clientName, privacy: .public) (\(remoteHost, privacy: .public))")
+                    self.completeAuthentication(pending, clientID: clientID, sharedSecret: sharedSecret)
+                } else {
+                    self.reject(pending, reason: "pairing_required")
+                }
+            }
         } else {
             reject(pending, reason: "pairing_required")
-            return
         }
+    }
 
+    private func completeAuthentication(_ pending: PendingConnection, clientID: String, sharedSecret: SharedSecret) {
+        let source = pending.session
         let (controlCipher, mediaCipher) = SessionCipher.derivePair(sharedSecret: sharedSecret, nonce: pending.nonce, isHost: true)
         // Decrypt from here on before the client can possibly answer; only the result itself goes out in plaintext.
         source.enableEncryption(tx: nil, rx: controlCipher)

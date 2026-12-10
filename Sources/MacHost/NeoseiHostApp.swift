@@ -50,6 +50,13 @@ struct HostPopover: View {
             permissionRow("Screen", systemImage: "rectangle.dashed", granted: permissions.screen, action: permissions.requestScreen)
             permissionRow("Control", systemImage: "cursorarrow", granted: permissions.accessibility, action: permissions.requestAccessibility)
 
+            Toggle("Trust Tailscale", isOn: Binding(
+                get: { host.trust.trustSameTailscaleAccount },
+                set: { host.trust.trustSameTailscaleAccount = $0 }
+            ))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+
             Toggle("Launch at Login", isOn: Binding(get: { launchAtLogin }, set: setLaunchAtLogin))
                 .toggleStyle(.switch)
                 .controlSize(.mini)
