@@ -1,0 +1,282 @@
+import Foundation
+import Network
+import Observation
+import SharedCore
+import TransportKit
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
+
+enum MacTarget: Hashable, Sendable {
+    case address(host: String, port: UInt16)
+    case service(NWEndpoint)
+}
+
+@MainActor
+@Observable
+final class ClientSession {
+    enum ConnectionState: Equatable {
+        case idle
+        case connecting
+        case streaming(hostName: String)
+        case failed(String)
+        case closed
+    }
+
+    private(set) var connectionState: ConnectionState = .idle
+    private(set) var fps = 0
+    private(set) var rttMs: Int?
+    private(set) var activeDisplay: DisplaySpec?
+    /// Sticky modifiers from the on-screen modifier row, applied to the next key or character.
+    var latchedModifiers: KeyModifiers = []
+
+    @ObservationIgnored let decoder = VideoStreamDecoder()
+    @ObservationIgnored private let target: MacTarget
+    @ObservationIgnored private var receiver: MediaUDPReceiver?
+    @ObservationIgnored private var control: ControlSession?
+    @ObservationIgnored private var mediaPort: UInt16?
+    @ObservationIgnored private var controlReady = false
+    @ObservationIgnored private var helloSent = false
+    @ObservationIgnored private var requestedSpec: DisplaySpec?
+    @ObservationIgnored private var resizeTask: Task<Void, Never>?
+    @ObservationIgnored private var telemetryTask: Task<Void, Never>?
+    @ObservationIgnored private var pingNonce: UInt64 = 0
+
+    init(target: MacTarget) {
+        self.target = target
+        decoder.onRequestIDR = { [weak self] in
+            Task { @MainActor in self?.requestIDR() }
+        }
+    }
+
+    // MARK: Lifecycle
+
+    func connect() {
+        guard connectionState == .idle || connectionState == .closed || isFailed else { return }
+        teardown()
+        decoder.resync()
+        connectionState = .connecting
+
+        let receiver = MediaUDPReceiver()
+        self.receiver = receiver
+        do {
+            try receiver.start(
+                port: 0,
+                onReady: { [weak self] port in
+                    Task { @MainActor in self?.mediaReceiverReady(port: port) }
+                },
+                onFrame: { [decoder] frame in decoder.ingest(frame) }
+            )
+        } catch {
+            fail(error.localizedDescription)
+        }
+    }
+
+    func disconnect() {
+        control?.send(.bye(reason: "client disconnect"))
+        teardown()
+        connectionState = .closed
+    }
+
+    func requestIDR() {
+        control?.send(.requestIDR)
+    }
+
+    func resumeFromBackground() {
+        decoder.resync()
+    }
+
+    // MARK: Viewport
+
+    /// The first metrics are applied immediately; later changes are debounced (rotation, window resize).
+    func updateViewport(_ metrics: ViewportMetrics) {
+        let spec = Self.displaySpec(for: metrics)
+        resizeTask?.cancel()
+        guard requestedSpec != nil else {
+            requestedSpec = spec
+            sendHelloIfReady()
+            return
+        }
+        resizeTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled, let self, spec != self.requestedSpec else { return }
+            self.requestedSpec = spec
+            if self.helloSent { self.control?.send(.displayResize(spec)) }
+        }
+    }
+
+    static func displaySpec(for metrics: ViewportMetrics) -> DisplaySpec {
+        func even(_ value: CGFloat) -> Int { max(2, Int((value / 2).rounded()) * 2) }
+        return DisplaySpec(
+            pixelWidth: even(metrics.pointSize.width * metrics.scale),
+            pixelHeight: even(metrics.pointSize.height * metrics.scale),
+            scale: Double(metrics.scale),
+            refreshRate: metrics.maximumFramesPerSecond >= 120 ? 120 : 60
+        )
+    }
+
+    // MARK: Input
+
+    func sendInput(_ event: InputEvent) {
+        guard helloSent else { return }
+        control?.send(.input(event))
+    }
+
+    func sendKey(_ keyCode: UInt16, modifiers: KeyModifiers = []) {
+        let mods = modifiers.union(latchedModifiers)
+        latchedModifiers = []
+        sendInput(.key(keyCode: keyCode, isDown: true, modifiers: mods))
+        sendInput(.key(keyCode: keyCode, isDown: false, modifiers: mods))
+    }
+
+    /// Software-keyboard text; with latched modifiers a mappable character becomes a shortcut (⌘C).
+    func sendText(_ text: String) {
+        if !latchedModifiers.isEmpty, text.count == 1,
+           let char = text.lowercased().first, let keyCode = MacKeyCode.forCharacter[char] {
+            sendKey(keyCode)
+        } else if text == "\n" {
+            sendKey(MacKeyCode.returnKey)
+        } else {
+            sendInput(.text(text))
+        }
+    }
+
+    // MARK: Control channel
+
+    private var isFailed: Bool {
+        if case .failed = connectionState { return true }
+        return false
+    }
+
+    private func mediaReceiverReady(port: UInt16) {
+        guard connectionState == .connecting, control == nil else { return }
+        mediaPort = port
+
+        let session: ControlSession
+        switch target {
+        case let .address(host, controlPort):
+            session = ControlClient.connect(host: host, port: controlPort)
+        case let .service(endpoint):
+            session = ControlClient.connect(endpoint: endpoint)
+        }
+        control = session
+        let sessionID = ObjectIdentifier(session)
+        session.start(
+            onReady: { [weak self] in
+                Task { @MainActor in
+                    self?.controlReady = true
+                    self?.sendHelloIfReady()
+                }
+            },
+            onMessage: { [weak self] message in
+                Task { @MainActor in self?.handle(message) }
+            },
+            onClose: { [weak self] error in
+                let reason = error?.localizedDescription
+                Task { @MainActor in self?.controlClosed(sessionID, reason: reason) }
+            }
+        )
+    }
+
+    private func sendHelloIfReady() {
+        guard controlReady, !helloSent, let control, let mediaPort, let spec = requestedSpec else { return }
+        helloSent = true
+        control.send(.hello(
+            protocolVersion: NeoseiProtocol.version,
+            clientName: Self.clientName,
+            display: spec,
+            mediaUDPPort: mediaPort
+        ))
+        startTelemetry()
+    }
+
+    private func handle(_ message: ControlMessage) {
+        switch message {
+        case let .welcome(version, hostName, display, _):
+            guard version == NeoseiProtocol.version else {
+                fail("Protocol v\(version)")
+                return
+            }
+            activeDisplay = display
+            connectionState = .streaming(hostName: hostName)
+            if let requestedSpec, requestedSpec != display {
+                control?.send(.displayResize(requestedSpec))
+            }
+        case let .displayResize(display):
+            activeDisplay = display
+        case let .pong(_, clientSentAtUs, _):
+            rttMs = Int((Self.nowUs &- clientSentAtUs) / 1000)
+        case let .clipboard(text):
+            Self.writeClipboard(text)
+        case let .bye(reason):
+            teardown()
+            connectionState = reason.isEmpty ? .closed : .failed(reason)
+        case let .ping(nonce, sentAtUs):
+            control?.send(.pong(nonce: nonce, clientSentAtUs: sentAtUs, serverReceivedAtUs: Self.nowUs))
+        case .hello, .input, .requestIDR:
+            break
+        }
+    }
+
+    private func controlClosed(_ sessionID: ObjectIdentifier, reason: String?) {
+        guard let control, ObjectIdentifier(control) == sessionID else { return }
+        teardown()
+        connectionState = reason.map { .failed($0) } ?? .closed
+    }
+
+    private func fail(_ reason: String) {
+        teardown()
+        connectionState = .failed(reason)
+    }
+
+    private func teardown() {
+        resizeTask?.cancel()
+        telemetryTask?.cancel()
+        let control = self.control
+        self.control = nil
+        control?.close()
+        receiver?.stop()
+        receiver = nil
+        mediaPort = nil
+        controlReady = false
+        helloSent = false
+        fps = 0
+        rttMs = nil
+    }
+
+    private func startTelemetry() {
+        telemetryTask?.cancel()
+        telemetryTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !Task.isCancelled else { return }
+                self.fps = self.decoder.drainRenderedFrameCount()
+                self.pingNonce &+= 1
+                self.control?.send(.ping(nonce: self.pingNonce, sentAtUs: Self.nowUs))
+            }
+        }
+    }
+
+    // MARK: Platform
+
+    private static var nowUs: UInt64 { DispatchTime.now().uptimeNanoseconds / 1000 }
+
+    private static var clientName: String {
+        #if os(iOS)
+        UIDevice.current.name
+        #else
+        Host.current().localizedName ?? "Mac"
+        #endif
+    }
+
+    private static func writeClipboard(_ text: String) {
+        #if os(iOS)
+        UIPasteboard.general.string = text
+        #else
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        #endif
+    }
+}
