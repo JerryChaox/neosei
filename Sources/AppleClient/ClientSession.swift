@@ -48,6 +48,7 @@ final class ClientSession {
     @ObservationIgnored private var lastPasteboardChangeCount: Int?
     @ObservationIgnored private let target: MacTarget
     @ObservationIgnored private var mediaClient: MediaStreamClient?
+    @ObservationIgnored private let proxies = TailnetProxies()
     @ObservationIgnored private var control: ControlSession?
     /// Set once the host accepts our identity; the control channel is encrypted from then on.
     @ObservationIgnored private var mediaCipher: SessionCipher?
@@ -191,7 +192,9 @@ final class ClientSession {
         let session: ControlSession
         switch target {
         case let .address(host, controlPort):
-            session = ControlClient.connect(host: host, port: controlPort)
+            let route = TailnetRoute.resolve(host: host, port: controlPort)
+            proxies.track(route)
+            session = ControlClient.connect(host: route.host, port: route.port)
         case let .service(endpoint):
             session = ControlClient.connect(endpoint: endpoint)
         }
@@ -331,7 +334,9 @@ final class ClientSession {
         case .service: control?.remoteHostString
         }
         guard let host else { return }
-        let client = MediaStreamClient(host: host, port: port, cipher: mediaCipher)
+        let route = TailnetRoute.resolve(host: host, port: port)
+        proxies.track(route)
+        let client = MediaStreamClient(host: route.host, port: route.port, cipher: mediaCipher)
         mediaClient = client
         client.start(
             onReady: { [weak self] in
@@ -339,7 +344,7 @@ final class ClientSession {
             },
             onFrame: { [decoder, audioPlayer] frame in
                 if frame.kind == .audio {
-                    audioPlayer.ingest(frame)
+                    audioPlayer.ingest(frame.payload, flags: frame.flags)
                 } else {
                     decoder.ingest(frame)
                 }
@@ -355,6 +360,7 @@ final class ClientSession {
         control?.close()
         mediaClient?.stop()
         mediaClient = nil
+        proxies.closeAll()
         audioPlayer.stop()
         mediaCipher = nil
         helloSent = false
