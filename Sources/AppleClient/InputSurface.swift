@@ -312,15 +312,28 @@ struct InputSurface: NSViewRepresentable {
 final class PointerSurfaceView: NSView {
     weak var session: ClientSession?
     private static let lineScrollPoints = 10.0
+    /// Transparent 1x1 cursor hides the local pointer inside the stream canvas so only the remote Mac's
+    /// real cursor (with native I-beam / hand / resize shapes) is visible; AppKit restores the system cursor
+    /// automatically when leaving the canvas or hovering over floating glass controls.
+    private static let invisibleCursor: NSCursor = {
+        let image = NSImage(size: NSSize(width: 1, height: 1))
+        return NSCursor(image: image, hotSpot: .zero)
+    }()
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: Self.invisibleCursor)
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         window?.acceptsMouseMovedEvents = true
         window?.makeFirstResponder(self)
+        window?.invalidateCursorRects(for: self)
     }
 
     override func updateTrackingAreas() {
