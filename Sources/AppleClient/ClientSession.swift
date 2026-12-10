@@ -31,6 +31,8 @@ final class ClientSession {
     private(set) var activeDisplay: DisplaySpec?
     /// Sticky modifiers from the on-screen modifier row, applied to the next key or character.
     var latchedModifiers: KeyModifiers = []
+    /// Remote resolution relative to the viewport: below 1 enlarges macOS UI, above 1 fits more on screen.
+    private(set) var displayScaleFactor = 1.0
     var isMuted = false {
         didSet { audioPlayer.isMuted = isMuted }
     }
@@ -46,6 +48,7 @@ final class ClientSession {
     @ObservationIgnored private var controlReady = false
     @ObservationIgnored private var helloSent = false
     @ObservationIgnored private var requestedSpec: DisplaySpec?
+    @ObservationIgnored private var viewportMetrics: ViewportMetrics?
     @ObservationIgnored private var resizeTask: Task<Void, Never>?
     @ObservationIgnored private var telemetryTask: Task<Void, Never>?
     @ObservationIgnored private var pingNonce: UInt64 = 0
@@ -87,7 +90,8 @@ final class ClientSession {
 
     /// The first metrics are applied immediately; later changes are debounced (rotation, window resize).
     func updateViewport(_ metrics: ViewportMetrics) {
-        let spec = Self.displaySpec(for: metrics)
+        viewportMetrics = metrics
+        let spec = Self.displaySpec(for: metrics, factor: displayScaleFactor)
         resizeTask?.cancel()
         guard requestedSpec != nil else {
             requestedSpec = spec
@@ -102,11 +106,20 @@ final class ClientSession {
         }
     }
 
-    static func displaySpec(for metrics: ViewportMetrics) -> DisplaySpec {
+    static let displayScaleFactors = [1.0, 0.75, 1.25]
+
+    func cycleDisplayScale() {
+        let factors = Self.displayScaleFactors
+        displayScaleFactor = factors[((factors.firstIndex(of: displayScaleFactor) ?? 0) + 1) % factors.count]
+        if let viewportMetrics { updateViewport(viewportMetrics) }
+    }
+
+    static func displaySpec(for metrics: ViewportMetrics, factor: Double) -> DisplaySpec {
         func even(_ value: CGFloat) -> Int { max(2, Int((value / 2).rounded()) * 2) }
+        let pixelsPerPoint = metrics.scale * factor
         return DisplaySpec(
-            pixelWidth: even(metrics.pointSize.width * metrics.scale),
-            pixelHeight: even(metrics.pointSize.height * metrics.scale),
+            pixelWidth: even(metrics.pointSize.width * pixelsPerPoint),
+            pixelHeight: even(metrics.pointSize.height * pixelsPerPoint),
             scale: Double(metrics.scale),
             refreshRate: metrics.maximumFramesPerSecond >= 120 ? 120 : 60
         )
