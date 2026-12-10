@@ -259,11 +259,7 @@ public final class EmbeddedTailscale {
 
     private func handleStalledStart(rawError: String?) {
         let elapsed = startingSince.map { Date().timeIntervalSince($0) } ?? 0
-        if elapsed > 4, !kickedLoginForCurrentStart {
-            kickedLoginForCurrentStart = true
-            Task.detached { neosei_ts_login() }
-        }
-        if elapsed > 18 {
+        if elapsed > 20 {
             state = .error(rawError?.isEmpty == false ? rawError! : "Unable to reach Tailscale")
         } else {
             state = .starting

@@ -926,11 +926,6 @@ private struct TailscaleSheet: View {
                     Button("Retry", systemImage: "arrow.clockwise") { restartTailscale() }
                 }
             }
-            .onAppear {
-                if case .starting = tailscale.state {
-                    tailscale.requestLogin()
-                }
-            }
             .formStyle(.grouped)
             .navigationTitle("Tailscale")
             .toolbar {

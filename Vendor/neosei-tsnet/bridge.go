@@ -81,10 +81,17 @@ func neosei_ts_start(stateDirC *C.char, hostnameC *C.char, hostMode C.int, ctrlP
 		return 0
 	}
 	_ = os.MkdirAll(stateDir, 0o700)
+	logPath := filepath.Join(stateDir, "neosei-tsnet.log")
+	logFile, _ := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	srv := &tsnet.Server{
 		Dir:      stateDir,
 		Hostname: hostname,
-		Logf:     func(string, ...any) {},
+		Logf: func(format string, args ...any) {
+			line := fmt.Sprintf(format, args...)
+			if logFile != nil {
+				_, _ = fmt.Fprintf(logFile, "%s %s\n", time.Now().Format("15:04:05.000"), line)
+			}
+		},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	bridge.srv = srv
@@ -119,8 +126,9 @@ func runServer(ctx context.Context, srv *tsnet.Server, isHost bool, ctrlPort uin
 	}
 	defer watcher.Close()
 
-	// Kick initial status check so we never miss an AuthURL or NeedsLogin that occurred during srv.Start().
-	go syncInitialStatus(ctx, srv, lc, isHost, ctrlPort, mediaPort)
+	// Read current status once in case BrowseToURL already fired before WatchIPNBus attached.
+	// NEVER repeatedly call StartLoginInteractive while a TryLogin is already in flight — doing so cancels it!
+	go syncInitialStatus(ctx, srv, lc)
 
 	listenersStarted := false
 	for {
@@ -146,15 +154,10 @@ func runServer(ctx context.Context, srv *tsnet.Server, isHost bool, ctrlPort uin
 		}
 		if n.State != nil {
 			st := *n.State
-			needInteractiveLogin := false
 			bridge.mu.Lock()
 			switch st {
 			case ipn.NeedsLogin:
 				bridge.state = "NeedsLogin"
-				if bridge.authURL == "" && time.Since(bridge.lastLoginKick) > 4*time.Second {
-					bridge.lastLoginKick = time.Now()
-					needInteractiveLogin = true
-				}
 			case ipn.Starting:
 				if bridge.authURL == "" {
 					bridge.state = "Starting"
@@ -167,14 +170,6 @@ func runServer(ctx context.Context, srv *tsnet.Server, isHost bool, ctrlPort uin
 				bridge.state = "Stopped"
 			}
 			bridge.mu.Unlock()
-
-			if needInteractiveLogin {
-				go func() {
-					lctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-					defer cancel()
-					_ = lc.StartLoginInteractive(lctx)
-				}()
-			}
 
 			if st == ipn.Running {
 				refreshSelfIdentity(ctx, srv)
@@ -191,9 +186,10 @@ func runServer(ctx context.Context, srv *tsnet.Server, isHost bool, ctrlPort uin
 func syncInitialStatus(ctx context.Context, srv *tsnet.Server, lc interface {
 	Status(context.Context) (*ipnstate.Status, error)
 	StartLoginInteractive(context.Context) error
-}, isHost bool, ctrlPort uint16, mediaPort uint16) {
-	// Wait briefly for backend to settle then inspect status.
-	for i := 0; i < 6; i++ {
+}) {
+	// Poll Status passively; only call StartLoginInteractive once if backend stays in NeedsLogin with no URL after 3s.
+	kickedOnce := false
+	for i := 0; i < 15; i++ {
 		if ctx.Err() != nil {
 			return
 		}
@@ -218,25 +214,19 @@ func syncInitialStatus(ctx context.Context, srv *tsnet.Server, lc interface {
 				bridge.mu.Unlock()
 				return
 			}
-			if st.BackendState == "NeedsLogin" || st.BackendState == "NoState" || st.BackendState == "Starting" {
-				shouldKick := false
-				bridge.mu.Lock()
-				if bridge.authURL == "" && time.Since(bridge.lastLoginKick) > 4*time.Second {
-					bridge.lastLoginKick = time.Now()
-					shouldKick = true
-				}
-				bridge.mu.Unlock()
-				if shouldKick {
-					lctx, lcancel := context.WithTimeout(ctx, 8*time.Second)
+			if st.BackendState == "NeedsLogin" && i >= 3 && !kickedOnce {
+				kickedOnce = true
+				go func() {
+					lctx, lcancel := context.WithTimeout(ctx, 20*time.Second)
+					defer lcancel()
 					_ = lc.StartLoginInteractive(lctx)
-					lcancel()
-				}
+				}()
 			}
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(1 * time.Second):
 		}
 	}
 }
@@ -387,21 +377,6 @@ func neosei_ts_status_json() *C.char {
 				}
 				if st.BackendState == "Running" {
 					payload.State = "Running"
-				} else if st.BackendState == "NeedsLogin" && payload.AuthURL == "" {
-					shouldKick := false
-					bridge.mu.Lock()
-					if time.Since(bridge.lastLoginKick) > 5*time.Second {
-						bridge.lastLoginKick = time.Now()
-						shouldKick = true
-					}
-					bridge.mu.Unlock()
-					if shouldKick {
-						go func() {
-							lctx, lcancel := context.WithTimeout(context.Background(), 8*time.Second)
-							defer lcancel()
-							_ = lc.StartLoginInteractive(lctx)
-						}()
-					}
 				}
 				if st.Self != nil {
 					selfUID = int64(st.Self.UserID)
