@@ -1,0 +1,126 @@
+import Foundation
+import Observation
+import SharedCore
+import SwiftUI
+import TransportKit
+#if os(iOS)
+import UIKit
+typealias PlatformImage = UIImage
+#elseif os(macOS)
+import AppKit
+typealias PlatformImage = NSImage
+#endif
+
+extension Image {
+    init(platformImage: PlatformImage) {
+        #if os(iOS)
+        self.init(uiImage: platformImage)
+        #else
+        self.init(nsImage: platformImage)
+        #endif
+    }
+}
+
+/// Live screen thumbnails per Mac: disk cache first (instant cold start), then a brief control
+/// connection that asks the host for one `previewFrame`.
+@MainActor
+@Observable
+final class PreviewFetcher {
+    private(set) var images: [MacEntry.ID: PlatformImage] = [:]
+    private(set) var online: [MacEntry.ID: Bool] = [:]
+    private(set) var hostNames: [MacEntry.ID: String] = [:]
+
+    @ObservationIgnored private var inFlight: Set<MacEntry.ID> = []
+    @ObservationIgnored private let cacheDirectory: URL
+
+    private nonisolated static let maxWidth = 960
+    private nonisolated static let timeout: Duration = .seconds(3)
+
+    init() {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        cacheDirectory = caches.appending(path: "previews", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+    }
+
+    func isOnline(_ mac: MacEntry) -> Bool { online[mac.id] == true }
+
+    func image(for mac: MacEntry) -> PlatformImage? { images[mac.id] }
+
+    /// Shows cached previews immediately, then refreshes each Mac in the background.
+    func refresh(_ macs: [MacEntry]) {
+        for mac in macs where images[mac.id] == nil {
+            images[mac.id] = (try? Data(contentsOf: cacheURL(for: mac.id))).flatMap(PlatformImage.init(data:))
+        }
+        macs.forEach(refresh)
+    }
+
+    func refresh(_ mac: MacEntry) {
+        guard inFlight.insert(mac.id).inserted else { return }
+        Task {
+            defer { inFlight.remove(mac.id) }
+            guard case let .previewFrame(hostName, _, _, jpegData)? = await Self.requestPreview(from: mac.target),
+                  let image = PlatformImage(data: jpegData) else {
+                online[mac.id] = false
+                return
+            }
+            images[mac.id] = image
+            online[mac.id] = true
+            hostNames[mac.id] = hostName
+            let url = cacheURL(for: mac.id)
+            Task.detached(priority: .utility) { try? jpegData.write(to: url, options: .atomic) }
+        }
+    }
+
+    func forget(_ id: MacEntry.ID) {
+        images[id] = nil
+        online[id] = nil
+        hostNames[id] = nil
+        try? FileManager.default.removeItem(at: cacheURL(for: id))
+    }
+
+    private func cacheURL(for id: MacEntry.ID) -> URL {
+        let safe = String(id.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? Character($0) : "_" })
+        return cacheDirectory.appending(path: "\(safe).jpg")
+    }
+
+    /// Opens a short-lived control connection; resolves with the first `previewFrame`, or nil on timeout/close.
+    private static func requestPreview(from target: MacTarget) async -> ControlMessage? {
+        let session: ControlSession = switch target {
+        case let .address(host, port): ControlClient.connect(host: host, port: port)
+        case let .service(endpoint): ControlClient.connect(endpoint: endpoint)
+        }
+        let result = OneShot<ControlMessage?>()
+        return await withCheckedContinuation { continuation in
+            result.onResolve = { value in
+                session.close()
+                continuation.resume(returning: value)
+            }
+            session.start(
+                onReady: { session.send(.requestPreview(maxWidth: maxWidth)) },
+                onMessage: { message in
+                    if case .previewFrame = message { result.resolve(message) }
+                },
+                onClose: { _ in result.resolve(nil) }
+            )
+            Task {
+                try? await Task.sleep(for: timeout)
+                result.resolve(nil)
+            }
+        }
+    }
+}
+
+private final class OneShot<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resolved = false
+    var onResolve: ((Value) -> Void)?
+
+    func resolve(_ value: Value) {
+        let handler: ((Value) -> Void)? = lock.withLock {
+            guard !resolved else { return nil }
+            resolved = true
+            return onResolve
+        }
+        handler?(value)
+    }
+}
