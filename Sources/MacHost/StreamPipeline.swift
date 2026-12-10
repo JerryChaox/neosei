@@ -16,7 +16,7 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private let width: Int
     private let height: Int
     private let refreshRate: Int
-    private let sender: MediaUDPSender
+    private let sender: any MediaFrameSink
     private let encoder: VTCompressionSession
     private let captureQueue = DispatchQueue(label: "com.neosei.host.capture", qos: .userInteractive)
 
@@ -30,7 +30,7 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var latestFrame: CVPixelBuffer?
     private var lastPTS = CMTime.invalid
 
-    init(displayID: CGDirectDisplayID, width: Int, height: Int, refreshRate: Int, sender: MediaUDPSender) throws {
+    init(displayID: CGDirectDisplayID, width: Int, height: Int, refreshRate: Int, sender: any MediaFrameSink) throws {
         self.displayID = displayID
         self.width = width
         self.height = height
@@ -156,17 +156,22 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             lastPTS = pts
             return pts
         }
+        let frameDuration = CMTime(value: 1, timescale: CMTimeScale(max(refreshRate, 1)))
         let frameProperties = forceKeyframe ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
         let status = VTCompressionSessionEncodeFrame(
             encoder,
             imageBuffer: pixelBuffer,
             presentationTimeStamp: pts,
-            duration: .invalid,
+            duration: frameDuration,
             frameProperties: frameProperties,
             infoFlagsOut: nil
-        ) { [weak self] status, _, encoded in
+        ) { [weak self] status, infoFlags, encoded in
+            if infoFlags.contains(.frameDropped) {
+                hostLog.warning("HEVC frame dropped by rate control (status=\(status, privacy: .public))")
+                return
+            }
             guard status == noErr, let encoded else {
-                hostLog.error("HEVC encode failed: \(status, privacy: .public)")
+                hostLog.error("HEVC encode failed: status=\(status, privacy: .public) flags=\(infoFlags.rawValue, privacy: .public)")
                 return
             }
             self?.send(encoded)

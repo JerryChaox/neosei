@@ -236,6 +236,14 @@ public final class MediaReassembler: @unchecked Sendable {
         public let frameSeq: UInt32
         public let timestampUs: UInt64
         public let payload: Data
+
+        public init(kind: MediaKind, flags: MediaFlags, frameSeq: UInt32, timestampUs: UInt64, payload: Data) {
+            self.kind = kind
+            self.flags = flags
+            self.frameSeq = frameSeq
+            self.timestampUs = timestampUs
+            self.payload = payload
+        }
     }
 
     private var partials: [UInt32: PartialFrame] = [:]

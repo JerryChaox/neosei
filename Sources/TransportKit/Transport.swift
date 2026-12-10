@@ -77,10 +77,17 @@ public final class ControlSession: @unchecked Sendable {
     public var remoteHostString: String? {
         if case let .hostPort(host, _) = connection.currentPath?.remoteEndpoint ?? connection.endpoint {
             switch host {
-            case .ipv4(let addr): return "\(addr)"
-            case .ipv6(let addr): return "\(addr)"
-            case .name(let name, _): return name
-            @unknown default: return nil
+            case .ipv4(let addr):
+                return "\(addr)"
+            case .ipv6(let addr):
+                if let v4 = addr.asIPv4 {
+                    return "\(v4)"
+                }
+                return "\(addr)"
+            case .name(let name, _):
+                return name
+            @unknown default:
+                return nil
             }
         }
         return nil
@@ -238,6 +245,193 @@ public enum ControlClient {
             tcp.noDelay = true
         }
         return ControlSession(connection: NWConnection(to: endpoint, using: params))
+    }
+}
+
+// MARK: - Low-Latency Client-Initiated Media Stream (TCP_NODELAY + Drop-Stale Backpressure)
+
+public protocol MediaFrameSink: AnyObject, Sendable {
+    func sendFrame(payload: Data, kind: MediaKind, flags: MediaFlags, timestampUs: UInt64)
+}
+
+extension MediaUDPSender: MediaFrameSink {}
+
+/// Listens on Host media port (default 47911). Works through Tailscale userspace/proxy, LAN, and NAT
+/// because the client initiates the connection outward instead of the host reverse-dialing the client.
+public final class MediaStreamServer: MediaFrameSink, @unchecked Sendable {
+    private var listener: NWListener?
+    private var activeConnection: NWConnection?
+    private let queue = DispatchQueue(label: "com.neosei.media.stream.tx", qos: .userInteractive)
+    private var frameSeq: UInt32 = 0
+    private var inFlightNonKeyframes = 0
+    private var onClientConnected: (@Sendable () -> Void)?
+
+    public init() {}
+
+    public func start(
+        port: UInt16 = NeoseiProtocol.defaultMediaPort,
+        onClientConnected: (@Sendable () -> Void)? = nil
+    ) throws {
+        self.onClientConnected = onClientConnected
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        params.serviceClass = .interactiveVideo
+        if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
+            tcp.noDelay = true
+        }
+        let nwPort = port == 0 ? NWEndpoint.Port.any : (NWEndpoint.Port(rawValue: port) ?? .any)
+        let listener = try NWListener(using: params, on: nwPort)
+        listener.newConnectionHandler = { [weak self] conn in
+            guard let self else { return }
+            self.activeConnection?.cancel()
+            self.activeConnection = conn
+            self.inFlightNonKeyframes = 0
+            conn.stateUpdateHandler = { [weak self, weak conn] state in
+                guard let self, let conn else { return }
+                switch state {
+                case .ready:
+                    self.onClientConnected?()
+                case .failed, .cancelled:
+                    if self.activeConnection === conn {
+                        self.activeConnection = nil
+                    }
+                default:
+                    break
+                }
+            }
+            conn.start(queue: self.queue)
+        }
+        listener.start(queue: queue)
+        self.listener = listener
+    }
+
+    public func sendFrame(payload: Data, kind: MediaKind, flags: MediaFlags, timestampUs: UInt64) {
+        queue.async { [weak self] in
+            guard let self, let conn = self.activeConnection else { return }
+            let isCritical = flags.contains(.config) || flags.contains(.keyframe)
+            // Drop stale inter-frames if network backs up so latency never accumulates.
+            if !isCritical && self.inFlightNonKeyframes >= 2 {
+                return
+            }
+            self.frameSeq &+= 1
+            var pktFlags = flags
+            pktFlags.insert(.endOfUnit)
+            let header = MediaPacketHeader(
+                kind: kind,
+                flags: pktFlags,
+                frameSeq: self.frameSeq,
+                fragIndex: 0,
+                fragCount: 1,
+                timestampUs: timestampUs,
+                payloadLength: UInt32(payload.count)
+            )
+            var frame = header.serialize()
+            frame.append(payload)
+            if !isCritical { self.inFlightNonKeyframes += 1 }
+            conn.send(content: frame, completion: .contentProcessed { [weak self] _ in
+                if !isCritical {
+                    self?.inFlightNonKeyframes = max(0, (self?.inFlightNonKeyframes ?? 1) - 1)
+                }
+            })
+        }
+    }
+
+    public func closeClient() {
+        queue.async { [weak self] in
+            self?.activeConnection?.cancel()
+            self?.activeConnection = nil
+            self?.inFlightNonKeyframes = 0
+        }
+    }
+
+    public func stop() {
+        queue.async { [weak self] in
+            self?.activeConnection?.cancel()
+            self?.activeConnection = nil
+            self?.listener?.cancel()
+            self?.listener = nil
+        }
+    }
+}
+
+/// Client-initiated media receiver connecting to Host's `MediaStreamServer`.
+public final class MediaStreamClient: @unchecked Sendable {
+    private let connection: NWConnection
+    private let queue = DispatchQueue(label: "com.neosei.media.stream.rx", qos: .userInteractive)
+    private var isStopped = false
+
+    public init(host: String, port: UInt16 = NeoseiProtocol.defaultMediaPort) {
+        let params = NWParameters.tcp
+        params.serviceClass = .interactiveVideo
+        if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
+            tcp.noDelay = true
+        }
+        self.connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!, using: params)
+    }
+
+    public func start(
+        onReady: (@Sendable () -> Void)? = nil,
+        onFrame: @escaping @Sendable (MediaReassembler.AssembledFrame) -> Void
+    ) {
+        connection.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                onReady?()
+                self.receiveNextFrame(onFrame: onFrame)
+            case .failed, .cancelled:
+                self.isStopped = true
+            default:
+                break
+            }
+        }
+        connection.start(queue: queue)
+    }
+
+    public func stop() {
+        isStopped = true
+        connection.cancel()
+    }
+
+    private func receiveNextFrame(onFrame: @escaping @Sendable (MediaReassembler.AssembledFrame) -> Void) {
+        guard !isStopped else { return }
+        let hdrSize = MediaPacketHeader.byteSize
+        connection.receive(minimumIncompleteLength: hdrSize, maximumLength: hdrSize) { [weak self] data, _, isComplete, error in
+            guard let self, !self.isStopped else { return }
+            guard error == nil, let data, data.count == hdrSize,
+                  let header = MediaPacketHeader.deserialize(data) else {
+                if isComplete || error != nil { self.stop() }
+                return
+            }
+            let len = Int(header.payloadLength)
+            guard len > 0, len <= 16 * 1024 * 1024 else {
+                self.stop()
+                return
+            }
+            self.connection.receive(minimumIncompleteLength: len, maximumLength: len) { [weak self] payload, _, isComplete, err in
+                guard let self, !self.isStopped else { return }
+                if let err {
+                    self.stop()
+                    _ = err
+                    return
+                }
+                if let payload, payload.count == len {
+                    let frame = MediaReassembler.AssembledFrame(
+                        kind: header.kind,
+                        flags: header.flags,
+                        frameSeq: header.frameSeq,
+                        timestampUs: header.timestampUs,
+                        payload: payload
+                    )
+                    onFrame(frame)
+                }
+                if isComplete {
+                    self.stop()
+                } else {
+                    self.receiveNextFrame(onFrame: onFrame)
+                }
+            }
+        }
     }
 }
 

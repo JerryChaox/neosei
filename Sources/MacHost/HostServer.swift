@@ -19,11 +19,11 @@ final class HostServer {
 
     @ObservationIgnored private let hostName = Host.current().localizedName ?? "Mac"
     @ObservationIgnored private var server: ControlServer?
+    @ObservationIgnored private var mediaServer: MediaStreamServer?
     @ObservationIgnored private var session: ControlSession?
     /// Connections that have not yet said whether they want to stream (`hello`) or a preview.
     @ObservationIgnored private var pendingSessions: [ObjectIdentifier: ControlSession] = [:]
     @ObservationIgnored private var display: NSVirtualDisplayHandle?
-    @ObservationIgnored private var sender: MediaUDPSender?
     @ObservationIgnored private var pipeline: StreamPipeline?
     @ObservationIgnored private var input: InputInjector?
     @ObservationIgnored private var statsTask: Task<Void, Never>?
@@ -34,19 +34,33 @@ final class HostServer {
         guard on != isHosting else { return }
         if on {
             let server = ControlServer()
+            let mediaServer = MediaStreamServer()
             do {
+                try mediaServer.start(port: NeoseiProtocol.defaultMediaPort) { [weak self] in
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            hostLog.info("Media stream client connected; requesting keyframe")
+                            self?.pipeline?.requestKeyframe()
+                        }
+                    }
+                }
                 try server.start(port: NeoseiProtocol.defaultControlPort, serviceName: hostName) { [weak self] session in
                     DispatchQueue.main.async { MainActor.assumeIsolated { self?.accept(session) } }
                 }
             } catch {
-                hostLog.error("Control server failed to start: \(error.localizedDescription, privacy: .public)")
+                mediaServer.stop()
+                server.stop()
+                hostLog.error("Host server failed to start: \(error.localizedDescription, privacy: .public)")
                 return
             }
+            self.mediaServer = mediaServer
             self.server = server
         } else {
             endSession()
             pendingSessions.values.forEach { $0.close() }
             pendingSessions = [:]
+            mediaServer?.stop()
+            mediaServer = nil
             server?.stop()
             server = nil
         }
@@ -125,8 +139,7 @@ final class HostServer {
 
     private func endSession() {
         stopPipeline()
-        sender?.stop()
-        sender = nil
+        mediaServer?.closeClient()
         display?.invalidate()
         display = nil
         input = nil
@@ -178,7 +191,6 @@ final class HostServer {
     private func beginStreaming(spec: DisplaySpec, clientHost: String, mediaPort: UInt16, for source: ControlSession) async {
         guard source === session else { return }
         stopPipeline()
-        sender?.stop()
         display?.invalidate()
 
         let handle: NSVirtualDisplayHandle
@@ -206,8 +218,8 @@ final class HostServer {
             refreshRate: spec.refreshRate,
             codec: .hevc
         )
-        source.send(.welcome(protocolVersion: NeoseiProtocol.version, hostName: hostName, activeDisplay: active, mediaUDPPort: mediaPort))
-        sender = MediaUDPSender(host: clientHost, port: mediaPort)
+        source.send(.welcome(protocolVersion: NeoseiProtocol.version, hostName: hostName, activeDisplay: active, mediaUDPPort: NeoseiProtocol.defaultMediaPort))
+        hostLog.info("Streaming \(active.pixelWidth)x\(active.pixelHeight)@\(active.refreshRate)Hz (media port \(NeoseiProtocol.defaultMediaPort))")
         await startPipeline()
     }
 
@@ -225,7 +237,7 @@ final class HostServer {
     }
 
     private func startPipeline() async {
-        guard let handle = display, let sender else { return }
+        guard let handle = display, let mediaServer else { return }
         let pipeline: StreamPipeline
         do {
             pipeline = try StreamPipeline(
@@ -233,7 +245,7 @@ final class HostServer {
                 width: Int(handle.pixelWidth),
                 height: Int(handle.pixelHeight),
                 refreshRate: Int(handle.refreshRate),
-                sender: sender
+                sender: mediaServer
             )
         } catch {
             hostLog.error("Encoder setup failed: \(error.localizedDescription, privacy: .public)")

@@ -34,9 +34,8 @@ final class ClientSession {
 
     @ObservationIgnored let decoder = VideoStreamDecoder()
     @ObservationIgnored private let target: MacTarget
-    @ObservationIgnored private var receiver: MediaUDPReceiver?
+    @ObservationIgnored private var mediaClient: MediaStreamClient?
     @ObservationIgnored private var control: ControlSession?
-    @ObservationIgnored private var mediaPort: UInt16?
     @ObservationIgnored private var controlReady = false
     @ObservationIgnored private var helloSent = false
     @ObservationIgnored private var requestedSpec: DisplaySpec?
@@ -58,20 +57,7 @@ final class ClientSession {
         teardown()
         decoder.resync()
         connectionState = .connecting
-
-        let receiver = MediaUDPReceiver()
-        self.receiver = receiver
-        do {
-            try receiver.start(
-                port: 0,
-                onReady: { [weak self] port in
-                    Task { @MainActor in self?.mediaReceiverReady(port: port) }
-                },
-                onFrame: { [decoder] frame in decoder.ingest(frame) }
-            )
-        } catch {
-            fail(error.localizedDescription)
-        }
+        openControlChannel()
     }
 
     func disconnect() {
@@ -150,9 +136,8 @@ final class ClientSession {
         return false
     }
 
-    private func mediaReceiverReady(port: UInt16) {
+    private func openControlChannel() {
         guard connectionState == .connecting, control == nil else { return }
-        mediaPort = port
 
         let session: ControlSession
         switch target {
@@ -181,26 +166,27 @@ final class ClientSession {
     }
 
     private func sendHelloIfReady() {
-        guard controlReady, !helloSent, let control, let mediaPort, let spec = requestedSpec else { return }
+        guard controlReady, !helloSent, let control, let spec = requestedSpec else { return }
         helloSent = true
         control.send(.hello(
             protocolVersion: NeoseiProtocol.version,
             clientName: Self.clientName,
             display: spec,
-            mediaUDPPort: mediaPort
+            mediaUDPPort: NeoseiProtocol.defaultMediaPort
         ))
         startTelemetry()
     }
 
     private func handle(_ message: ControlMessage) {
         switch message {
-        case let .welcome(version, hostName, display, _):
+        case let .welcome(version, hostName, display, hostMediaPort):
             guard version == NeoseiProtocol.version else {
                 fail("Protocol v\(version)")
                 return
             }
             activeDisplay = display
             connectionState = .streaming(hostName: hostName)
+            openMediaChannel(port: hostMediaPort)
             if let requestedSpec, requestedSpec != display {
                 control?.send(.displayResize(requestedSpec))
             }
@@ -231,15 +217,31 @@ final class ClientSession {
         connectionState = .failed(reason)
     }
 
+    private func openMediaChannel(port: UInt16) {
+        mediaClient?.stop()
+        let host: String? = switch target {
+        case let .address(addr, _): addr
+        case .service: control?.remoteHostString
+        }
+        guard let host else { return }
+        let client = MediaStreamClient(host: host, port: port)
+        mediaClient = client
+        client.start(
+            onReady: { [weak self] in
+                Task { @MainActor in self?.requestIDR() }
+            },
+            onFrame: { [decoder] frame in decoder.ingest(frame) }
+        )
+    }
+
     private func teardown() {
         resizeTask?.cancel()
         telemetryTask?.cancel()
         let control = self.control
         self.control = nil
         control?.close()
-        receiver?.stop()
-        receiver = nil
-        mediaPort = nil
+        mediaClient?.stop()
+        mediaClient = nil
         controlReady = false
         helloSent = false
         fps = 0
