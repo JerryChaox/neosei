@@ -1,0 +1,386 @@
+import SharedCore
+import SwiftUI
+
+enum PointerMode {
+    case touch
+    case trackpad
+}
+
+/// macOS virtual key codes (ANSI layout) — what the host feeds to `CGEvent(keyboardEventSource:)`.
+enum MacKeyCode {
+    static let returnKey: UInt16 = 36
+    static let tab: UInt16 = 48
+    static let delete: UInt16 = 51
+    static let escape: UInt16 = 53
+
+    static let forCharacter: [Character: UInt16] = [
+        "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+        "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
+        "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28,
+        "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38,
+        "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45, "m": 46, ".": 47,
+        " ": 49, "`": 50,
+    ]
+
+    #if os(iOS)
+    /// USB HID usage (UIKey.keyCode) → macOS virtual key code, for hardware keyboards on iPad/iPhone.
+    static let forHIDUsage: [Int: UInt16] = {
+        var map: [Int: UInt16] = [:]
+        for (offset, char) in "abcdefghijklmnopqrstuvwxyz1234567890".enumerated() {
+            map[0x04 + offset] = forCharacter[char]
+        }
+        let punctuation: [(Int, Character)] = [
+            (0x2C, " "), (0x2D, "-"), (0x2E, "="), (0x2F, "["), (0x30, "]"), (0x31, "\\"),
+            (0x33, ";"), (0x34, "'"), (0x35, "`"), (0x36, ","), (0x37, "."), (0x38, "/"),
+        ]
+        for (usage, char) in punctuation { map[usage] = forCharacter[char] }
+        let special: [Int: UInt16] = [
+            0x28: returnKey, 0x29: escape, 0x2A: delete, 0x2B: tab, 0x39: 57,
+            0x3A: 122, 0x3B: 120, 0x3C: 99, 0x3D: 118, 0x3E: 96, 0x3F: 97,
+            0x40: 98, 0x41: 100, 0x42: 101, 0x43: 109, 0x44: 103, 0x45: 111,
+            0x4A: 115, 0x4B: 116, 0x4C: 117, 0x4D: 119, 0x4E: 121,
+            0x4F: 124, 0x50: 123, 0x51: 125, 0x52: 126,
+        ]
+        map.merge(special) { $1 }
+        return map
+    }()
+    #endif
+}
+
+/// Maps a point in the stream surface to normalized display coordinates under aspect-fill.
+private func normalizedPoint(_ point: CGPoint, bounds: CGSize, display: DisplaySpec?) -> (x: Double, y: Double) {
+    guard bounds.width > 0, bounds.height > 0 else { return (0, 0) }
+    var content = bounds
+    if let display, display.pixelWidth > 0, display.pixelHeight > 0 {
+        let fill = max(bounds.width / CGFloat(display.pixelWidth), bounds.height / CGFloat(display.pixelHeight))
+        content = CGSize(width: CGFloat(display.pixelWidth) * fill, height: CGFloat(display.pixelHeight) * fill)
+    }
+    let x = (point.x - (bounds.width - content.width) / 2) / content.width
+    let y = (point.y - (bounds.height - content.height) / 2) / content.height
+    return (min(max(x, 0), 1), min(max(y, 0), 1))
+}
+
+#if os(iOS)
+struct InputSurface: UIViewRepresentable {
+    let session: ClientSession
+    let mode: PointerMode
+    let softKeyboard: Bool
+
+    func makeUIView(context: Context) -> TouchSurfaceView {
+        let view = TouchSurfaceView()
+        view.session = session
+        return view
+    }
+
+    func updateUIView(_ view: TouchSurfaceView, context: Context) {
+        view.session = session
+        view.mode = mode
+        view.softKeyboard = softKeyboard
+    }
+}
+
+final class TouchSurfaceView: UIView {
+    weak var session: ClientSession?
+    var mode: PointerMode = .touch
+    var softKeyboard = false {
+        didSet { if softKeyboard != oldValue { claimKeyboard() } }
+    }
+
+    private let keyboardProxy = KeyboardProxyView()
+    private var lastLongPressLocation: CGPoint?
+    private static let trackpadGain = 1.6
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isMultipleTouchEnabled = true
+        backgroundColor = .clear
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+        let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleTwoFingerTap))
+        twoFingerTap.numberOfTouchesRequired = 2
+        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress))
+        longPress.minimumPressDuration = 0.45
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan))
+        pan.maximumNumberOfTouches = 1
+        let scroll = UIPanGestureRecognizer(target: self, action: #selector(handleScroll))
+        scroll.minimumNumberOfTouches = 2
+        scroll.maximumNumberOfTouches = 2
+        [tap, twoFingerTap, longPress, pan, scroll].forEach(addGestureRecognizer)
+
+        keyboardProxy.session = { [weak self] in self?.session }
+        keyboardProxy.pressHandler = { [weak self] presses, isDown in self?.forward(presses, isDown: isDown) ?? false }
+        addSubview(keyboardProxy)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        claimKeyboard()
+    }
+
+    private func claimKeyboard() {
+        guard window != nil else { return }
+        if softKeyboard {
+            keyboardProxy.becomeFirstResponder()
+        } else {
+            becomeFirstResponder()
+        }
+    }
+
+    // MARK: Gestures
+
+    private func absolute(_ action: PointerAction, at point: CGPoint, dx: Double = 0, dy: Double = 0) {
+        let p = normalizedPoint(point, bounds: bounds.size, display: session?.activeDisplay)
+        session?.sendInput(.absolutePointer(action: action, x: p.x, y: p.y, deltaX: dx, deltaY: dy))
+    }
+
+    private func relative(_ action: PointerAction, dx: Double = 0, dy: Double = 0) {
+        session?.sendInput(.relativePointer(action: action, dx: dx, dy: dy))
+    }
+
+    @objc private func handleTap(_ g: UITapGestureRecognizer) {
+        switch mode {
+        case .touch:
+            let p = g.location(in: self)
+            absolute(.move, at: p)
+            absolute(.down, at: p)
+            absolute(.up, at: p)
+        case .trackpad:
+            relative(.down)
+            relative(.up)
+        }
+    }
+
+    @objc private func handleTwoFingerTap(_ g: UITapGestureRecognizer) {
+        switch mode {
+        case .touch:
+            let p = g.location(in: self)
+            absolute(.rightDown, at: p)
+            absolute(.rightUp, at: p)
+        case .trackpad:
+            relative(.rightDown)
+            relative(.rightUp)
+        }
+    }
+
+    /// Touch: right click. Trackpad: press-and-hold then drag.
+    @objc private func handleLongPress(_ g: UILongPressGestureRecognizer) {
+        let p = g.location(in: self)
+        switch (mode, g.state) {
+        case (.touch, .began):
+            absolute(.move, at: p)
+            absolute(.rightDown, at: p)
+            absolute(.rightUp, at: p)
+        case (.trackpad, .began):
+            lastLongPressLocation = p
+            relative(.down)
+        case (.trackpad, .changed):
+            if let last = lastLongPressLocation {
+                relative(.move, dx: (p.x - last.x) * Self.trackpadGain, dy: (p.y - last.y) * Self.trackpadGain)
+            }
+            lastLongPressLocation = p
+        case (.trackpad, .ended), (.trackpad, .cancelled):
+            lastLongPressLocation = nil
+            relative(.up)
+        default:
+            break
+        }
+    }
+
+    @objc private func handlePan(_ g: UIPanGestureRecognizer) {
+        let p = g.location(in: self)
+        let t = g.translation(in: self)
+        switch (mode, g.state) {
+        case (.touch, .began):
+            let start = CGPoint(x: p.x - t.x, y: p.y - t.y)
+            absolute(.move, at: start)
+            absolute(.down, at: start)
+            absolute(.move, at: p)
+        case (.touch, .changed):
+            absolute(.move, at: p)
+        case (.touch, .ended), (.touch, .cancelled):
+            absolute(.up, at: p)
+        case (.trackpad, .began), (.trackpad, .changed):
+            relative(.move, dx: t.x * Self.trackpadGain, dy: t.y * Self.trackpadGain)
+            g.setTranslation(.zero, in: self)
+        default:
+            break
+        }
+    }
+
+    @objc private func handleScroll(_ g: UIPanGestureRecognizer) {
+        guard g.state == .began || g.state == .changed else { return }
+        let t = g.translation(in: self)
+        g.setTranslation(.zero, in: self)
+        switch mode {
+        case .touch:
+            absolute(.scroll, at: g.location(in: self), dx: t.x, dy: t.y)
+        case .trackpad:
+            relative(.scroll, dx: t.x, dy: t.y)
+        }
+    }
+
+    // MARK: Hardware keyboard
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if !forward(presses, isDown: true) { super.pressesBegan(presses, with: event) }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if !forward(presses, isDown: false) { super.pressesEnded(presses, with: event) }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if !forward(presses, isDown: false) { super.pressesCancelled(presses, with: event) }
+    }
+
+    /// Returns true when every press mapped to a Mac key and was sent.
+    fileprivate func forward(_ presses: Set<UIPress>, isDown: Bool) -> Bool {
+        guard let session else { return false }
+        var handled = true
+        for press in presses {
+            guard let key = press.key, let code = MacKeyCode.forHIDUsage[key.keyCode.rawValue] else {
+                handled = false
+                continue
+            }
+            session.sendInput(.key(keyCode: code, isDown: isDown, modifiers: Self.modifiers(key.modifierFlags)))
+        }
+        return handled
+    }
+
+    private static func modifiers(_ flags: UIKeyModifierFlags) -> KeyModifiers {
+        var mods: KeyModifiers = []
+        if flags.contains(.command) { mods.insert(.command) }
+        if flags.contains(.alternate) { mods.insert(.option) }
+        if flags.contains(.control) { mods.insert(.control) }
+        if flags.contains(.shift) { mods.insert(.shift) }
+        return mods
+    }
+}
+
+/// Invisible first responder that summons the software keyboard and forwards typed text.
+private final class KeyboardProxyView: UIView, UIKeyInput {
+    var session: () -> ClientSession? = { nil }
+    var pressHandler: (Set<UIPress>, Bool) -> Bool = { _, _ in false }
+
+    var autocorrectionType: UITextAutocorrectionType = .no
+    var autocapitalizationType: UITextAutocapitalizationType = .none
+    var spellCheckingType: UITextSpellCheckingType = .no
+    var smartQuotesType: UITextSmartQuotesType = .no
+    var smartDashesType: UITextSmartDashesType = .no
+    var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
+    var keyboardType: UIKeyboardType = .asciiCapable
+
+    override var canBecomeFirstResponder: Bool { true }
+    var hasText: Bool { true }
+
+    func insertText(_ text: String) { session()?.sendText(text) }
+    func deleteBackward() { session()?.sendKey(MacKeyCode.delete) }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if !pressHandler(presses, true) { super.pressesBegan(presses, with: event) }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if !pressHandler(presses, false) { super.pressesEnded(presses, with: event) }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if !pressHandler(presses, false) { super.pressesCancelled(presses, with: event) }
+    }
+}
+
+#elseif os(macOS)
+struct InputSurface: NSViewRepresentable {
+    let session: ClientSession
+
+    func makeNSView(context: Context) -> PointerSurfaceView {
+        let view = PointerSurfaceView()
+        view.session = session
+        return view
+    }
+
+    func updateNSView(_ view: PointerSurfaceView, context: Context) {
+        view.session = session
+    }
+}
+
+final class PointerSurfaceView: NSView {
+    weak var session: ClientSession?
+    private static let lineScrollPoints = 10.0
+
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.acceptsMouseMovedEvents = true
+        window?.makeFirstResponder(self)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self))
+    }
+
+    private func absolute(_ action: PointerAction, _ event: NSEvent, dx: Double = 0, dy: Double = 0) {
+        let p = normalizedPoint(convert(event.locationInWindow, from: nil), bounds: bounds.size, display: session?.activeDisplay)
+        session?.sendInput(.absolutePointer(action: action, x: p.x, y: p.y, deltaX: dx, deltaY: dy))
+    }
+
+    override func mouseMoved(with event: NSEvent) { absolute(.move, event) }
+    override func mouseDragged(with event: NSEvent) { absolute(.move, event) }
+    override func rightMouseDragged(with event: NSEvent) { absolute(.move, event) }
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        absolute(.down, event)
+    }
+    override func mouseUp(with event: NSEvent) { absolute(.up, event) }
+    override func rightMouseDown(with event: NSEvent) { absolute(.rightDown, event) }
+    override func rightMouseUp(with event: NSEvent) { absolute(.rightUp, event) }
+
+    override func scrollWheel(with event: NSEvent) {
+        let gain = event.hasPreciseScrollingDeltas ? 1 : Self.lineScrollPoints
+        absolute(.scroll, event, dx: event.scrollingDeltaX * gain, dy: event.scrollingDeltaY * gain)
+    }
+
+    override func keyDown(with event: NSEvent) { key(event, isDown: true) }
+    override func keyUp(with event: NSEvent) { key(event, isDown: false) }
+
+    /// ⌘-shortcuts go to the remote Mac; AppKit never delivers their keyUp, so send both edges here.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard window?.firstResponder === self, event.type == .keyDown else { return false }
+        key(event, isDown: true)
+        key(event, isDown: false)
+        return true
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        let flag: NSEvent.ModifierFlags? = switch event.keyCode {
+        case 55, 54: .command
+        case 56, 60: .shift
+        case 58, 61: .option
+        case 59, 62: .control
+        case 57: .capsLock
+        default: nil
+        }
+        guard let flag else { return }
+        key(event, isDown: event.modifierFlags.contains(flag))
+    }
+
+    private func key(_ event: NSEvent, isDown: Bool) {
+        var mods: KeyModifiers = []
+        let flags = event.modifierFlags
+        if flags.contains(.command) { mods.insert(.command) }
+        if flags.contains(.option) { mods.insert(.option) }
+        if flags.contains(.control) { mods.insert(.control) }
+        if flags.contains(.shift) { mods.insert(.shift) }
+        session?.sendInput(.key(keyCode: event.keyCode, isDown: isDown, modifiers: mods))
+    }
+}
+#endif
