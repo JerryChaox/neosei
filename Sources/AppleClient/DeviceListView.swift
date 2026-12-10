@@ -579,8 +579,7 @@ struct DeviceListView: View {
                 #endif
                 Spacer()
                 Button { showTailscale = true } label: {
-                    TailscaleMark(size: 16)
-                        .foregroundStyle(.primary)
+                    TailscaleMark(size: 18)
                 }
                     .accessibilityLabel("Tailscale")
                     .buttonStyle(.plain)
@@ -610,8 +609,7 @@ struct DeviceListView: View {
     private var tailscalePromptPill: some View {
         if case let .needsLogin(url) = tailscale.state, !dismissedTailscalePrompt, directory.discovered.isEmpty {
             HStack(spacing: 10) {
-                TailscaleMark(size: 14)
-                    .foregroundStyle(.primary)
+                TailscaleMark(size: 15)
                 Text("Tailscale")
                     .font(.subheadline.weight(.medium))
                 Button("Sign in") {
@@ -754,8 +752,7 @@ private struct PreviewCard: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.green)
             case .tailscale:
-                TailscaleMark(size: 12)
-                    .foregroundStyle(.primary)
+                TailscaleMark(size: 13)
             case .usb:
                 Image(systemName: "cable.connector")
                     .font(.caption2.weight(.semibold))
@@ -769,9 +766,10 @@ private struct PreviewCard: View {
     }
 }
 
-/// Iconic 3×3 Tailscale dot-grid mark (`T` pattern).
+/// Iconic 3×3 Tailscale dot-grid mark (`T` pattern), rendered at full crisp contrast on glass.
 struct TailscaleMark: View {
     let size: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
 
     // Row-major lit mask for Tailscale's 3×3 logo.
     private static let lit: [[Bool]] = [
@@ -781,15 +779,16 @@ struct TailscaleMark: View {
     ]
 
     var body: some View {
-        let spacing = size * 0.16
+        let ink: Color = colorScheme == .dark ? .white : .black
+        let spacing = size * 0.11
         let dot = (size - spacing * 2) / 3
         VStack(spacing: spacing) {
             ForEach(0..<3, id: \.self) { row in
                 HStack(spacing: spacing) {
                     ForEach(0..<3, id: \.self) { col in
                         Circle()
+                            .fill(Self.lit[row][col] ? ink : ink.opacity(0.38))
                             .frame(width: dot, height: dot)
-                            .opacity(Self.lit[row][col] ? 1 : 0.28)
                     }
                 }
             }
