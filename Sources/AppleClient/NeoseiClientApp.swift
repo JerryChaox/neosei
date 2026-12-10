@@ -68,7 +68,7 @@ private struct RootView: View {
     var body: some View {
         ZStack {
             if let mac = activeMac {
-                StreamView(mac: mac) { exit(mac) }
+                StreamView(mac: mac, directory: directory) { exit(mac) }
                     .id(mac.id)
                     .transition(.scale(scale: 0.94).combined(with: .opacity))
             } else {

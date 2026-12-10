@@ -29,6 +29,7 @@ final class HostServer {
     @ObservationIgnored private var activeClientID: String?
     /// Connections not yet authenticated, or authenticated but not yet asking to stream (`hello`) or for a preview.
     @ObservationIgnored private var pendingConnections: [ObjectIdentifier: PendingConnection] = [:]
+    @ObservationIgnored private lazy var approvalHUD = TrustApprovalHUD()
     @ObservationIgnored private var display: NSVirtualDisplayHandle?
     @ObservationIgnored private var pipeline: StreamPipeline?
     @ObservationIgnored private var input: InputInjector?
@@ -69,7 +70,7 @@ final class HostServer {
                         DispatchQueue.main.async { MainActor.assumeIsolated { self?.pipeline?.notifyCongestion() } }
                     }
                 )
-                try server.start(port: NeoseiProtocol.defaultControlPort, serviceName: hostName) { [weak self] session in
+                try server.start(port: NeoseiProtocol.defaultControlPort, serviceName: hostName, hostID: trust.identity.deviceID) { [weak self] session in
                     DispatchQueue.main.async { MainActor.assumeIsolated { self?.accept(session) } }
                 }
             } catch {
@@ -131,6 +132,7 @@ final class HostServer {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         self?.pendingConnections[id] = nil
+                        self?.approvalHUD.dismiss(ifMatching: id)
                         if self?.session === newSession { self?.endSession() }
                     }
                 }
@@ -181,14 +183,15 @@ final class HostServer {
         let id = ObjectIdentifier(source)
         guard let pending = pendingConnections[id] else { return }
         guard pending.authenticated else {
-            guard case let .authResponse(clientID, clientName, publicKey, clientEphemeral, signature, proof, code) = message else {
+            guard case let .authResponse(clientID, clientName, publicKey, clientEphemeral, signature, proof, code, requestApproval) = message else {
                 pendingConnections[id] = nil
                 hostLog.warning("Closing unauthenticated connection on unexpected message")
                 source.close()
                 return
             }
             authenticate(pending, clientID: clientID, clientName: clientName, publicKey: publicKey,
-                         clientEphemeral: clientEphemeral, signature: signature, proof: proof, code: code)
+                         clientEphemeral: clientEphemeral, signature: signature, proof: proof, code: code,
+                         requestApproval: requestApproval == true)
             return
         }
         switch message {
@@ -215,7 +218,7 @@ final class HostServer {
     // MARK: - Authentication
 
     private func authenticate(_ pending: PendingConnection, clientID: String, clientName: String, publicKey: Data,
-                              clientEphemeral: Data, signature: Data, proof: Data?, code: String?) {
+                              clientEphemeral: Data, signature: Data, proof: Data?, code: String?, requestApproval: Bool) {
         let source = pending.session
         let transcript = DeviceIdentity.authTranscript(
             nonce: pending.nonce,
@@ -259,13 +262,39 @@ final class HostServer {
                     self.trust.trust(client)
                     hostLog.info("Auto-trusted same-account Tailscale client \(clientName, privacy: .public) (\(endpoint ?? remoteHost, privacy: .public))")
                     self.completeAuthentication(pending, clientID: clientID, sharedSecret: sharedSecret)
+                } else if requestApproval {
+                    self.requestHostApproval(pending, client: client, sharedSecret: sharedSecret)
                 } else {
                     self.reject(pending, reason: "pairing_required")
                 }
             }
+        } else if requestApproval {
+            requestHostApproval(pending, client: client, sharedSecret: sharedSecret)
         } else {
             reject(pending, reason: "pairing_required")
         }
+    }
+
+    /// Shows the bottom floating Liquid Glass HUD pill on this Mac so the user can tap Trust in 1 click.
+    private func requestHostApproval(_ pending: PendingConnection, client: TrustedClient, sharedSecret: SharedSecret) {
+        let connID = ObjectIdentifier(pending.session)
+        pending.session.send(.authResult(accepted: false, reason: "approval_pending"))
+        hostLog.info("Awaiting one-tap host approval for \(client.name, privacy: .public)")
+        approvalHUD.show(
+            id: connID,
+            clientName: client.name,
+            onTrust: { [weak self] in
+                guard let self, self.pendingConnections[connID] === pending, !pending.authenticated else { return }
+                self.trust.trust(client)
+                hostLog.info("User approved client \(client.name, privacy: .public) via HUD")
+                self.completeAuthentication(pending, clientID: client.id, sharedSecret: sharedSecret)
+            },
+            onDeny: { [weak self] in
+                guard let self, self.pendingConnections[connID] === pending, !pending.authenticated else { return }
+                hostLog.info("User denied client \(client.name, privacy: .public) via HUD")
+                self.reject(pending, reason: "denied")
+            }
+        )
     }
 
     /// Same Tailscale user, seen either through the system Tailscale (a tailnet source IP) or through the embedded

@@ -29,16 +29,19 @@ final class PreviewFetcher {
     private(set) var images: [MacEntry.ID: PlatformImage] = [:]
     private(set) var online: [MacEntry.ID: Bool] = [:]
     private(set) var hostNames: [MacEntry.ID: String] = [:]
+    private(set) var activeRoute: [MacEntry.ID: ConnectionRoute] = [:]
     /// Reachable, but the host doesn't trust this device yet.
     private(set) var needsPairing: [MacEntry.ID: Bool] = [:]
     /// Entries whose authChallenge hostID matches this exact Mac (hidden to prevent mirror loop).
     private(set) var selfHostIDs: Set<MacEntry.ID> = []
 
+    @ObservationIgnored var onResolvedIdentity: (@MainActor (String, String, MacTarget) -> Void)?
     @ObservationIgnored private var inFlight: Set<MacEntry.ID> = []
     @ObservationIgnored private let cacheDirectory: URL
 
     private nonisolated static let maxWidth = 960
     private nonisolated static let timeout: Duration = .seconds(3)
+    private nonisolated static let lanHeadStart: Duration = .milliseconds(350)
 
     init() {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -62,28 +65,35 @@ final class PreviewFetcher {
 
     func refresh(_ mac: MacEntry) {
         guard inFlight.insert(mac.id).inserted else { return }
+        let candidates = mac.candidates
         Task {
             defer { inFlight.remove(mac.id) }
-            let result = await Self.requestPreview(from: mac.target)
-            if case .selfHost = result {
+            let result = await Self.probeBestRoute(candidates: candidates)
+            switch result {
+            case .selfHost:
                 selfHostIDs.insert(mac.id)
-                return
-            }
-            if case .pairingRequired = result {
+            case let .pairingRequired(route, target, hostID, hostName):
                 online[mac.id] = true
                 needsPairing[mac.id] = true
-                return
-            }
-            guard case let .frame(hostName, jpegData) = result, let image = PlatformImage(data: jpegData) else {
+                activeRoute[mac.id] = route
+                if let hostName, !hostName.isEmpty { hostNames[mac.id] = hostName }
+                if let hostID { onResolvedIdentity?(hostID, hostName ?? mac.name, target) }
+            case let .frame(route, target, hostID, hostName, jpegData):
+                if let hostID { onResolvedIdentity?(hostID, hostName, target) }
+                guard let image = PlatformImage(data: jpegData) else {
+                    online[mac.id] = false
+                    return
+                }
+                images[mac.id] = image
+                online[mac.id] = true
+                needsPairing[mac.id] = false
+                activeRoute[mac.id] = route
+                hostNames[mac.id] = hostName
+                let url = cacheURL(for: mac.id)
+                Task.detached(priority: .utility) { try? jpegData.write(to: url, options: .atomic) }
+            case .unreachable:
                 online[mac.id] = false
-                return
             }
-            images[mac.id] = image
-            online[mac.id] = true
-            needsPairing[mac.id] = false
-            hostNames[mac.id] = hostName
-            let url = cacheURL(for: mac.id)
-            Task.detached(priority: .utility) { try? jpegData.write(to: url, options: .atomic) }
         }
     }
 
@@ -91,6 +101,7 @@ final class PreviewFetcher {
         images[id] = nil
         online[id] = nil
         hostNames[id] = nil
+        activeRoute[id] = nil
         needsPairing[id] = nil
         try? FileManager.default.removeItem(at: cacheURL(for: id))
     }
@@ -101,18 +112,58 @@ final class PreviewFetcher {
     }
 
     private enum PreviewResult: Sendable {
-        case frame(hostName: String, jpeg: Data)
-        case pairingRequired
+        case frame(route: ConnectionRoute, target: MacTarget, hostID: String?, hostName: String, jpeg: Data)
+        case pairingRequired(route: ConnectionRoute, target: MacTarget, hostID: String?, hostName: String?)
         case selfHost
         case unreachable
     }
 
-    /// Opens a short-lived control connection, authenticates silently (trusted key or iCloud auto-trust,
-    /// never a pairing code), then asks for one encrypted `previewFrame`.
-    private static func requestPreview(from target: MacTarget) async -> PreviewResult {
+    /// Happy Eyeballs route race: LAN starts immediately, Tailscale starts after a 350ms head-start
+    /// (or immediately when no LAN candidate exists). First reachable route wins and cancels the rest.
+    private static func probeBestRoute(candidates: [MacRouteCandidate]) async -> PreviewResult {
+        guard !candidates.isEmpty else { return .unreachable }
+        if candidates.count == 1 {
+            return await requestPreview(from: candidates[0])
+        }
+        let hasLAN = candidates.contains { $0.route == .lan || $0.route == .usb }
+        return await withTaskGroup(of: PreviewResult.self) { group in
+            for (index, candidate) in candidates.enumerated() {
+                let delay: Duration = (hasLAN && candidate.route == .tailscale) ? lanHeadStart : .milliseconds(index * 40)
+                group.addTask {
+                    if delay > .zero {
+                        try? await Task.sleep(for: delay)
+                        if Task.isCancelled { return .unreachable }
+                    }
+                    return await requestPreview(from: candidate)
+                }
+            }
+            var fallback: PreviewResult = .unreachable
+            for await result in group {
+                switch result {
+                case .frame, .selfHost:
+                    group.cancelAll()
+                    return result
+                case .pairingRequired:
+                    // Keep racing briefly only if another route might auto-trust; otherwise take it immediately.
+                    fallback = result
+                    if candidates.count == 1 {
+                        group.cancelAll()
+                        return result
+                    }
+                case .unreachable:
+                    break
+                }
+            }
+            return fallback
+        }
+    }
+
+    /// Opens a short-lived control connection, authenticates silently (trusted key or iCloud/Tailscale auto-trust,
+    /// never pops a Host approval dialog), then asks for one encrypted `previewFrame`.
+    private static func requestPreview(from candidate: MacRouteCandidate) async -> PreviewResult {
         let proxy: TailnetRoute?
         let session: ControlSession
-        switch target {
+        switch candidate.target {
         case let .address(host, port):
             let route = TailnetRoute.resolve(host: host, port: port)
             proxy = route
@@ -123,33 +174,48 @@ final class PreviewFetcher {
         }
         let auth = ClientAuth(session: session, clientName: ClientSession.clientName)
         let result = OneShot<PreviewResult>()
-        return await withCheckedContinuation { continuation in
-            result.onResolve = { value in
-                session.close()
-                proxy?.close()
-                continuation.resume(returning: value)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                result.onResolve = { value in
+                    session.close()
+                    proxy?.close()
+                    continuation.resume(returning: value)
+                }
+                session.start(
+                    onMessage: { message in
+                        switch auth.handle(message) {
+                        case .accepted:
+                            session.send(.requestPreview(maxWidth: maxWidth))
+                        case .rejected, .awaitingApproval:
+                            result.resolve(.pairingRequired(
+                                route: candidate.route,
+                                target: candidate.target,
+                                hostID: auth.resolvedHostID,
+                                hostName: auth.resolvedHostName
+                            ))
+                        case .selfHost:
+                            result.resolve(.selfHost)
+                        case let .passthrough(.previewFrame(hostName, _, _, jpeg)):
+                            result.resolve(.frame(
+                                route: candidate.route,
+                                target: candidate.target,
+                                hostID: auth.resolvedHostID,
+                                hostName: hostName,
+                                jpeg: jpeg
+                            ))
+                        case .passthrough, .consumed:
+                            break
+                        }
+                    },
+                    onClose: { _ in result.resolve(.unreachable) }
+                )
+                Task {
+                    try? await Task.sleep(for: timeout)
+                    result.resolve(.unreachable)
+                }
             }
-            session.start(
-                onMessage: { message in
-                    switch auth.handle(message) {
-                    case .accepted:
-                        session.send(.requestPreview(maxWidth: maxWidth))
-                    case .rejected:
-                        result.resolve(.pairingRequired)
-                    case .selfHost:
-                        result.resolve(.selfHost)
-                    case let .passthrough(.previewFrame(hostName, _, _, jpeg)):
-                        result.resolve(.frame(hostName: hostName, jpeg: jpeg))
-                    case .passthrough, .consumed:
-                        break
-                    }
-                },
-                onClose: { _ in result.resolve(.unreachable) }
-            )
-            Task {
-                try? await Task.sleep(for: timeout)
-                result.resolve(.unreachable)
-            }
+        } onCancel: {
+            result.resolve(.unreachable)
         }
     }
 }

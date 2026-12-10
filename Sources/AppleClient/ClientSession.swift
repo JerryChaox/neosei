@@ -21,6 +21,8 @@ final class ClientSession {
         case idle
         case connecting
         case streaming(hostName: String)
+        /// Host popped a one-tap Trust prompt; user can tap Trust on the Host or enter the 6-digit code.
+        case awaitingApproval(hostName: String)
         /// The host doesn't trust this device yet and wants its 6-digit code.
         case pairingRequired(hostName: String, invalidCode: Bool)
         /// A live stream dropped; retrying with backoff.
@@ -30,6 +32,7 @@ final class ClientSession {
     }
 
     private(set) var connectionState: ConnectionState = .idle
+    private(set) var activeRoute: ConnectionRoute
     private(set) var fps = 0
     private(set) var rttMs: Int?
     private(set) var activeDisplay: DisplaySpec?
@@ -46,10 +49,15 @@ final class ClientSession {
     /// Last text exchanged with the host, so a synced value is never echoed back.
     @ObservationIgnored private var lastSyncedClipboard: String?
     @ObservationIgnored private var lastPasteboardChangeCount: Int?
-    @ObservationIgnored private let target: MacTarget
+    @ObservationIgnored private var activeTarget: MacTarget
+    @ObservationIgnored private let candidatesProvider: @MainActor () -> [MacRouteCandidate]
+    @ObservationIgnored private let onResolvedIdentity: (@MainActor (String, String, MacTarget) -> Void)?
     @ObservationIgnored private var mediaClient: MediaStreamClient?
     @ObservationIgnored private let proxies = TailnetProxies()
     @ObservationIgnored private var control: ControlSession?
+    @ObservationIgnored private var probeTask: Task<Void, Never>?
+    @ObservationIgnored private var activeRace: RouteRace?
+    @ObservationIgnored private var pendingProbes: [ObjectIdentifier: (session: ControlSession, proxy: TailnetRoute?, candidate: MacRouteCandidate)] = [:]
     /// Set once the host accepts our identity; the control channel is encrypted from then on.
     @ObservationIgnored private var mediaCipher: SessionCipher?
     @ObservationIgnored private var pairingCode: String?
@@ -64,8 +72,16 @@ final class ClientSession {
     @ObservationIgnored private var telemetryTask: Task<Void, Never>?
     @ObservationIgnored private var pingNonce: UInt64 = 0
 
-    init(target: MacTarget) {
-        self.target = target
+    init(
+        target: MacTarget,
+        initialRoute: ConnectionRoute = .tailscale,
+        candidatesProvider: (@MainActor () -> [MacRouteCandidate])? = nil,
+        onResolvedIdentity: (@MainActor (String, String, MacTarget) -> Void)? = nil
+    ) {
+        self.activeTarget = target
+        self.activeRoute = initialRoute
+        self.candidatesProvider = candidatesProvider ?? { [MacRouteCandidate(route: initialRoute, target: target)] }
+        self.onResolvedIdentity = onResolvedIdentity
         decoder.onRequestIDR = { [weak self] in
             Task { @MainActor in self?.requestIDR() }
         }
@@ -75,7 +91,7 @@ final class ClientSession {
 
     func connect() {
         switch connectionState {
-        case .idle, .closed, .failed, .pairingRequired: break
+        case .idle, .closed, .failed, .pairingRequired, .awaitingApproval: break
         case .connecting, .streaming, .reconnecting: return
         }
         reconnectTask?.cancel()
@@ -188,33 +204,141 @@ final class ClientSession {
         openControlChannel()
     }
 
+    private static let lanHeadStart: Duration = .milliseconds(350)
+
     private func openControlChannel() {
-        let session: ControlSession
-        switch target {
-        case let .address(host, controlPort):
-            let route = TailnetRoute.resolve(host: host, port: controlPort)
-            proxies.track(route)
-            session = ControlClient.connect(host: route.host, port: route.port)
-        case let .service(endpoint):
-            session = ControlClient.connect(endpoint: endpoint)
-        }
-        control = session
-        let sessionID = ObjectIdentifier(session)
-        let auth = ClientAuth(session: session, clientName: Self.clientName, pairingCode: pairingCode)
-        session.start(
-            onMessage: { [weak self] message in
-                // Auth runs on the connection queue so the rx cipher is live before the next frame.
-                let step = auth.handle(message)
-                Task { @MainActor in
-                    guard let self, let control = self.control, ObjectIdentifier(control) == sessionID else { return }
-                    self.handle(step)
-                }
-            },
-            onClose: { [weak self] error in
-                let reason = error?.localizedDescription
-                Task { @MainActor in self?.controlClosed(sessionID, reason: reason) }
+        let candidates = {
+            let live = candidatesProvider()
+            return live.isEmpty ? [MacRouteCandidate(route: activeRoute, target: activeTarget)] : live
+        }()
+        let race = RouteRace(totalCandidates: candidates.count)
+        activeRace = race
+        let hasLAN = candidates.contains { $0.route == .lan || $0.route == .usb }
+
+        let launchCandidate: (MacRouteCandidate) -> Void = { [weak self] candidate in
+            guard let self, self.activeRace === race, !race.hasWinner else { return }
+            let proxy: TailnetRoute?
+            let session: ControlSession
+            switch candidate.target {
+            case let .address(host, controlPort):
+                let route = TailnetRoute.resolve(host: host, port: controlPort)
+                proxy = route
+                session = ControlClient.connect(host: route.host, port: route.port)
+            case let .service(endpoint):
+                proxy = nil
+                session = ControlClient.connect(endpoint: endpoint)
             }
-        )
+            let sessionID = ObjectIdentifier(session)
+            self.pendingProbes[sessionID] = (session: session, proxy: proxy, candidate: candidate)
+            let auth = ClientAuth(
+                session: session,
+                clientName: Self.clientName,
+                pairingCode: self.pairingCode,
+                requestApproval: self.pairingCode == nil
+            )
+            session.start(
+                onMessage: { [weak self] message in
+                    guard let claim = race.claimOrMatch(sessionID) else {
+                        session.close()
+                        return
+                    }
+                    // Auth runs synchronously on the connection queue so rx cipher is live before the next frame.
+                    let step = auth.handle(message)
+                    let hostID = auth.resolvedHostID
+                    let hostName = auth.resolvedHostName
+                    Task { @MainActor in
+                        guard let self, self.activeRace === race else { return }
+                        if claim == .justWon {
+                            self.promoteWinningProbe(sessionID)
+                        }
+                        if let hostID, let hostName {
+                            self.onResolvedIdentity?(hostID, hostName, candidate.target)
+                        }
+                        guard let control = self.control, ObjectIdentifier(control) == sessionID else { return }
+                        self.handle(step)
+                    }
+                },
+                onClose: { [weak self] error in
+                    let reason = error?.localizedDescription
+                    let outcome = race.markClosed(sessionID)
+                    Task { @MainActor in
+                        guard let self, self.activeRace === race else { return }
+                        if let entry = self.pendingProbes.removeValue(forKey: sessionID) {
+                            entry.proxy?.close()
+                        }
+                        switch outcome {
+                        case .winnerClosed:
+                            self.controlClosed(sessionID, reason: reason)
+                        case .allFailed:
+                            self.allProbesFailed(reason: reason)
+                        case .loserClosed:
+                            break
+                        }
+                    }
+                }
+            )
+        }
+
+        // Start LAN (or immediate single/Tailscale) candidates at t = 0; delay Tailscale 350ms when LAN exists.
+        var delayed: [MacRouteCandidate] = []
+        for candidate in candidates {
+            if hasLAN && candidate.route == .tailscale {
+                delayed.append(candidate)
+            } else {
+                launchCandidate(candidate)
+            }
+        }
+        if !delayed.isEmpty {
+            probeTask = Task { [weak self] in
+                try? await Task.sleep(for: Self.lanHeadStart)
+                guard let self, !Task.isCancelled, self.activeRace === race, !race.hasWinner else { return }
+                for candidate in delayed {
+                    launchCandidate(candidate)
+                }
+            }
+        }
+    }
+
+    private func promoteWinningProbe(_ winnerID: ObjectIdentifier) {
+        probeTask?.cancel()
+        probeTask = nil
+        if let winner = pendingProbes.removeValue(forKey: winnerID) {
+            control = winner.session
+            activeTarget = winner.candidate.target
+            activeRoute = winner.candidate.route
+            if let proxy = winner.proxy {
+                proxies.track(proxy)
+            }
+        }
+        let losers = pendingProbes
+        pendingProbes = [:]
+        for (_, loser) in losers {
+            loser.session.close()
+            loser.proxy?.close()
+        }
+    }
+
+    private func allProbesFailed(reason: String?) {
+        probeTask?.cancel()
+        probeTask = nil
+        switch connectionState {
+        case .closed, .failed, .pairingRequired:
+            return
+        case .streaming, .reconnecting:
+            teardown()
+            if autoReconnect {
+                scheduleReconnect()
+            } else {
+                connectionState = .failed(reason ?? "Disconnected")
+            }
+        case .idle, .connecting, .awaitingApproval:
+            if autoReconnect {
+                teardown()
+                scheduleReconnect()
+            } else {
+                fail(reason ?? "Disconnected")
+            }
+        }
     }
 
     private func sendHelloIfReady() {
@@ -239,6 +363,10 @@ final class ClientSession {
             mediaCipher = cipher
             pairingCode = nil
             sendHelloIfReady()
+        case let .awaitingApproval(hostName):
+            autoReconnect = false
+            reconnectTask?.cancel()
+            connectionState = .awaitingApproval(hostName: hostName)
         case let .rejected(hostName, invalidCode):
             autoReconnect = false
             reconnectTask?.cancel()
@@ -329,7 +457,7 @@ final class ClientSession {
 
     private func openMediaChannel(port: UInt16) {
         mediaClient?.stop()
-        let host: String? = switch target {
+        let host: String? = switch activeTarget {
         case let .address(addr, _): addr
         case .service: control?.remoteHostString
         }
@@ -355,6 +483,15 @@ final class ClientSession {
     private func teardown() {
         resizeTask?.cancel()
         telemetryTask?.cancel()
+        probeTask?.cancel()
+        probeTask = nil
+        activeRace = nil
+        let probes = pendingProbes
+        pendingProbes = [:]
+        for (_, probe) in probes {
+            probe.session.close()
+            probe.proxy?.close()
+        }
         let control = self.control
         self.control = nil
         control?.close()
@@ -430,5 +567,45 @@ final class ClientSession {
         #else
         NSPasteboard.general.changeCount
         #endif
+    }
+}
+
+/// Thread-safe Happy Eyeballs coordinator: first probe to receive a Host message wins immediately
+/// on the connection queue; losing probes are closed and ignored.
+private final class RouteRace: @unchecked Sendable {
+    enum Claim { case justWon, existingWinner }
+    enum CloseOutcome { case winnerClosed, allFailed, loserClosed }
+
+    private let lock = NSLock()
+    private let totalCandidates: Int
+    private var winnerID: ObjectIdentifier?
+    private var closedBeforeWin = 0
+
+    init(totalCandidates: Int) {
+        self.totalCandidates = max(totalCandidates, 1)
+    }
+
+    var hasWinner: Bool {
+        lock.withLock { winnerID != nil }
+    }
+
+    func claimOrMatch(_ id: ObjectIdentifier) -> Claim? {
+        lock.withLock {
+            if let existing = winnerID {
+                return existing == id ? .existingWinner : nil
+            }
+            winnerID = id
+            return .justWon
+        }
+    }
+
+    func markClosed(_ id: ObjectIdentifier) -> CloseOutcome {
+        lock.withLock {
+            if let existing = winnerID {
+                return existing == id ? .winnerClosed : .loserClosed
+            }
+            closedBeforeWin += 1
+            return closedBeforeWin >= totalCandidates ? .allFailed : .loserClosed
+        }
     }
 }

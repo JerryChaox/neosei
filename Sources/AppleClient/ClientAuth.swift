@@ -16,6 +16,8 @@ final class ClientAuth: @unchecked Sendable {
         case consumed
         /// Control channel is now encrypted; use this cipher for the media stream.
         case accepted(mediaCipher: SessionCipher)
+        /// Host popped a one-tap Trust prompt and kept the socket open; user can tap Trust on Host or enter the 6-digit code.
+        case awaitingApproval(hostName: String)
         case rejected(hostName: String, invalidCode: Bool)
         /// Connected to this exact Mac's own host service — abort to prevent infinite mirror loop.
         case selfHost
@@ -31,14 +33,25 @@ final class ClientAuth: @unchecked Sendable {
     private let session: ControlSession
     private let clientName: String
     private let pairingCode: String?
+    private let requestApproval: Bool
     private let lock = NSLock()
+    private var hostID = ""
     private var hostName = ""
     private var ciphers: (control: SessionCipher, media: SessionCipher)?
 
-    init(session: ControlSession, clientName: String, pairingCode: String? = nil) {
+    var resolvedHostID: String? {
+        lock.withLock { hostID.isEmpty ? nil : hostID }
+    }
+
+    var resolvedHostName: String? {
+        lock.withLock { hostName.isEmpty ? nil : hostName }
+    }
+
+    init(session: ControlSession, clientName: String, pairingCode: String? = nil, requestApproval: Bool = false) {
         self.session = session
         self.clientName = clientName
         self.pairingCode = pairingCode
+        self.requestApproval = requestApproval
     }
 
     func handle(_ message: ControlMessage) -> Step {
@@ -53,6 +66,9 @@ final class ClientAuth: @unchecked Sendable {
         case let .authResult(accepted, reason):
             let (hostName, ciphers) = lock.withLock { (self.hostName, self.ciphers) }
             guard accepted else {
+                if reason == "approval_pending" {
+                    return .awaitingApproval(hostName: hostName)
+                }
                 return .rejected(hostName: hostName, invalidCode: reason == "invalid_code")
             }
             guard let ciphers else {
@@ -81,6 +97,7 @@ final class ClientAuth: @unchecked Sendable {
         }
         let ciphers = SessionCipher.derivePair(sharedSecret: sharedSecret, nonce: nonce, isHost: false)
         lock.withLock {
+            self.hostID = hostID
             self.hostName = hostName
             self.ciphers = ciphers
         }
@@ -93,7 +110,8 @@ final class ClientAuth: @unchecked Sendable {
             ephemeralPublicKey: clientEphemeral,
             signature: signature,
             autoTrustProof: proof,
-            pairingCode: pairingCode
+            pairingCode: pairingCode,
+            requestApproval: requestApproval ? true : nil
         ))
     }
 }

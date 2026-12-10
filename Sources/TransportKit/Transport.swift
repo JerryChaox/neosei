@@ -227,6 +227,7 @@ public final class ControlServer: @unchecked Sendable {
     public func start(
         port: UInt16 = NeoseiProtocol.defaultControlPort,
         serviceName: String? = nil,
+        hostID: String? = nil,
         onReady: (@Sendable (UInt16) -> Void)? = nil,
         onAccept: @escaping @Sendable (ControlSession) -> Void
     ) throws {
@@ -238,7 +239,11 @@ public final class ControlServer: @unchecked Sendable {
         let nwPort = port == 0 ? NWEndpoint.Port.any : (NWEndpoint.Port(rawValue: port) ?? .any)
         let listener = try NWListener(using: params, on: nwPort)
         if let serviceName {
-            listener.service = NWListener.Service(name: serviceName, type: NeoseiProtocol.bonjourServiceType)
+            var txt = NWTXTRecord()
+            if let hostID, !hostID.isEmpty {
+                txt["id"] = hostID
+            }
+            listener.service = NWListener.Service(name: serviceName, type: NeoseiProtocol.bonjourServiceType, txtRecord: txt)
         }
         listener.stateUpdateHandler = { [weak listener] state in
             if case .ready = state, let actualPort = listener?.port?.rawValue {

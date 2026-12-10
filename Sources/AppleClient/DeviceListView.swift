@@ -5,11 +5,25 @@ import SharedCore
 import SwiftUI
 import TransportKit
 
-struct MacEntry: Identifiable, Hashable {
-    let id: String
-    let name: String
+struct MacRouteCandidate: Hashable, Sendable {
     let route: ConnectionRoute
     let target: MacTarget
+}
+
+struct MacEntry: Identifiable, Hashable {
+    let id: String
+    let hostID: String?
+    let name: String
+    let route: ConnectionRoute
+    let candidates: [MacRouteCandidate]
+
+    var target: MacTarget { candidates[0].target }
+}
+
+private struct BonjourMac: Hashable {
+    let name: String
+    let hostID: String?
+    let endpoint: NWEndpoint
 }
 
 private struct SavedMac: Codable, Identifiable {
@@ -23,17 +37,19 @@ private struct SavedMac: Codable, Identifiable {
 @Observable
 final class MacDirectory {
     private(set) var discovered: [MacEntry] = []
+    private var bonjourMacs: [BonjourMac] = []
     private var saved: [SavedMac]
+    private var hostIDByAddress: [String: String]
+    private var hostNameByID: [String: String]
+
     @ObservationIgnored private let browser = BonjourHostBrowser()
     @ObservationIgnored private static let defaultsKey = "savedMacs"
-
-    var savedEntries: [MacEntry] {
-        saved.map {
-            MacEntry(id: $0.id.uuidString, name: $0.name, route: .tailscale, target: .address(host: $0.host, port: $0.port))
-        }
-    }
+    @ObservationIgnored private static let hostIDMapKey = "neosei.hostIDByAddress"
+    @ObservationIgnored private static let hostNameMapKey = "neosei.hostNameByID"
 
     init() {
+        hostIDByAddress = (UserDefaults.standard.dictionary(forKey: Self.hostIDMapKey) as? [String: String]) ?? [:]
+        hostNameByID = (UserDefaults.standard.dictionary(forKey: Self.hostNameMapKey) as? [String: String]) ?? [:]
         if let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
            let decoded = try? JSONDecoder().decode([SavedMac].self, from: data) {
             saved = decoded
@@ -49,8 +65,15 @@ final class MacDirectory {
 
     func startBrowsing() {
         browser.start { [weak self] results in
-            let endpoints = results.map(\.endpoint)
-            Task { @MainActor in self?.updateDiscovered(endpoints) }
+            let parsed: [BonjourMac] = results.compactMap { result in
+                guard case let .service(name, _, _, _) = result.endpoint else { return nil }
+                var hostID: String?
+                if case let .bonjour(txt) = result.metadata, let id = txt["id"], !id.isEmpty {
+                    hostID = id
+                }
+                return BonjourMac(name: name, hostID: hostID, endpoint: result.endpoint)
+            }
+            Task { @MainActor in self?.updateDiscovered(parsed) }
         }
     }
 
@@ -63,30 +86,157 @@ final class MacDirectory {
         persist()
     }
 
-    var allEntries: [MacEntry] { discovered + savedEntries + tailnetEntries }
-
-    /// Online Macs on the embedded tailnet that aren't already listed via Bonjour or saved by hand.
-    /// A Mac running Neosei's own `neosei-*` node wins over its system Tailscale node.
-    var tailnetEntries: [MacEntry] {
-        let tailscale = EmbeddedTailscale.shared
-        guard tailscale.isRunning else { return [] }
-        var seenNames = Set(discovered.map { Self.nameKey($0.name) } + saved.map { Self.nameKey($0.name) })
-        var seenHosts = Set(saved.map { $0.host.lowercased() })
-        var entries: [MacEntry] = []
-        for peer in tailscale.neoseiMacPeers + tailscale.onlineMacPeers {
-            let name = Self.nameKey(peer.displayName)
-            let hosts = [peer.ip.lowercased(), peer.dnsName.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))]
-            guard !seenNames.contains(name), seenHosts.isDisjoint(with: hosts) else { continue }
-            seenNames.insert(name)
-            seenHosts.formUnion(hosts)
-            entries.append(MacEntry(
-                id: "tailnet:\(peer.ip)",
-                name: peer.displayName,
-                route: .tailscale,
-                target: .address(host: peer.ip, port: NeoseiProtocol.defaultControlPort)
-            ))
+    /// Binds a permanent cryptographic `hostID` learned from `.authChallenge` to its address/name so
+    /// LAN, built-in Tailscale, and saved IPs for the same physical Mac always merge into one card.
+    func recordIdentity(hostID: String, hostName: String, for target: MacTarget) {
+        var changed = false
+        if !hostName.isEmpty, hostNameByID[hostID] != hostName {
+            hostNameByID[hostID] = hostName
+            UserDefaults.standard.set(hostNameByID, forKey: Self.hostNameMapKey)
+            changed = true
         }
-        return entries
+        if case let .address(host, _) = target {
+            let key = host.lowercased()
+            if hostIDByAddress[key] != hostID {
+                hostIDByAddress[key] = hostID
+                UserDefaults.standard.set(hostIDByAddress, forKey: Self.hostIDMapKey)
+                changed = true
+            }
+        }
+        if changed {
+            refreshDiscoveredProjection()
+        }
+    }
+
+    /// One unified card per physical Mac across LAN (Bonjour), built-in Tailscale, and saved IPs.
+    /// Candidates inside each card are ordered optimal-first: LAN → neosei-* Tailscale → system/saved Tailscale.
+    var allEntries: [MacEntry] {
+        struct Bucket {
+            var hostID: String?
+            var name: String
+            var nameKeys: Set<String>
+            var candidates: [MacRouteCandidate]
+        }
+
+        let localHostID = ClientAuth.localHostID
+        var buckets: [Bucket] = []
+
+        func merge(hostID: String?, name: String, candidate: MacRouteCandidate) {
+            if let localHostID, let hostID, hostID == localHostID { return }
+            let nKey = Self.nameKey(name)
+            let resolvedName = hostID.flatMap { hostNameByID[$0] } ?? name
+
+            if let idx = buckets.firstIndex(where: { bucket in
+                if let h1 = bucket.hostID, let h2 = hostID {
+                    return h1 == h2
+                }
+                if !nKey.isEmpty, bucket.nameKeys.contains(nKey) {
+                    return true
+                }
+                return false
+            }) {
+                if buckets[idx].hostID == nil, let hostID {
+                    buckets[idx].hostID = hostID
+                    if let known = hostNameByID[hostID] {
+                        buckets[idx].name = known
+                    }
+                }
+                if !nKey.isEmpty { buckets[idx].nameKeys.insert(nKey) }
+                if !buckets[idx].candidates.contains(candidate) {
+                    buckets[idx].candidates.append(candidate)
+                }
+            } else {
+                var keys: Set<String> = []
+                if !nKey.isEmpty { keys.insert(nKey) }
+                let resolvedKey = Self.nameKey(resolvedName)
+                if !resolvedKey.isEmpty { keys.insert(resolvedKey) }
+                buckets.append(Bucket(
+                    hostID: hostID,
+                    name: resolvedName,
+                    nameKeys: keys,
+                    candidates: [candidate]
+                ))
+            }
+        }
+
+        // 1. LAN (Bonjour) — highest priority
+        for mac in bonjourMacs {
+            merge(
+                hostID: mac.hostID,
+                name: mac.name,
+                candidate: MacRouteCandidate(route: .lan, target: .service(mac.endpoint))
+            )
+        }
+
+        // 2. Built-in Tailscale (`neosei-*` peers first, then other online macOS peers)
+        let tailscale = EmbeddedTailscale.shared
+        if tailscale.isRunning {
+            for peer in tailscale.neoseiMacPeers + tailscale.onlineMacPeers {
+                let ip = peer.ip
+                let knownID = hostIDByAddress[ip.lowercased()]
+                merge(
+                    hostID: knownID,
+                    name: peer.displayName,
+                    candidate: MacRouteCandidate(route: .tailscale, target: .address(host: ip, port: NeoseiProtocol.defaultControlPort))
+                )
+            }
+        }
+
+        // 3. Manually saved Macs
+        for item in saved {
+            let knownID = hostIDByAddress[item.host.lowercased()]
+            let route: ConnectionRoute = EmbeddedTailscale.isTailscaleAddress(item.host) ? .tailscale : .lan
+            merge(
+                hostID: knownID,
+                name: item.name,
+                candidate: MacRouteCandidate(route: route, target: .address(host: item.host, port: item.port))
+            )
+        }
+
+        return buckets.map { bucket in
+            let sortedCandidates = bucket.candidates.sorted { lhs, rhs in
+                Self.routePriority(lhs.route) < Self.routePriority(rhs.route)
+            }
+            let canonicalID: String
+            if let hostID = bucket.hostID {
+                canonicalID = "host:\(hostID)"
+            } else {
+                let nKey = Self.nameKey(bucket.name)
+                canonicalID = nKey.isEmpty ? "mac:\(bucket.name)" : "name:\(nKey)"
+            }
+            return MacEntry(
+                id: canonicalID,
+                hostID: bucket.hostID,
+                name: bucket.name,
+                route: sortedCandidates[0].route,
+                candidates: sortedCandidates
+            )
+        }
+        .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    /// Returns the latest live route candidates for a Mac (e.g. during mid-session Wi-Fi ↔ 5G failover).
+    func candidates(for mac: MacEntry) -> [MacRouteCandidate] {
+        let entries = allEntries
+        if let hostID = mac.hostID, let live = entries.first(where: { $0.hostID == hostID }) {
+            return live.candidates
+        }
+        if let live = entries.first(where: { $0.id == mac.id }) {
+            return live.candidates
+        }
+        let targetKey = Self.nameKey(mac.name)
+        if !targetKey.isEmpty, let live = entries.first(where: { Self.nameKey($0.name) == targetKey }) {
+            return live.candidates
+        }
+        return mac.candidates
+    }
+
+    private static func routePriority(_ route: ConnectionRoute) -> Int {
+        switch route {
+        case .usb: 0
+        case .lan: 1
+        case .tailscale: 2
+        }
     }
 
     /// "Mac mini", "mac-mini" and "jiawei’s MacBook Pro" / "jiaweis-macbook-pro" compare equal.
@@ -95,25 +245,52 @@ final class MacDirectory {
     }
 
     func isSaved(_ mac: MacEntry) -> Bool {
-        saved.contains { $0.id.uuidString == mac.id }
+        saved.contains { item in
+            mac.candidates.contains { candidate in
+                if case let .address(host, port) = candidate.target {
+                    return host.lowercased() == item.host.lowercased() && port == item.port
+                }
+                return false
+            }
+        }
     }
 
     func remove(_ mac: MacEntry) {
-        saved.removeAll { $0.id.uuidString == mac.id }
+        let hosts = Set(mac.candidates.compactMap { candidate -> String? in
+            if case let .address(host, _) = candidate.target { return host.lowercased() }
+            return nil
+        })
+        saved.removeAll { hosts.contains($0.host.lowercased()) }
         persist()
     }
 
-    private func updateDiscovered(_ endpoints: [NWEndpoint]) {
+    private func updateDiscovered(_ macs: [BonjourMac]) {
         #if os(macOS)
         let localHostName = Host.current().localizedName
+        let localHostID = ClientAuth.localHostID
         #else
         let localHostName: String? = nil
+        let localHostID: String? = nil
         #endif
-        discovered = endpoints.compactMap { endpoint in
-            guard case let .service(name, _, _, _) = endpoint, name != localHostName else { return nil }
-            return MacEntry(id: "bonjour:\(name)", name: name, route: .lan, target: .service(endpoint))
+        bonjourMacs = macs.filter { mac in
+            if let localHostID, let id = mac.hostID, id == localHostID { return false }
+            if let localHostName, mac.name == localHostName { return false }
+            return true
         }
         .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        refreshDiscoveredProjection()
+    }
+
+    private func refreshDiscoveredProjection() {
+        discovered = bonjourMacs.map { mac in
+            MacEntry(
+                id: mac.hostID.map { "host:\($0)" } ?? "bonjour:\(mac.name)",
+                hostID: mac.hostID,
+                name: mac.hostID.flatMap { hostNameByID[$0] } ?? mac.name,
+                route: .lan,
+                candidates: [MacRouteCandidate(route: .lan, target: .service(mac.endpoint))]
+            )
+        }
     }
 
     var onlineTailnetMacCount: Int {
@@ -135,7 +312,7 @@ struct DeviceListView: View {
 
     @State private var showAddSheet = false
     @State private var showTailscale = false
-    @State private var dismissedTailscalePrompt = false
+    @AppStorage("neosei.tailscalePromptDismissed") private var dismissedTailscalePrompt = false
     @State private var showTailscaleConnectedToast = false
     @State private var sawNeedsLogin = false
     @State private var focusedID: MacEntry.ID?
@@ -168,6 +345,9 @@ struct DeviceListView: View {
                 }
             }
             .onAppear {
+                previews.onResolvedIdentity = { [directory] hostID, hostName, target in
+                    directory.recordIdentity(hostID: hostID, hostName: hostName, for: target)
+                }
                 directory.startBrowsing()
                 previews.refresh(macs)
                 if case .needsLogin = tailscale.state { sawNeedsLogin = true }
@@ -183,7 +363,6 @@ struct DeviceListView: View {
                 switch newState {
                 case .needsLogin:
                     sawNeedsLogin = true
-                    dismissedTailscalePrompt = false
                 case .running:
                     guard sawNeedsLogin else { break }
                     sawNeedsLogin = false
@@ -256,7 +435,7 @@ struct DeviceListView: View {
     private func card(_ mac: MacEntry) -> some View {
         PreviewCard(
             name: displayName(mac),
-            route: mac.route,
+            route: previews.activeRoute[mac.id] ?? mac.route,
             isOnline: previews.isOnline(mac),
             needsPairing: previews.needsPairing[mac.id] == true,
             image: previews.image(for: mac)
@@ -319,7 +498,7 @@ struct DeviceListView: View {
 
     @ViewBuilder
     private var tailscalePromptPill: some View {
-        if case let .needsLogin(url) = tailscale.state, !dismissedTailscalePrompt {
+        if case let .needsLogin(url) = tailscale.state, !dismissedTailscalePrompt, directory.discovered.isEmpty {
             HStack(spacing: 10) {
                 Image(systemName: "network")
                     .font(.subheadline.weight(.semibold))
@@ -385,6 +564,11 @@ private struct PreviewCard: View {
         Button(action: action) {
             screen
                 .aspectRatio(16 / 10, contentMode: .fit)
+                .overlay {
+                    if needsPairing {
+                        trustScrim
+                    }
+                }
                 .clipShape(Self.screenShape)
                 .overlay(alignment: .bottomLeading) { caption.padding(12) }
                 .padding(6)
@@ -393,6 +577,24 @@ private struct PreviewCard: View {
         }
         .buttonStyle(PressScaleStyle())
         .accessibilityLabel(name)
+    }
+
+    private var trustScrim: some View {
+        ZStack {
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .opacity(0.65)
+            HStack(spacing: 6) {
+                Image(systemName: "lock.open.fill")
+                Text("Trust")
+            }
+            .font(.subheadline.weight(.semibold))
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .fixedSize()
+            .glassEffect(.regular.interactive(), in: .capsule)
+            .shadow(color: .black.opacity(0.25), radius: 14, y: 6)
+        }
     }
 
     @ViewBuilder

@@ -3,6 +3,7 @@ import SwiftUI
 
 struct StreamView: View {
     let mac: MacEntry
+    let directory: MacDirectory
     let onExit: () -> Void
 
     @State private var session: ClientSession
@@ -14,10 +15,18 @@ struct StreamView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
 
-    init(mac: MacEntry, onExit: @escaping () -> Void) {
+    init(mac: MacEntry, directory: MacDirectory, onExit: @escaping () -> Void) {
         self.mac = mac
+        self.directory = directory
         self.onExit = onExit
-        _session = State(initialValue: ClientSession(target: mac.target))
+        _session = State(initialValue: ClientSession(
+            target: mac.target,
+            initialRoute: mac.route,
+            candidatesProvider: { directory.candidates(for: mac) },
+            onResolvedIdentity: { hostID, hostName, target in
+                directory.recordIdentity(hostID: hostID, hostName: hostName, for: target)
+            }
+        ))
     }
 
     var body: some View {
@@ -118,8 +127,10 @@ struct StreamView: View {
             .padding(.vertical, 12)
             .glassEffect(.regular.interactive(), in: .capsule)
             .help(failureReason ?? "")
+        case let .awaitingApproval(hostName):
+            PairingCard(hostName: hostName, invalidCode: false, awaitingHostTrust: true, onSubmit: session.submitPairingCode, onCancel: exit)
         case let .pairingRequired(hostName, invalidCode):
-            PairingCard(hostName: hostName, invalidCode: invalidCode, onSubmit: session.submitPairingCode, onCancel: exit)
+            PairingCard(hostName: hostName, invalidCode: invalidCode, awaitingHostTrust: false, onSubmit: session.submitPairingCode, onCancel: exit)
         case .reconnecting:
             HStack(spacing: 10) {
                 ProgressView()
@@ -141,8 +152,10 @@ struct StreamView: View {
     }
 
     private var isPairing: Bool {
-        if case .pairingRequired = session.connectionState { return true }
-        return false
+        switch session.connectionState {
+        case .pairingRequired, .awaitingApproval: true
+        default: false
+        }
     }
 
     private var failureReason: String? {
@@ -177,6 +190,7 @@ struct StreamView: View {
 private struct PairingCard: View {
     let hostName: String
     let invalidCode: Bool
+    let awaitingHostTrust: Bool
     let onSubmit: (String) -> Void
     let onCancel: () -> Void
 
@@ -187,10 +201,18 @@ private struct PairingCard: View {
     private static let length = 6
 
     var body: some View {
-        VStack(spacing: 20) {
+        VStack(spacing: 18) {
             Label(hostName, systemImage: "lock.shield")
                 .font(.headline)
                 .lineLimit(1)
+            if awaitingHostTrust {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.mini)
+                    Text("Trust on Mac")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
             digits
                 .background {
                     TextField("", text: $code)
