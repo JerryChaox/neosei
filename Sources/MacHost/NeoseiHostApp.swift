@@ -1,10 +1,9 @@
-import ApplicationServices
-import CoreGraphics
 import SwiftUI
 
 @main
 struct NeoseiHostApp: App {
     @State private var host: HostServer
+    @State private var permissions = Permissions()
 
     init() {
         let host = HostServer()
@@ -14,16 +13,23 @@ struct NeoseiHostApp: App {
 
     var body: some Scene {
         MenuBarExtra("Neosei", systemImage: host.isStreaming ? "display.2" : "display") {
-            HostPopover(host: host)
+            HostPopover(host: host, permissions: permissions)
         }
         .menuBarExtraStyle(.window)
+
+        Window("Neosei Setup", id: OnboardingView.windowID) {
+            OnboardingView(permissions: permissions)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentSize)
+        .defaultLaunchBehavior(permissions.allGranted ? .suppressed : .presented)
     }
 }
 
 private struct HostPopover: View {
     let host: HostServer
-    @State private var hasScreenPermission = CGPreflightScreenCaptureAccess()
-    @State private var hasAccessibilityPermission = AXIsProcessTrusted()
+    let permissions: Permissions
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -50,26 +56,26 @@ private struct HostPopover: View {
 
             Divider()
 
-            permissionRow("Screen", systemImage: "rectangle.dashed", granted: hasScreenPermission) {
-                CGRequestScreenCaptureAccess()
-                hasScreenPermission = CGPreflightScreenCaptureAccess()
-            }
-            permissionRow("Control", systemImage: "cursorarrow", granted: hasAccessibilityPermission) {
-                let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-                hasAccessibilityPermission = AXIsProcessTrustedWithOptions(options)
-            }
+            permissionRow("Screen", systemImage: "rectangle.dashed", granted: permissions.screen, action: permissions.requestScreen)
+            permissionRow("Control", systemImage: "cursorarrow", granted: permissions.accessibility, action: permissions.requestAccessibility)
 
             Divider()
 
-            Button("Quit") { NSApplication.shared.terminate(nil) }
-                .keyboardShortcut("q")
+            HStack {
+                Button("Quit") { NSApplication.shared.terminate(nil) }
+                    .keyboardShortcut("q")
+                Spacer()
+                if !permissions.allGranted || permissions.needsRelaunch {
+                    Button("Setup…") {
+                        openWindow(id: OnboardingView.windowID)
+                        NSApplication.shared.activate()
+                    }
+                }
+            }
         }
         .padding(14)
         .frame(width: 240)
-        .onAppear {
-            hasScreenPermission = CGPreflightScreenCaptureAccess()
-            hasAccessibilityPermission = AXIsProcessTrusted()
-        }
+        .onAppear { permissions.refresh() }
     }
 
     private var statusText: String {

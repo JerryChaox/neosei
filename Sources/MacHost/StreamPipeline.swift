@@ -7,8 +7,8 @@ import SharedCore
 import TransportKit
 import VideoToolbox
 
-/// Captures one virtual display with ScreenCaptureKit and streams it as HEVC over `MediaUDPSender`
-/// using the locked wire format: a `.config` packet before every keyframe, then raw HVCC frames.
+/// Captures one virtual display with ScreenCaptureKit and streams it as HEVC plus system audio, using the locked
+/// wire formats: a `.config` packet before every keyframe, then raw HVCC frames; audio as 48 kHz stereo Int16 LE PCM.
 final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     struct Stats { var frames = 0; var bytes = 0 }
 
@@ -19,6 +19,7 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private let sender: any MediaFrameSink
     private let encoder: VTCompressionSession
     private let captureQueue = DispatchQueue(label: "com.neosei.host.capture", qos: .userInteractive)
+    private let audioQueue = DispatchQueue(label: "com.neosei.host.audio", qos: .userInteractive)
 
     private let lock = NSLock()
     private var stream: SCStream?
@@ -30,13 +31,23 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var latestFrame: CVPixelBuffer?
     private var lastPTS = CMTime.invalid
 
+    // ABR state, confined to `captureQueue` (the same queue that submits frames to the encoder).
+    private static let bitrateLadder = [8_000_000, 5_000_000, 3_000_000]
+    private let maxBitrate: Int
+    private var targetBitrate: Int
+    private var lastDropAt: UInt64 = 0
+    private var lastStepDownAt: UInt64 = 0
+    private var lastBitrateChangeAt: UInt64 = 0
+
     init(displayID: CGDirectDisplayID, width: Int, height: Int, refreshRate: Int, sender: any MediaFrameSink) throws {
         self.displayID = displayID
         self.width = width
         self.height = height
         self.refreshRate = refreshRate
         self.sender = sender
-        self.encoder = try Self.makeEncoder(width: width, height: height, refreshRate: refreshRate)
+        self.maxBitrate = refreshRate >= 120 ? 18_000_000 : 12_000_000
+        self.targetBitrate = maxBitrate
+        self.encoder = try Self.makeEncoder(width: width, height: height, refreshRate: refreshRate, bitrate: maxBitrate)
         super.init()
     }
 
@@ -53,9 +64,14 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.showsCursor = true
         config.queueDepth = 3
+        config.capturesAudio = true
+        config.sampleRate = 48_000
+        config.channelCount = 2
+        config.excludesCurrentProcessAudio = true
 
         let stream = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
+        try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
 
         let alreadyStopped = lock.withLock {
             if !stopped { self.stream = stream }
@@ -87,6 +103,35 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     func requestKeyframe() {
         lock.withLock { forceKeyframe = true }
         captureQueue.async { [weak self] in self?.resendLatestAsKeyframe() }
+    }
+
+    /// The transport dropped a stale frame: step the bitrate down the ladder, at most once per 1.5s.
+    func notifyCongestion() {
+        captureQueue.async { [weak self] in
+            guard let self else { return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            self.lastDropAt = now
+            guard now - self.lastStepDownAt >= 1_500_000_000,
+                  let lower = Self.bitrateLadder.first(where: { $0 < self.targetBitrate })
+            else { return }
+            self.lastStepDownAt = now
+            self.applyBitrate(lower, at: now)
+        }
+    }
+
+    /// Called per encoded frame on `captureQueue`: +2 Mbps after every 5s without drops, up to `maxBitrate`.
+    private func recoverBitrateIfIdle() {
+        guard targetBitrate < maxBitrate else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard now - lastDropAt >= 5_000_000_000, now - lastBitrateChangeAt >= 5_000_000_000 else { return }
+        applyBitrate(min(maxBitrate, targetBitrate + 2_000_000), at: now)
+    }
+
+    private func applyBitrate(_ bitrate: Int, at now: UInt64) {
+        targetBitrate = bitrate
+        lastBitrateChangeAt = now
+        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
+        hostLog.info("ABR target \(bitrate / 1_000_000, privacy: .public) Mbps")
     }
 
     var latestPixelBuffer: CVPixelBuffer? {
@@ -126,8 +171,15 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen,
-              let info = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+        switch type {
+        case .screen: handleScreen(sampleBuffer)
+        case .audio: handleAudio(sampleBuffer)
+        default: break
+        }
+    }
+
+    private func handleScreen(_ sampleBuffer: CMSampleBuffer) {
+        guard let info = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let rawStatus = info.first?[.status] as? Int,
               SCFrameStatus(rawValue: rawStatus) == .complete,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)
@@ -147,6 +199,69 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         hostLog.error("SCStream stopped: \(error.localizedDescription, privacy: .public)")
     }
 
+    private func handleAudio(_ sampleBuffer: CMSampleBuffer) {
+        guard !lock.withLock({ stopped }), let pcm = Self.interleavedStereoInt16(sampleBuffer) else { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        sender.sendFrame(payload: pcm, kind: .audio, flags: [], timestampUs: UInt64(max(0, CMTimeGetSeconds(pts)) * 1_000_000))
+    }
+
+    /// Converts SCK's 48 kHz PCM (Float32 or Int16, interleaved or planar) to the wire's interleaved stereo Int16 LE.
+    private static func interleavedStereoInt16(_ sampleBuffer: CMSampleBuffer) -> Data? {
+        guard let format = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
+              asbd.mFormatID == kAudioFormatLinearPCM, asbd.mSampleRate == 48_000
+        else { return nil }
+        let isFloat = asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0
+        let isPlanar = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
+        let channels = Int(asbd.mChannelsPerFrame)
+        let sampleBytes = isFloat ? 4 : 2
+        guard channels > 0, Int(asbd.mBitsPerChannel) == sampleBytes * 8 else { return nil }
+        let frames = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard frames > 0 else { return nil }
+
+        var listSize = 0
+        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer, bufferListSizeNeededOut: &listSize, bufferListOut: nil, bufferListSize: 0,
+            blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: nil
+        )
+        let listMemory = UnsafeMutableRawPointer.allocate(byteCount: listSize, alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { listMemory.deallocate() }
+        let list = listMemory.bindMemory(to: AudioBufferList.self, capacity: 1)
+        var retainedBlock: CMBlockBuffer?
+        guard CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer, bufferListSizeNeededOut: nil, bufferListOut: list, bufferListSize: listSize,
+            blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, blockBufferOut: &retainedBlock
+        ) == noErr else { return nil }
+
+        let buffers = UnsafeMutableAudioBufferListPointer(list)
+        let samplesPerBuffer = isPlanar ? frames : frames * channels
+        guard buffers.count >= (isPlanar ? channels : 1),
+              buffers.prefix(isPlanar ? channels : 1).allSatisfy({ $0.mData != nil && Int($0.mDataByteSize) >= samplesPerBuffer * sampleBytes })
+        else { return nil }
+
+        var pcm = Data(count: frames * 4)
+        pcm.withUnsafeMutableBytes { raw in
+            let out = raw.bindMemory(to: Int16.self)
+            for frame in 0..<frames {
+                for outChannel in 0..<2 {
+                    let channel = min(outChannel, channels - 1)
+                    let data = buffers[isPlanar ? channel : 0].mData!
+                    let index = isPlanar ? frame : frame * channels + channel
+                    let sample: Int16
+                    if isFloat {
+                        let value = data.assumingMemoryBound(to: Float.self)[index]
+                        sample = value.isNaN ? 0 : Int16((min(max(value, -1), 1) * 32767).rounded())
+                    } else {
+                        sample = data.assumingMemoryBound(to: Int16.self)[index]
+                    }
+                    out[frame * 2 + outChannel] = sample.littleEndian
+                }
+            }
+        }
+        return pcm
+    }
+
     // MARK: - Encode & Send
 
     private func encode(_ pixelBuffer: CVPixelBuffer, at requestedPTS: CMTime, forceKeyframe: Bool) {
@@ -156,6 +271,7 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             lastPTS = pts
             return pts
         }
+        recoverBitrateIfIdle()
         let frameDuration = CMTime(value: 1, timescale: CMTimeScale(max(refreshRate, 1)))
         let frameProperties = forceKeyframe ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
         let status = VTCompressionSessionEncodeFrame(
@@ -227,7 +343,7 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
     }
 
-    private static func makeEncoder(width: Int, height: Int, refreshRate: Int) throws -> VTCompressionSession {
+    private static func makeEncoder(width: Int, height: Int, refreshRate: Int, bitrate: Int) throws -> VTCompressionSession {
         let spec: [CFString: Any] = [
             kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true,
             kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true,
@@ -249,7 +365,6 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             throw NSError(domain: "StreamPipeline", code: Int(status), userInfo: [NSLocalizedDescriptionKey: "VTCompressionSessionCreate failed: \(status)"])
         }
 
-        let bitrate = refreshRate >= 120 ? 18_000_000 : 12_000_000
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)

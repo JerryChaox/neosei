@@ -27,6 +27,9 @@ final class HostServer {
     @ObservationIgnored private var pipeline: StreamPipeline?
     @ObservationIgnored private var input: InputInjector?
     @ObservationIgnored private var statsTask: Task<Void, Never>?
+    @ObservationIgnored private var clipboardTask: Task<Void, Never>?
+    /// Includes our own writes of client text, so they are never echoed back.
+    @ObservationIgnored private var lastLocalPasteboardChangeCount = NSPasteboard.general.changeCount
     /// Display/pipeline reconfiguration awaits across suspension points; chaining keeps hello → resize → resize ordered.
     @ObservationIgnored private var reconfiguration: Task<Void, Never>?
 
@@ -36,14 +39,20 @@ final class HostServer {
             let server = ControlServer()
             let mediaServer = MediaStreamServer()
             do {
-                try mediaServer.start(port: NeoseiProtocol.defaultMediaPort) { [weak self] in
-                    DispatchQueue.main.async {
-                        MainActor.assumeIsolated {
-                            hostLog.info("Media stream client connected; requesting keyframe")
-                            self?.pipeline?.requestKeyframe()
+                try mediaServer.start(
+                    port: NeoseiProtocol.defaultMediaPort,
+                    onClientConnected: { [weak self] in
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                hostLog.info("Media stream client connected; requesting keyframe")
+                                self?.pipeline?.requestKeyframe()
+                            }
                         }
+                    },
+                    onFrameDropped: { [weak self] in
+                        DispatchQueue.main.async { MainActor.assumeIsolated { self?.pipeline?.notifyCongestion() } }
                     }
-                }
+                )
                 try server.start(port: NeoseiProtocol.defaultControlPort, serviceName: hostName) { [weak self] session in
                     DispatchQueue.main.async { MainActor.assumeIsolated { self?.accept(session) } }
                 }
@@ -101,6 +110,7 @@ final class HostServer {
                 return
             }
             connectedClientName = clientName
+            startClipboardSync(to: source)
             reconfigure { await $0.beginStreaming(spec: spec, clientHost: clientHost, mediaPort: mediaPort, for: source) }
         case let .displayResize(spec):
             reconfigure { await $0.resize(to: spec) }
@@ -109,6 +119,7 @@ final class HostServer {
         case let .clipboard(text):
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
+            lastLocalPasteboardChangeCount = NSPasteboard.general.changeCount
         case .requestIDR:
             pipeline?.requestKeyframe()
         case let .ping(nonce, sentAtUs):
@@ -145,6 +156,8 @@ final class HostServer {
     }
 
     private func endSession() {
+        clipboardTask?.cancel()
+        clipboardTask = nil
         stopPipeline()
         mediaServer?.closeClient()
         display?.invalidate()
@@ -153,6 +166,27 @@ final class HostServer {
         session?.close()
         session = nil
         connectedClientName = nil
+    }
+
+    // MARK: - Clipboard
+
+    private static let maxClipboardBytes = 1_000_000
+
+    private func startClipboardSync(to source: ControlSession) {
+        clipboardTask?.cancel()
+        lastLocalPasteboardChangeCount = NSPasteboard.general.changeCount
+        clipboardTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard let self, self.session === source else { return }
+                let pasteboard = NSPasteboard.general
+                guard pasteboard.changeCount != self.lastLocalPasteboardChangeCount else { continue }
+                self.lastLocalPasteboardChangeCount = pasteboard.changeCount
+                if let text = pasteboard.string(forType: .string), text.utf8.count <= Self.maxClipboardBytes {
+                    source.send(.clipboard(text: text))
+                }
+            }
+        }
     }
 
     // MARK: - Preview
