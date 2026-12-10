@@ -178,6 +178,7 @@ struct DeviceListView: View {
             name: displayName(mac),
             route: mac.route,
             isOnline: previews.isOnline(mac),
+            needsPairing: previews.needsPairing[mac.id] == true,
             image: previews.image(for: mac)
         ) {
             onConnect(mac)
@@ -230,6 +231,7 @@ private struct PreviewCard: View {
     let name: String
     let route: ConnectionRoute
     let isOnline: Bool
+    let needsPairing: Bool
     let image: PlatformImage?
     let action: () -> Void
 
@@ -276,6 +278,11 @@ private struct PreviewCard: View {
             Circle()
                 .fill(dotColor)
                 .frame(width: 7, height: 7)
+            if needsPairing && image == nil {
+                Image(systemName: "lock.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
         }
         .font(.subheadline.weight(.medium))
         .padding(.horizontal, 14)
