@@ -25,6 +25,10 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var stopped = false
     private var forceKeyframe = true
     private var stats = Stats()
+    private var emittedFrames = 0
+    /// Last captured frame: re-encoded as a keyframe on demand because SCK delivers nothing while the screen is static.
+    private var latestFrame: CVPixelBuffer?
+    private var lastPTS = CMTime.invalid
 
     init(displayID: CGDirectDisplayID, width: Int, height: Int, refreshRate: Int, sender: MediaUDPSender) throws {
         self.displayID = displayID
@@ -61,6 +65,12 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         try await stream.startCapture()
         if lock.withLock({ stopped }) {
             try? await stream.stopCapture()
+            return
+        }
+        // A static desktop yields a single frame; if its packets drop the client would stay black.
+        captureQueue.asyncAfter(deadline: .now() + .milliseconds(400)) { [weak self] in
+            guard let self, self.lock.withLock({ self.emittedFrames <= 1 }) else { return }
+            self.resendLatestAsKeyframe()
         }
     }
 
@@ -76,6 +86,22 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     func requestKeyframe() {
         lock.withLock { forceKeyframe = true }
+        captureQueue.async { [weak self] in self?.resendLatestAsKeyframe() }
+    }
+
+    var latestPixelBuffer: CVPixelBuffer? {
+        lock.withLock { latestFrame }
+    }
+
+    /// Runs on `captureQueue` so submissions stay serialized with live capture.
+    private func resendLatestAsKeyframe() {
+        let frame: CVPixelBuffer? = lock.withLock {
+            guard !stopped, let latestFrame else { return nil }
+            forceKeyframe = false
+            return latestFrame
+        }
+        guard let frame else { return }
+        encode(frame, at: CMClockGetTime(CMClockGetHostTimeClock()), forceKeyframe: true)
     }
 
     func drainStats() -> Stats {
@@ -109,36 +135,46 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
         let forceKey: Bool? = lock.withLock {
             guard !stopped else { return nil }
+            latestFrame = pixelBuffer
             defer { forceKeyframe = false }
             return forceKeyframe
         }
         guard let forceKey else { return }
+        encode(pixelBuffer, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer), forceKeyframe: forceKey)
+    }
 
-        let frameProperties = forceKey ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
+    func stream(_ stream: SCStream, didStopWithError error: any Error) {
+        hostLog.error("SCStream stopped: \(error.localizedDescription, privacy: .public)")
+    }
+
+    // MARK: - Encode & Send
+
+    private func encode(_ pixelBuffer: CVPixelBuffer, at requestedPTS: CMTime, forceKeyframe: Bool) {
+        // VideoToolbox rejects non-increasing timestamps; a resent frame may race a fresh capture.
+        let pts = lock.withLock {
+            let pts = lastPTS.isValid && requestedPTS <= lastPTS ? lastPTS + CMTime(value: 1, timescale: 1_000_000) : requestedPTS
+            lastPTS = pts
+            return pts
+        }
+        let frameProperties = forceKeyframe ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
         let status = VTCompressionSessionEncodeFrame(
             encoder,
             imageBuffer: pixelBuffer,
-            presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
+            presentationTimeStamp: pts,
             duration: .invalid,
             frameProperties: frameProperties,
             infoFlagsOut: nil
         ) { [weak self] status, _, encoded in
             guard status == noErr, let encoded else {
-                hostLog.error("HEVC encode failed: \(status)")
+                hostLog.error("HEVC encode failed: \(status, privacy: .public)")
                 return
             }
             self?.send(encoded)
         }
         if status != noErr {
-            hostLog.error("HEVC encode submit failed: \(status)")
+            hostLog.error("HEVC encode submit failed: \(status, privacy: .public)")
         }
     }
-
-    func stream(_ stream: SCStream, didStopWithError error: any Error) {
-        hostLog.error("SCStream stopped: \(error.localizedDescription)")
-    }
-
-    // MARK: - Encode & Send
 
     private func send(_ sample: CMSampleBuffer) {
         guard let block = CMSampleBufferGetDataBuffer(sample) else { return }
@@ -161,6 +197,7 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         sender.sendFrame(payload: payload, kind: .video, flags: isKey ? [.keyframe] : [], timestampUs: timestampUs)
 
         lock.withLock {
+            emittedFrames += 1
             stats.frames += 1
             stats.bytes += length
         }

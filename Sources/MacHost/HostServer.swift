@@ -7,7 +7,8 @@ import TransportKit
 
 let hostLog = Logger(subsystem: "com.jerrychaox.neosei.host", category: "host")
 
-/// Serves one client at a time: a virtual display sized to the client, streamed while the session lives.
+/// Streams to one client at a time: a virtual display sized to the client, streamed while the session lives.
+/// Other connections may ask for a one-shot preview without disturbing the active stream.
 @MainActor @Observable
 final class HostServer {
     private(set) var isHosting = false
@@ -19,6 +20,8 @@ final class HostServer {
     @ObservationIgnored private let hostName = Host.current().localizedName ?? "Mac"
     @ObservationIgnored private var server: ControlServer?
     @ObservationIgnored private var session: ControlSession?
+    /// Connections that have not yet said whether they want to stream (`hello`) or a preview.
+    @ObservationIgnored private var pendingSessions: [ObjectIdentifier: ControlSession] = [:]
     @ObservationIgnored private var display: NSVirtualDisplayHandle?
     @ObservationIgnored private var sender: MediaUDPSender?
     @ObservationIgnored private var pipeline: StreamPipeline?
@@ -36,12 +39,14 @@ final class HostServer {
                     DispatchQueue.main.async { MainActor.assumeIsolated { self?.accept(session) } }
                 }
             } catch {
-                hostLog.error("Control server failed to start: \(error.localizedDescription)")
+                hostLog.error("Control server failed to start: \(error.localizedDescription, privacy: .public)")
                 return
             }
             self.server = server
         } else {
             endSession()
+            pendingSessions.values.forEach { $0.close() }
+            pendingSessions = [:]
             server?.stop()
             server = nil
         }
@@ -51,8 +56,8 @@ final class HostServer {
     // MARK: - Session
 
     private func accept(_ newSession: ControlSession) {
-        endSession()
-        session = newSession
+        let id = ObjectIdentifier(newSession)
+        pendingSessions[id] = newSession
         // Main-queue hops (not Tasks) keep control messages strictly FIFO, which input down/up pairs rely on.
         newSession.start(
             onMessage: { [weak self] message in
@@ -61,6 +66,7 @@ final class HostServer {
             onClose: { [weak self] _ in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
+                        self?.pendingSessions[id] = nil
                         if self?.session === newSession { self?.endSession() }
                     }
                 }
@@ -69,7 +75,10 @@ final class HostServer {
     }
 
     private func handle(_ message: ControlMessage, from source: ControlSession) {
-        guard source === session else { return }
+        guard source === session else {
+            handleFirst(message, from: source)
+            return
+        }
         switch message {
         case let .hello(version, clientName, spec, mediaPort):
             guard version == NeoseiProtocol.version, let clientHost = source.remoteHostString else {
@@ -93,8 +102,24 @@ final class HostServer {
             source.send(.pong(nonce: nonce, clientSentAtUs: sentAtUs, serverReceivedAtUs: nowUs))
         case .bye:
             endSession()
-        case .welcome, .pong:
+        case .requestPreview:
+            servePreview(maxWidth: Self.previewDefaultWidth, to: source, closeAfter: false)
+        case .welcome, .pong, .previewFrame:
             break
+        }
+    }
+
+    private func handleFirst(_ message: ControlMessage, from source: ControlSession) {
+        guard pendingSessions.removeValue(forKey: ObjectIdentifier(source)) != nil else { return }
+        switch message {
+        case .hello:
+            endSession()
+            session = source
+            handle(message, from: source)
+        case let .requestPreview(maxWidth):
+            servePreview(maxWidth: maxWidth, to: source, closeAfter: true)
+        default:
+            source.close()
         }
     }
 
@@ -108,6 +133,35 @@ final class HostServer {
         session?.close()
         session = nil
         connectedClientName = nil
+    }
+
+    // MARK: - Preview
+
+    private static let previewDefaultWidth = 640
+
+    private func servePreview(maxWidth: Int, to source: ControlSession, closeAfter: Bool) {
+        let maxWidth = min(max(maxWidth, 64), 3840)
+        let cached = pipeline?.latestPixelBuffer
+        Task { [hostName] in
+            let thumbnail: PreviewCapture.Thumbnail?
+            if let cached {
+                thumbnail = PreviewCapture.thumbnail(of: cached, maxWidth: maxWidth)
+            } else {
+                do {
+                    thumbnail = try await PreviewCapture.captureScreen(maxWidth: maxWidth)
+                } catch {
+                    hostLog.error("Preview capture failed: \(error.localizedDescription, privacy: .public)")
+                    thumbnail = nil
+                }
+            }
+            if let thumbnail {
+                source.send(.previewFrame(hostName: hostName, width: thumbnail.width, height: thumbnail.height, jpegData: thumbnail.jpeg))
+            }
+            guard closeAfter else { return }
+            // close() cancels the connection outright; give the frame time to flush unless the client hangs up first.
+            try? await Task.sleep(for: .seconds(2))
+            source.close()
+        }
     }
 
     // MARK: - Display & Stream
@@ -137,7 +191,7 @@ final class HostServer {
                 hiDPI: spec.scale >= 2.0
             )
         } catch {
-            hostLog.error("Virtual display creation failed: \(error.localizedDescription)")
+            hostLog.error("Virtual display creation failed: \(error.localizedDescription, privacy: .public)")
             source.send(.bye(reason: "Display unavailable"))
             endSession()
             return
@@ -182,7 +236,7 @@ final class HostServer {
                 sender: sender
             )
         } catch {
-            hostLog.error("Encoder setup failed: \(error.localizedDescription)")
+            hostLog.error("Encoder setup failed: \(error.localizedDescription, privacy: .public)")
             endSession()
             return
         }
@@ -190,7 +244,7 @@ final class HostServer {
         do {
             try await pipeline.start()
         } catch {
-            hostLog.error("Capture start failed: \(error.localizedDescription)")
+            hostLog.error("Capture start failed: \(error.localizedDescription, privacy: .public)")
             if self.pipeline === pipeline { endSession() }
             return
         }
