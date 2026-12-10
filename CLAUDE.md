@@ -50,8 +50,17 @@ neosei/
    - **Wire Video Format (LOCKED)**:
      - Before every keyframe, Host sends a `kind: .video, flags: [.config]` packet containing `HEVCParameterSetCodec.encode([vps, sps, pps])`.
      - Video frames (`kind: .video`, with `.keyframe` on sync frames) contain raw **HVCC 4-byte big-endian length-prefixed NALUs** copied directly from VideoToolbox `CMBlockBuffer`, so Client feeds them straight into `CMVideoFormatDescriptionCreateFromHEVCParameterSets` + `AVSampleBufferDisplayLayer` with zero Annex-B conversion.
-   - **Wire Audio Format (LOCKED — M2)**:
-     - `kind: .audio`, `flags: []`: raw **48000 Hz, 2-channel interleaved signed 16-bit little-endian PCM** (`Int16`, 4 bytes per stereo frame), captured via `ScreenCaptureKit` audio output (`capturesAudio = true`) and played via `AVAudioEngine` + `AVAudioPlayerNode`. Keep jitter buffer <= 60ms.
+   - **Wire Audio Format (LOCKED — P2)**:
+     - `kind: .audio`, `flags: [.audioAAC]`: Apple native **AAC-LC (`kAudioFormatMPEG4AAC`, 48000 Hz, 2-channel, ~96kbps)** raw AAC access unit frames (1024 PCM samples per frame) encoded/decoded via `AVAudioConverter`. Keep the 250ms silence gate on Host.
+     - `kind: .audio`, `flags: []`: Legacy fallback — raw **48000 Hz, 2-channel interleaved signed 16-bit little-endian PCM** (`Int16`, 4 bytes per stereo frame). Client `AudioPlayer` MUST support both `.audioAAC` and legacy uncompressed PCM seamlessly.
+3. **Embedded Tailscale (`TransportKit.EmbeddedTailscale` — LOCKED — P2)**:
+   - Built-in userspace WireGuard (`tsnet`) compiled into `Vendor/NeoseiTailscale.xcframework` (macOS + iOS arm64). Never claims the OS VPN slot → coexists with Clash / Surge / Shadowrocket on iOS & macOS.
+   - `EmbeddedTailscale.shared` (`@MainActor @Observable`):
+     - `state`: `.stopped | .starting | .needsLogin(URL) | .running(ip:loginName:) | .error(String)`
+     - `isEnabled`, `isRunning`, `selfIP`, `loginName`, `peers`, `neoseiMacPeers`, `onlineMacPeers`
+     - `start(hostname: String, hostMode: Bool)`, `stop()`, `logout()`
+     - `EmbeddedTailscale.openProxy(targetIP:targetPort:) -> UInt16?` & `closeProxy(_ localPort: UInt16)`: opens/closes a local `127.0.0.1:<localPort>` TCP forwarder over the embedded WireGuard tunnel (use whenever `EmbeddedTailscale.shared.isRunning` and `EmbeddedTailscale.isTailscaleAddress(host)` is true).
+     - `EmbeddedTailscale.isTrustedLocalEndpoint(_ endpoint: String) -> Bool`: Host checks `source.remoteEndpointString` (from `ControlSession`) for Tier-3 same-Tailscale-account auto-trust on connections arriving through `tsnet`.
 
 ## UI Design Rules (STRICT — Apple Liquid Glass, Zero AI Slop)
 

@@ -17,3 +17,5 @@ xcuserdata/
 *.p12
 *.mobileprovision
 *.provisionprofile
+Vendor/NeoseiTailscale.xcframework/
+Vendor/neosei-tsnet/.out/

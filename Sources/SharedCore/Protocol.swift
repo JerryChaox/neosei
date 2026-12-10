@@ -110,6 +110,7 @@ public struct MediaFlags: OptionSet, Sendable, Equatable {
     public static let keyframe  = MediaFlags(rawValue: 1 << 0)
     public static let config    = MediaFlags(rawValue: 1 << 1) // VPS/SPS/PPS
     public static let endOfUnit = MediaFlags(rawValue: 1 << 2)
+    public static let audioAAC  = MediaFlags(rawValue: 1 << 3) // 48kHz stereo AAC-LC (~96kbps)
 }
 
 /// Fixed 24-byte header for UDP/QUIC low-latency media packets (supports MTU fragmentation).

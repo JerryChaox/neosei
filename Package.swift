@@ -14,6 +14,10 @@ let package = Package(
         .executable(name: "display-probe", targets: ["DisplayProbe"])
     ],
     targets: [
+        .binaryTarget(
+            name: "NeoseiTailscale",
+            path: "Vendor/NeoseiTailscale.xcframework"
+        ),
         .target(
             name: "CVirtualDisplayBridge",
             path: "Sources/CVirtualDisplayBridge",
@@ -25,8 +29,11 @@ let package = Package(
         ),
         .target(
             name: "TransportKit",
-            dependencies: ["SharedCore"],
-            path: "Sources/TransportKit"
+            dependencies: ["SharedCore", "NeoseiTailscale"],
+            path: "Sources/TransportKit",
+            linkerSettings: [
+                .linkedLibrary("resolv")
+            ]
         ),
         .executableTarget(
             name: "DisplayProbe",

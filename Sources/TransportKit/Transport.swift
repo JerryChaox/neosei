@@ -106,6 +106,22 @@ public final class ControlSession: @unchecked Sendable {
         return nil
     }
 
+    /// Exact "ip:port" of the peer (used to match embedded tsnet WhoIs verified local proxy connections).
+    public var remoteEndpointString: String? {
+        if case let .hostPort(host, port) = connection.currentPath?.remoteEndpoint ?? connection.endpoint {
+            let ip: String? = switch host {
+            case .ipv4(let addr): "\(addr)"
+            case .ipv6(let addr): addr.asIPv4.map { "\($0)" } ?? "\(addr)"
+            case .name(let name, _): name
+            @unknown default: nil
+            }
+            guard let ip else { return nil }
+            let cleanIP = ip.split(separator: "%", maxSplits: 1).first.map(String.init) ?? ip
+            return cleanIP.contains(":") ? "[\(cleanIP)]:\(port.rawValue)" : "\(cleanIP):\(port.rawValue)"
+        }
+        return nil
+    }
+
     public init(connection: NWConnection, queue: DispatchQueue = DispatchQueue(label: "com.neosei.control.session")) {
         self.connection = connection
         self.queue = queue
