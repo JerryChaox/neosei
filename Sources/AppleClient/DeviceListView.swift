@@ -63,7 +63,36 @@ final class MacDirectory {
         persist()
     }
 
-    var allEntries: [MacEntry] { discovered + savedEntries }
+    var allEntries: [MacEntry] { discovered + savedEntries + tailnetEntries }
+
+    /// Online Macs on the embedded tailnet that aren't already listed via Bonjour or saved by hand.
+    /// A Mac running Neosei's own `neosei-*` node wins over its system Tailscale node.
+    var tailnetEntries: [MacEntry] {
+        let tailscale = EmbeddedTailscale.shared
+        guard tailscale.isRunning else { return [] }
+        var seenNames = Set(discovered.map { Self.nameKey($0.name) } + saved.map { Self.nameKey($0.name) })
+        var seenHosts = Set(saved.map { $0.host.lowercased() })
+        var entries: [MacEntry] = []
+        for peer in tailscale.neoseiMacPeers + tailscale.onlineMacPeers {
+            let name = Self.nameKey(peer.displayName)
+            let hosts = [peer.ip.lowercased(), peer.dnsName.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))]
+            guard !seenNames.contains(name), seenHosts.isDisjoint(with: hosts) else { continue }
+            seenNames.insert(name)
+            seenHosts.formUnion(hosts)
+            entries.append(MacEntry(
+                id: "tailnet:\(peer.ip)",
+                name: peer.displayName,
+                route: .tailscale,
+                target: .address(host: peer.ip, port: NeoseiProtocol.defaultControlPort)
+            ))
+        }
+        return entries
+    }
+
+    /// "Mac mini", "mac-mini" and "jiawei’s MacBook Pro" / "jiaweis-macbook-pro" compare equal.
+    private static func nameKey(_ name: String) -> String {
+        String(name.lowercased().filter { $0.isLetter || $0.isNumber })
+    }
 
     func isSaved(_ mac: MacEntry) -> Bool {
         saved.contains { $0.id.uuidString == mac.id }
@@ -87,6 +116,11 @@ final class MacDirectory {
         .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    var onlineTailnetMacCount: Int {
+        let tailscale = EmbeddedTailscale.shared
+        return Set((tailscale.neoseiMacPeers + tailscale.onlineMacPeers).map(\.id)).count
+    }
+
     private func persist() {
         if let data = try? JSONEncoder().encode(saved) {
             UserDefaults.standard.set(data, forKey: Self.defaultsKey)
@@ -100,6 +134,7 @@ struct DeviceListView: View {
     let onConnect: (MacEntry) -> Void
 
     @State private var showAddSheet = false
+    @State private var showTailscale = false
     @State private var focusedID: MacEntry.ID?
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -116,6 +151,9 @@ struct DeviceListView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background { AmbientBackdrop(image: focusedMac.flatMap(previews.image(for:))) }
             .overlay(alignment: .top) { topChrome }
+            .sheet(isPresented: $showTailscale) {
+                TailscaleSheet(onlineMacCount: directory.onlineTailnetMacCount)
+            }
             .sheet(isPresented: $showAddSheet) {
                 AddMacSheet { name, host in
                     directory.add(name: name, host: host)
@@ -221,6 +259,19 @@ struct DeviceListView: View {
                     .font(.title2.weight(.semibold))
                 #endif
                 Spacer()
+                Button("Tailscale", systemImage: "network") { showTailscale = true }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .font(.title3.weight(.medium))
+                    .frame(width: 44, height: 44)
+                    .overlay(alignment: .topTrailing) {
+                        Circle()
+                            .fill(TailscaleSheet.statusColor(EmbeddedTailscale.shared.state))
+                            .frame(width: 7, height: 7)
+                            .offset(x: -9, y: 9)
+                    }
+                    .contentShape(.circle)
+                    .glassEffect(.regular.interactive(), in: .circle)
                 Button("Add Mac", systemImage: "plus") { showAddSheet = true }
                     .labelStyle(.iconOnly)
                     .buttonStyle(.plain)
@@ -374,5 +425,103 @@ private struct AddMacSheet: View {
         #if os(macOS)
         .frame(minWidth: 320, minHeight: 180)
         #endif
+    }
+}
+
+// MARK: - Tailscale
+
+private struct TailscaleSheet: View {
+    let onlineMacCount: Int
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @State private var copied = false
+
+    private var tailscale: EmbeddedTailscale { .shared }
+
+    static func statusColor(_ state: EmbeddedTailscale.State) -> Color {
+        switch state {
+        case .running: .green
+        case .starting, .needsLogin, .error: .orange
+        case .stopped: .gray
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Toggle("Tailscale", systemImage: "network", isOn: enabled)
+                switch tailscale.state {
+                case .stopped:
+                    EmptyView()
+                case .starting:
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text("Starting")
+                    }
+                case let .needsLogin(url):
+                    Button("Sign in", systemImage: "person.crop.circle") { openURL(url) }
+                        .bold()
+                case let .running(ip, loginName):
+                    Label(loginName, systemImage: "person.crop.circle")
+                    Button {
+                        copy(ip)
+                    } label: {
+                        Label(ip, systemImage: copied ? "checkmark" : "doc.on.doc")
+                            .monospaced()
+                    }
+                    Label("\(onlineMacCount) Macs", systemImage: "desktopcomputer")
+                    Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
+                        tailscale.logout()
+                    }
+                case let .error(message):
+                    Label(message, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle("Tailscale")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        #if os(macOS)
+        .frame(minWidth: 340, minHeight: 260)
+        #endif
+    }
+
+    private var enabled: Binding<Bool> {
+        Binding(
+            get: { tailscale.isEnabled || tailscale.state != .stopped },
+            set: { on in
+                if on {
+                    #if os(macOS)
+                    tailscale.start(hostname: Host.current().localizedName ?? "mac", hostMode: true)
+                    #else
+                    tailscale.start(hostname: UIDevice.current.name, hostMode: false)
+                    #endif
+                } else {
+                    tailscale.stop()
+                }
+            }
+        )
+    }
+
+    private func copy(_ text: String) {
+        #if os(iOS)
+        UIPasteboard.general.string = text
+        #else
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        #endif
+        withAnimation { copied = true }
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            withAnimation { copied = false }
+        }
     }
 }

@@ -1,6 +1,9 @@
 import SwiftUI
+import TransportKit
 #if os(macOS)
 import AppKit
+#else
+import UIKit
 #endif
 
 @main
@@ -14,6 +17,13 @@ struct NeoseiApp: App {
         let host = HostServer()
         host.setHosting(true)
         _host = State(initialValue: host)
+    }
+    #else
+    init() {
+        // On macOS the host side starts the embedded node in host mode.
+        if EmbeddedTailscale.shared.isEnabled {
+            EmbeddedTailscale.shared.start(hostname: UIDevice.current.name, hostMode: false)
+        }
     }
     #endif
 
