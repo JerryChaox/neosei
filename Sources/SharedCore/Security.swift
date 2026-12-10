@@ -1,0 +1,196 @@
+import CryptoKit
+import Foundation
+import Security
+
+/// Persistent Ed25519 device identity stored in Keychain, plus optional iCloud Keychain auto-trust token
+/// so devices signed into the same Apple ID pair silently with zero codes.
+public struct DeviceIdentity: Sendable {
+    public let deviceID: String
+    public let publicKeyData: Data
+    private let privateKeyData: Data
+
+    public init(service: String) {
+        if let stored = Self.loadKeychainData(service: service, account: "identity.ed25519", synchronizable: false),
+           let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: stored) {
+            self.privateKeyData = key.rawRepresentation
+            self.publicKeyData = key.publicKey.rawRepresentation
+        } else {
+            let key = Curve25519.Signing.PrivateKey()
+            self.privateKeyData = key.rawRepresentation
+            self.publicKeyData = key.publicKey.rawRepresentation
+            Self.saveKeychainData(key.rawRepresentation, service: service, account: "identity.ed25519", synchronizable: false)
+        }
+        let digest = SHA256.hash(data: self.publicKeyData)
+        self.deviceID = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Ephemeral identity for tests or fallback.
+    public init(ephemeral: Bool = true) {
+        let key = Curve25519.Signing.PrivateKey()
+        self.privateKeyData = key.rawRepresentation
+        self.publicKeyData = key.publicKey.rawRepresentation
+        let digest = SHA256.hash(data: self.publicKeyData)
+        self.deviceID = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    public func sign(_ data: Data) throws -> Data {
+        let key = try Curve25519.Signing.PrivateKey(rawRepresentation: privateKeyData)
+        return try key.signature(for: data)
+    }
+
+    public static func verify(signature: Data, for data: Data, publicKeyData: Data) -> Bool {
+        guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: publicKeyData) else { return false }
+        return key.isValidSignature(signature, for: data)
+    }
+
+    public static func deriveDeviceID(from publicKeyData: Data) -> String {
+        let digest = SHA256.hash(data: publicKeyData)
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Canonical transcript signed by the client's Ed25519 key during authentication.
+    public static func authTranscript(nonce: Data, hostEphemeral: Data, clientEphemeral: Data) -> Data {
+        var data = Data("neosei-auth-v1".utf8)
+        data.append(nonce)
+        data.append(hostEphemeral)
+        data.append(clientEphemeral)
+        return data
+    }
+
+    // MARK: - iCloud Keychain Auto-Trust Token (same Apple ID zero-code pairing)
+
+    private static let autoTrustService = "com.jerrychaox.neosei.autotrust"
+
+    /// Host publishes or retrieves a 32-byte random secret in iCloud Keychain keyed by its `hostID`.
+    /// Clients on the same Apple ID read the same token automatically and prove knowledge via HMAC.
+    public static func hostAutoTrustToken(for hostID: String) -> Data {
+        let account = "host.\(hostID)"
+        if let existing = loadKeychainData(service: autoTrustService, account: account, synchronizable: true) {
+            return existing
+        }
+        let token = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
+        saveKeychainData(token, service: autoTrustService, account: account, synchronizable: true)
+        return token
+    }
+
+    /// Client looks up a host's auto-trust token from iCloud Keychain (nil if different Apple ID).
+    public static func clientLookupAutoTrustToken(for hostID: String) -> Data? {
+        loadKeychainData(service: autoTrustService, account: "host.\(hostID)", synchronizable: true)
+    }
+
+    public static func autoTrustProof(token: Data, nonce: Data) -> Data {
+        let key = SymmetricKey(data: token)
+        return Data(HMAC<SHA256>.authenticationCode(for: nonce, using: key))
+    }
+
+    public static func verifyAutoTrustProof(_ proof: Data, token: Data, nonce: Data) -> Bool {
+        let expected = autoTrustProof(token: token, nonce: nonce)
+        guard proof.count == expected.count else { return false }
+        var diff: UInt8 = 0
+        for (a, b) in zip(proof, expected) { diff |= (a ^ b) }
+        return diff == 0
+    }
+
+    // MARK: - Keychain Helpers
+
+    private static func loadKeychainData(service: String, account: String, synchronizable: Bool) -> Data? {
+        var query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+            kSecReturnData: true,
+            kSecMatchLimit: kSecMatchLimitOne
+        ]
+        if synchronizable {
+            query[kSecAttrSynchronizable] = kSecAttrSynchronizableAny
+        }
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else { return nil }
+        return data
+    }
+
+    private static func saveKeychainData(_ data: Data, service: String, account: String, synchronizable: Bool) {
+        var base: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account
+        ]
+        if synchronizable {
+            base[kSecAttrSynchronizable] = kCFBooleanTrue!
+        }
+        SecItemDelete(base as CFDictionary)
+        var add = base
+        add[kSecValueData] = data
+        add[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
+        SecItemAdd(add as CFDictionary, nil)
+    }
+}
+
+/// Forward-secret ChaCha20-Poly1305 session cipher derived from ephemeral X25519 ECDH + auth nonce.
+/// Encrypts both control and media frames end-to-end with zero external dependencies.
+public final class SessionCipher: @unchecked Sendable {
+    private let txKey: SymmetricKey
+    private let rxKey: SymmetricKey
+    private let lock = NSLock()
+    private var txCounter: UInt64 = 0
+
+    public init(sharedSecret: SharedSecret, salt: Data, isHost: Bool) {
+        let hostToClient = sharedSecret.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: salt,
+            sharedInfo: Data("neosei-h2c-v1".utf8),
+            outputByteCount: 32
+        )
+        let clientToHost = sharedSecret.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: salt,
+            sharedInfo: Data("neosei-c2h-v1".utf8),
+            outputByteCount: 32
+        )
+        self.txKey = isHost ? hostToClient : clientToHost
+        self.rxKey = isHost ? clientToHost : hostToClient
+    }
+
+    public static func derivePair(sharedSecret: SharedSecret, nonce: Data, isHost: Bool) -> (control: SessionCipher, media: SessionCipher) {
+        let control = SessionCipher(sharedSecret: sharedSecret, salt: nonce, isHost: isHost)
+        var mediaSalt = nonce
+        mediaSalt.append(contentsOf: "media".utf8)
+        let media = SessionCipher(sharedSecret: sharedSecret, salt: mediaSalt, isHost: isHost)
+        return (control, media)
+    }
+
+    public func seal(_ plaintext: Data) throws -> Data {
+        let counter: UInt64 = lock.withLock {
+            txCounter &+= 1
+            return txCounter
+        }
+        var nonceBytes = Data(count: 12)
+        nonceBytes.withUnsafeMutableBytes { buf in
+            buf.storeBytes(of: counter.bigEndian, toByteOffset: 4, as: UInt64.self)
+        }
+        let nonce = try ChaChaPoly.Nonce(data: nonceBytes)
+        let box = try ChaChaPoly.seal(plaintext, using: txKey, nonce: nonce)
+        return box.combined
+    }
+
+    public func open(_ combined: Data) throws -> Data {
+        let box = try ChaChaPoly.SealedBox(combined: combined)
+        return try ChaChaPoly.open(box, using: rxKey)
+    }
+}
+
+/// Persisted list of paired/trusted clients on the Mac Host.
+public struct TrustedClient: Codable, Identifiable, Hashable, Sendable {
+    public let id: String // clientID
+    public let name: String
+    public let publicKeyData: Data
+    public let pairedAt: Date
+
+    public init(id: String, name: String, publicKeyData: Data, pairedAt: Date = Date()) {
+        self.id = id
+        self.name = name
+        self.publicKeyData = publicKeyData
+        self.pairedAt = pairedAt
+    }
+}

@@ -2,19 +2,21 @@ import Foundation
 import Network
 import SharedCore
 
-/// Length-prefixed framing (4-byte big-endian length + JSON payload) for TCP/QUIC control channels.
+/// Length-prefixed framing (4-byte big-endian length + JSON or ChaChaPoly-sealed JSON payload) for control channels.
 public enum ControlFraming {
-    public static func encode(_ message: ControlMessage) throws -> Data {
+    public static func encode(_ message: ControlMessage, cipher: SessionCipher? = nil) throws -> Data {
         let json = try JSONEncoder().encode(message)
-        var length = UInt32(json.count).bigEndian
-        var frame = Data(capacity: 4 + json.count)
+        let body = try cipher?.seal(json) ?? json
+        var length = UInt32(body.count).bigEndian
+        var frame = Data(capacity: 4 + body.count)
         withUnsafeBytes(of: &length) { frame.append(contentsOf: $0) }
-        frame.append(json)
+        frame.append(body)
         return frame
     }
 
-    public static func decodePayload(_ data: Data) throws -> ControlMessage {
-        try JSONDecoder().decode(ControlMessage.self, from: data)
+    public static func decodePayload(_ data: Data, cipher: SessionCipher? = nil) throws -> ControlMessage {
+        let plaintext = try cipher?.open(data) ?? data
+        return try JSONDecoder().decode(ControlMessage.self, from: plaintext)
     }
 }
 
@@ -70,9 +72,20 @@ public final class BonjourHostBrowser: @unchecked Sendable {
 public final class ControlSession: @unchecked Sendable {
     public let connection: NWConnection
     private let queue: DispatchQueue
+    private let cipherLock = NSLock()
+    private var txCipher: SessionCipher?
+    private var rxCipher: SessionCipher?
     private var onMessage: (@Sendable (ControlMessage) -> Void)?
     private var onClose: (@Sendable (Error?) -> Void)?
     private var isStopped = false
+
+    /// Enables end-to-end ChaChaPoly encryption for subsequent outgoing and/or incoming control frames.
+    public func enableEncryption(tx: SessionCipher?, rx: SessionCipher?) {
+        cipherLock.withLock {
+            if let tx { self.txCipher = tx }
+            if let rx { self.rxCipher = rx }
+        }
+    }
 
     public var remoteHostString: String? {
         if case let .hostPort(host, _) = connection.currentPath?.remoteEndpoint ?? connection.endpoint {
@@ -123,7 +136,8 @@ public final class ControlSession: @unchecked Sendable {
     }
 
     public func send(_ message: ControlMessage) {
-        guard !isStopped, let frame = try? ControlFraming.encode(message) else { return }
+        let cipher = cipherLock.withLock { txCipher }
+        guard !isStopped, let frame = try? ControlFraming.encode(message, cipher: cipher) else { return }
         connection.send(content: frame, completion: .contentProcessed { [weak self] err in
             if let err {
                 self?.finish(err)
@@ -158,7 +172,8 @@ public final class ControlSession: @unchecked Sendable {
                     self.finish(err)
                     return
                 }
-                if let payload, let message = try? ControlFraming.decodePayload(payload) {
+                let cipher = self.cipherLock.withLock { self.rxCipher }
+                if let payload, let message = try? ControlFraming.decodePayload(payload, cipher: cipher) {
                     self.onMessage?(message)
                 }
                 if isComplete {
@@ -266,8 +281,15 @@ public final class MediaStreamServer: MediaFrameSink, @unchecked Sendable {
     private var inFlightNonKeyframes = 0
     private var onClientConnected: (@Sendable () -> Void)?
     private var onFrameDropped: (@Sendable () -> Void)?
+    private var cipher: SessionCipher?
 
     public init() {}
+
+    public func setCipher(_ cipher: SessionCipher?) {
+        queue.async { [weak self] in
+            self?.cipher = cipher
+        }
+    }
 
     public func start(
         port: UInt16 = NeoseiProtocol.defaultMediaPort,
@@ -320,6 +342,13 @@ public final class MediaStreamServer: MediaFrameSink, @unchecked Sendable {
             self.frameSeq &+= 1
             var pktFlags = flags
             pktFlags.insert(.endOfUnit)
+            let wirePayload: Data
+            if let cipher = self.cipher {
+                guard let sealed = try? cipher.seal(payload) else { return }
+                wirePayload = sealed
+            } else {
+                wirePayload = payload
+            }
             let header = MediaPacketHeader(
                 kind: kind,
                 flags: pktFlags,
@@ -327,10 +356,10 @@ public final class MediaStreamServer: MediaFrameSink, @unchecked Sendable {
                 fragIndex: 0,
                 fragCount: 1,
                 timestampUs: timestampUs,
-                payloadLength: UInt32(payload.count)
+                payloadLength: UInt32(wirePayload.count)
             )
             var frame = header.serialize()
-            frame.append(payload)
+            frame.append(wirePayload)
             if !isCritical { self.inFlightNonKeyframes += 1 }
             conn.send(content: frame, completion: .contentProcessed { [weak self] _ in
                 if !isCritical {
@@ -362,9 +391,11 @@ public final class MediaStreamServer: MediaFrameSink, @unchecked Sendable {
 public final class MediaStreamClient: @unchecked Sendable {
     private let connection: NWConnection
     private let queue = DispatchQueue(label: "com.neosei.media.stream.rx", qos: .userInteractive)
+    private let cipher: SessionCipher?
     private var isStopped = false
 
-    public init(host: String, port: UInt16 = NeoseiProtocol.defaultMediaPort) {
+    public init(host: String, port: UInt16 = NeoseiProtocol.defaultMediaPort, cipher: SessionCipher? = nil) {
+        self.cipher = cipher
         let params = NWParameters.tcp
         params.serviceClass = .interactiveVideo
         if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
@@ -420,12 +451,22 @@ public final class MediaStreamClient: @unchecked Sendable {
                     return
                 }
                 if let payload, payload.count == len {
+                    let plain: Data
+                    if let cipher = self.cipher {
+                        guard let opened = try? cipher.open(payload) else {
+                            self.stop()
+                            return
+                        }
+                        plain = opened
+                    } else {
+                        plain = payload
+                    }
                     let frame = MediaReassembler.AssembledFrame(
                         kind: header.kind,
                         flags: header.flags,
                         frameSeq: header.frameSeq,
                         timestampUs: header.timestampUs,
-                        payload: payload
+                        payload: plain
                     )
                     onFrame(frame)
                 }

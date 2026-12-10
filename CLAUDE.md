@@ -28,7 +28,17 @@ neosei/
 
 ## Wire Protocol v1 (`SharedCore`)
 
-1. **Control Channel** (TCP/QUIC length-prefixed JSON `ControlMessage`):
+1. **Authentication & E2EE Handshake (LOCKED — P1)**:
+   - Immediately on TCP accept (`47910`), Host generates 32B `nonce` + ephemeral `Curve25519.KeyAgreement.PrivateKey` and sends plaintext `.authChallenge(hostID, hostName, nonce, ephemeralPublicKey)`.
+   - Client replies plaintext `.authResponse(clientID, clientName, publicKey, ephemeralPublicKey, signature, autoTrustProof, pairingCode)`:
+     - `signature` signs `DeviceIdentity.authTranscript(nonce:hostEphemeral:clientEphemeral:)`.
+     - `autoTrustProof` is `DeviceIdentity.autoTrustProof(token:nonce:)` if `DeviceIdentity.clientLookupAutoTrustToken(for: hostID)` succeeded (same Apple ID iCloud Keychain → zero-code pairing!).
+     - `pairingCode` is optional 6-digit code entered by user for cross-Apple-ID machines.
+   - Host verifies signature + checks (a) Trusted Clients whitelist, OR (b) `autoTrustProof`, OR (c) current 6-digit `pairingCode` (auto-adding to whitelist on (b)/(c)).
+   - If accepted: Host sends plaintext `.authResult(accepted: true, reason: nil)` then IMMEDIATELY derives `(controlCipher, mediaCipher) = SessionCipher.derivePair(sharedSecret:nonce:isHost:true)` and enables encryption on `ControlSession` (`enableEncryption(tx: controlCipher, rx: controlCipher)`). Client does the exact same on receiving `.authResult(accepted: true)` (`isHost: false`), passing `mediaCipher` to `MediaStreamClient` (and Host calls `mediaServer.setCipher(mediaCipher)` on `.hello`).
+   - If rejected: Host sends `.authResult(accepted: false, reason: "pairing_required" | "invalid_code")` and refuses `.requestPreview` / `.hello` (zero screen leakage to untrusted devices!).
+
+2. **Control Channel** (encrypted length-prefixed JSON `ControlMessage` after auth):
    - `hello` / `welcome`: protocol version, device name, capabilities, display spec (logical width/height, scale, refreshRate).
    - `displayResize`: dynamic virtual display rebuild on device rotation or window resize.
    - `input`: pointer move/down/up (direct touch & relative trackpad), scroll, pinch, key down/up with modifiers.
