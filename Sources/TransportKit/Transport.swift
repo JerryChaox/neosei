@@ -24,6 +24,7 @@ public enum ConnectionRoute: String, Codable, Sendable {
     case lan
     case tailscale
     case usb
+    case direct
 }
 
 public struct DiscoveredHost: Identifiable, Hashable, Sendable {

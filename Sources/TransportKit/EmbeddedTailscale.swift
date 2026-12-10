@@ -96,6 +96,21 @@ public final class EmbeddedTailscale {
         return false
     }
 
+    /// Returns true if `host` is a private LAN address (RFC 1918, `.local`, link-local, or loopback).
+    public nonisolated static func isPrivateLANAddress(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        if lower.hasSuffix(".local") || lower.hasPrefix("fe80:") || lower == "localhost" || lower == "::1" {
+            return true
+        }
+        let parts = lower.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        if parts[0] == 10 || parts[0] == 127 { return true }
+        if parts[0] == 192 && parts[1] == 168 { return true }
+        if parts[0] == 172 && (16...31).contains(parts[1]) { return true }
+        if parts[0] == 169 && parts[1] == 254 { return true }
+        return false
+    }
+
     private init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         stateDir = appSupport.appending(path: "Neosei/tsnet", directoryHint: .isDirectory)

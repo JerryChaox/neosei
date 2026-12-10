@@ -185,7 +185,14 @@ final class MacDirectory {
         // 3. Manually saved Macs
         for item in saved {
             let knownID = hostIDByAddress[item.host.lowercased()]
-            let route: ConnectionRoute = EmbeddedTailscale.isTailscaleAddress(item.host) ? .tailscale : .lan
+            let route: ConnectionRoute
+            if EmbeddedTailscale.isTailscaleAddress(item.host) {
+                route = .tailscale
+            } else if EmbeddedTailscale.isPrivateLANAddress(item.host) {
+                route = .lan
+            } else {
+                route = .direct
+            }
             merge(
                 hostID: knownID,
                 name: item.name,
@@ -236,6 +243,7 @@ final class MacDirectory {
         case .usb: 0
         case .lan: 1
         case .tailscale: 2
+        case .direct: 3
         }
     }
 
@@ -470,10 +478,12 @@ struct DeviceListView: View {
                     .font(.title2.weight(.semibold))
                 #endif
                 Spacer()
-                Button("Tailscale", systemImage: "network") { showTailscale = true }
-                    .labelStyle(.iconOnly)
+                Button { showTailscale = true } label: {
+                    TailscaleMark(size: 16)
+                        .foregroundStyle(.primary)
+                }
+                    .accessibilityLabel("Tailscale")
                     .buttonStyle(.plain)
-                    .font(.title3.weight(.medium))
                     .frame(width: 44, height: 44)
                     .overlay(alignment: .topTrailing) {
                         Circle()
@@ -500,8 +510,7 @@ struct DeviceListView: View {
     private var tailscalePromptPill: some View {
         if case let .needsLogin(url) = tailscale.state, !dismissedTailscalePrompt, directory.discovered.isEmpty {
             HStack(spacing: 10) {
-                Image(systemName: "network")
-                    .font(.subheadline.weight(.semibold))
+                TailscaleMark(size: 14)
                     .foregroundStyle(.orange)
                 Text("Tailscale")
                     .font(.subheadline.weight(.medium))
@@ -609,7 +618,7 @@ private struct PreviewCard: View {
             .saturation(isOnline ? 1 : 0.6)
         } else {
             Color(white: 0.1).overlay {
-                Image(systemName: route == .lan ? "desktopcomputer" : "macmini")
+                Image(systemName: deviceSymbol)
                     .font(.system(size: 44, weight: .light))
                     .foregroundStyle(.white.opacity(0.25))
             }
@@ -618,12 +627,10 @@ private struct PreviewCard: View {
 
     private var caption: some View {
         HStack(spacing: 8) {
-            Image(systemName: "macmini")
+            Image(systemName: deviceSymbol)
             Text(name)
                 .lineLimit(1)
-            Circle()
-                .fill(dotColor)
-                .frame(width: 7, height: 7)
+            routeBadge
         }
         .font(.subheadline.weight(.medium))
         .padding(.horizontal, 14)
@@ -631,9 +638,69 @@ private struct PreviewCard: View {
         .glassEffect(.regular, in: .capsule)
     }
 
-    private var dotColor: Color {
-        guard isOnline else { return .gray }
-        return route == .lan ? .green : .blue
+    private var deviceSymbol: String {
+        let lower = name.lowercased()
+        if lower.contains("macbook") || lower.contains("laptop") { return "laptopcomputer" }
+        if lower.contains("mini") { return "macmini" }
+        if lower.contains("studio") { return "macstudio" }
+        return "desktopcomputer"
+    }
+
+    @ViewBuilder
+    private var routeBadge: some View {
+        if !isOnline {
+            Image(systemName: "wifi.slash")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+        } else {
+            switch route {
+            case .lan:
+                Image(systemName: "wifi")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.green)
+            case .tailscale:
+                TailscaleMark(size: 12)
+                    .foregroundStyle(.cyan)
+            case .usb:
+                Image(systemName: "cable.connector")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.green)
+            case .direct:
+                Image(systemName: "globe")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.blue)
+            }
+        }
+    }
+}
+
+/// Iconic 3×3 Tailscale dot-grid mark (`T` pattern).
+struct TailscaleMark: View {
+    let size: CGFloat
+
+    // Row-major lit mask for Tailscale's 3×3 logo.
+    private static let lit: [[Bool]] = [
+        [false, false, false],
+        [true,  true,  true],
+        [false, true,  false],
+    ]
+
+    var body: some View {
+        let spacing = size * 0.16
+        let dot = (size - spacing * 2) / 3
+        VStack(spacing: spacing) {
+            ForEach(0..<3, id: \.self) { row in
+                HStack(spacing: spacing) {
+                    ForEach(0..<3, id: \.self) { col in
+                        Circle()
+                            .frame(width: dot, height: dot)
+                            .opacity(Self.lit[row][col] ? 1 : 0.28)
+                    }
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }
 
