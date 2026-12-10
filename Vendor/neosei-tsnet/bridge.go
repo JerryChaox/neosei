@@ -23,6 +23,7 @@ import (
 
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/net/dnscache"
 	"tailscale.com/tsnet"
 )
 
@@ -38,7 +39,7 @@ func init() {
 		{addr: "1.1.1.1:853", sni: "cloudflare-dns.com"},
 		{addr: "8.8.8.8:853", sni: "dns.google"},
 	}
-	net.DefaultResolver = &net.Resolver{
+	dotResolver := &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var lastErr error
@@ -56,6 +57,10 @@ func init() {
 			return nil, lastErr
 		},
 	}
+	net.DefaultResolver = dotResolver
+	// Tailscale's dnscache singleton creates its own non-nil Forward resolver at package init;
+	// direct.go and logtail copy dnscache.Get().Forward, so we MUST override it here too.
+	dnscache.Get().Forward = dotResolver
 }
 
 type peerInfo struct {
