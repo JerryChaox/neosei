@@ -185,24 +185,24 @@ struct ViewportMetrics: Equatable {
 #if os(iOS)
 struct VideoDecoderView: UIViewRepresentable {
     let decoder: VideoStreamDecoder
+    var zoom: StreamZoom = StreamZoom()
     let onMetrics: (ViewportMetrics) -> Void
 
-    func makeUIView(context: Context) -> SampleBufferView {
-        let view = SampleBufferView()
+    func makeUIView(context: Context) -> SampleBufferContainerView {
+        let view = SampleBufferContainerView()
         view.onMetrics = onMetrics
-        decoder.attach(view.displayLayer.sampleBufferRenderer)
+        decoder.attach(view.videoView.displayLayer.sampleBufferRenderer)
         return view
     }
 
-    func updateUIView(_ view: SampleBufferView, context: Context) {
+    func updateUIView(_ view: SampleBufferContainerView, context: Context) {
         view.onMetrics = onMetrics
+        view.applyZoom(zoom)
     }
 
     final class SampleBufferView: UIView {
         override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
         var displayLayer: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
-        var onMetrics: ((ViewportMetrics) -> Void)?
-        private var lastMetrics: ViewportMetrics?
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -212,15 +212,51 @@ struct VideoDecoderView: UIViewRepresentable {
         }
 
         required init?(coder: NSCoder) { fatalError() }
+    }
+
+    /// Non-transformed outer viewport hosting a GPU-transformed `SampleBufferView`, so pinch-to-zoom
+    /// runs directly on CoreAnimation at 120fps without altering `bounds` or triggering host display resize.
+    final class SampleBufferContainerView: UIView {
+        let videoView = SampleBufferView()
+        var onMetrics: ((ViewportMetrics) -> Void)?
+        private var lastMetrics: ViewportMetrics?
+        private var appliedZoom = StreamZoom()
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .black
+            clipsToBounds = true
+            isUserInteractionEnabled = false
+            addSubview(videoView)
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
 
         override func layoutSubviews() {
             super.layoutSubviews()
+            videoView.bounds = CGRect(origin: .zero, size: bounds.size)
+            videoView.center = CGPoint(x: bounds.midX, y: bounds.midY)
             reportMetrics()
         }
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
             reportMetrics()
+        }
+
+        func applyZoom(_ zoom: StreamZoom) {
+            guard zoom != appliedZoom else { return }
+            let resetting = zoom == StreamZoom() && appliedZoom.isZoomed
+            appliedZoom = zoom
+            let transform = CGAffineTransform(translationX: zoom.offset.width, y: zoom.offset.height)
+                .scaledBy(x: zoom.scale, y: zoom.scale)
+            if resetting {
+                UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0) {
+                    self.videoView.transform = transform
+                }
+            } else {
+                videoView.transform = transform
+            }
         }
 
         private func reportMetrics() {

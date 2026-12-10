@@ -512,17 +512,26 @@ struct DeviceListView: View {
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
-                    directory.restartBrowsing()
+                    #if os(iOS)
+                    tailscale.setPollingPaused(false)
+                    #endif
+                    directory.startBrowsing()
                     previews.refresh(macs)
                     previews.refresh(directory.unverifiedTailnetPeers)
                     Task { await tailscale.refreshNow() }
+                } else {
+                    directory.stopBrowsing()
+                    #if os(iOS)
+                    tailscale.setPollingPaused(true)
+                    #endif
                 }
             }
             .task {
-                // Self-healing probe: gently re-check offline Macs so recovering from VPN/Wi-Fi switches is automatic.
+                // Self-healing probe: only runs while foregrounded, never wakes the device in background.
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(10))
                     guard !Task.isCancelled else { break }
+                    guard scenePhase == .active else { continue }
                     let offline = macs.filter { !previews.isOnline($0) }
                     if !offline.isEmpty {
                         previews.refresh(offline)

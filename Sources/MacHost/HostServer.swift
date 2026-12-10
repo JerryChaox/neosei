@@ -35,7 +35,6 @@ final class HostServer {
     @ObservationIgnored private var input: InputInjector?
     @ObservationIgnored private var statsTask: Task<Void, Never>?
     @ObservationIgnored private var clipboardTask: Task<Void, Never>?
-    @ObservationIgnored private var bonjourRefreshTask: Task<Void, Never>?
     @ObservationIgnored private let pathWatcher = NetworkPathWatcher()
     @ObservationIgnored private var lastPublishedTXTKey = ""
     @ObservationIgnored private var displaySleepAssertion: DisplaySleepAssertion?
@@ -108,26 +107,21 @@ final class HostServer {
     }
 
     private func startBonjourTXTMonitor() {
+        // Pure event-driven: refreshes Bonjour TXT only on OS network/VPN path changes or Tailscale IP updates (0 idle timers).
         pathWatcher.start { [weak self] in
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(500))
                 self?.refreshBonjourTXTIfChanged()
             }
         }
-        bonjourRefreshTask?.cancel()
-        bonjourRefreshTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
-                guard let self, !Task.isCancelled else { return }
-                self.refreshBonjourTXTIfChanged()
-            }
+        EmbeddedTailscale.shared.onSelfIPChanged = { [weak self] _ in
+            self?.refreshBonjourTXTIfChanged()
         }
     }
 
     private func stopBonjourTXTMonitor() {
         pathWatcher.stop()
-        bonjourRefreshTask?.cancel()
-        bonjourRefreshTask = nil
+        EmbeddedTailscale.shared.onSelfIPChanged = nil
     }
 
     private func refreshBonjourTXTIfChanged() {

@@ -19,6 +19,8 @@ struct NeoseiApp: App {
         _host = State(initialValue: host)
     }
     #else
+    @UIApplicationDelegateAdaptor(NeoseiIOSAppDelegate.self) private var appDelegate
+
     init() {
         // On macOS the host side starts the embedded node in host mode.
         if EmbeddedTailscale.shared.isEnabled {
@@ -56,6 +58,45 @@ final class NeoseiAppDelegate: NSObject, NSApplicationDelegate {
     /// Keep Neosei hosting quietly in the menu bar after the user closes the client window.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+}
+#else
+@MainActor
+final class OrientationController {
+    static let shared = OrientationController()
+
+    private(set) var mask: UIInterfaceOrientationMask =
+        UIDevice.current.userInterfaceIdiom == .phone ? .portrait : .all
+
+    var isLandscapeLocked: Bool { mask == .landscape }
+
+    func set(_ newMask: UIInterfaceOrientationMask, preferred: UIInterfaceOrientationMask? = nil) {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return }
+        mask = newMask
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            }
+            windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: preferred ?? newMask)) { _ in }
+        }
+    }
+
+    func toggleStreamOrientation() {
+        if mask == .portrait {
+            set(.landscape, preferred: .landscapeRight)
+        } else {
+            set(.portrait)
+        }
+    }
+}
+
+final class NeoseiIOSAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        OrientationController.shared.mask
     }
 }
 #endif

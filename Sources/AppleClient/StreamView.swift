@@ -35,10 +35,8 @@ struct StreamView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                VideoDecoderView(decoder: session.decoder) { session.updateViewport($0) }
-                    .scaleEffect(zoom.scale)
-                    .offset(zoom.offset)
                 #if os(iOS)
+                VideoDecoderView(decoder: session.decoder, zoom: zoom) { session.updateViewport($0) }
                 InputSurface(
                     session: session,
                     mode: mode,
@@ -48,6 +46,7 @@ struct StreamView: View {
                     onToggleChrome: toggleChrome
                 )
                 #else
+                VideoDecoderView(decoder: session.decoder) { session.updateViewport($0) }
                 InputSurface(
                     session: session,
                     hideLocalCursor: isStreaming && !hoveringChrome,
@@ -89,8 +88,14 @@ struct StreamView: View {
         #if os(iOS)
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
-        .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
-        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
+            OrientationController.shared.set(.landscape, preferred: .landscapeRight)
+        }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
+            OrientationController.shared.set(.portrait)
+        }
         #else
         .toolbar(removing: .title)
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
@@ -167,6 +172,9 @@ struct StreamView: View {
     }
 
     private func exit() {
+        #if os(iOS)
+        OrientationController.shared.set(.portrait)
+        #endif
         session.disconnect()
         onExit()
     }
@@ -482,6 +490,11 @@ private struct StreamChrome: View {
             }
             .contentTransition(.symbolEffect(.replace))
             #if os(iOS)
+            if UIDevice.current.userInterfaceIdiom == .phone {
+                Button("Rotate", systemImage: "rotate.right") {
+                    OrientationController.shared.toggleStreamOrientation()
+                }
+            }
             Button("Display Scale", systemImage: "textformat.size", action: session.cycleDisplayScale)
                 .overlay(alignment: .bottomTrailing) { scaleBadge }
             if isZoomed {
@@ -583,7 +596,7 @@ private struct ChromeIconButtonStyle: ButtonStyle {
 /// Local magnification of the stream (iPhone pinch): content point `c` is drawn at
 /// `center + (c - center) * scale + offset`.
 struct StreamZoom: Equatable {
-    static let maxScale: CGFloat = 3
+    static let maxScale: CGFloat = 4
 
     var scale: CGFloat = 1
     var offset: CGSize = .zero
@@ -607,6 +620,17 @@ struct StreamZoom: Equatable {
         offset = CGSize(
             width: min(max(to.x - size.width / 2 - (anchor.x - size.width / 2) * scale, -maxX), maxX),
             height: min(max(to.y - size.height / 2 - (anchor.y - size.height / 2) * scale, -maxY), maxY)
+        )
+    }
+
+    /// Pans the zoomed viewport smoothly without changing scale, clamped to the display edges.
+    mutating func pan(by delta: CGSize, in size: CGSize) {
+        guard isZoomed else { return }
+        let maxX = (scale - 1) * size.width / 2
+        let maxY = (scale - 1) * size.height / 2
+        offset = CGSize(
+            width: min(max(offset.width + delta.width, -maxX), maxX),
+            height: min(max(offset.height + delta.height, -maxY), maxY)
         )
     }
 }

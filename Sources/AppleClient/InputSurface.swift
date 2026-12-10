@@ -99,7 +99,9 @@ final class TouchSurfaceView: UIView, UIGestureRecognizerDelegate {
     private let keyboardProxy = KeyboardProxyView()
     private var lastLongPressLocation: CGPoint?
     private var lastPinchLocation: CGPoint?
+    private var isTouchDragging = false
     private let pinch = UIPinchGestureRecognizer()
+    private let scroll = UIPanGestureRecognizer()
     private static let trackpadGain = 1.6
 
     override init(frame: CGRect) {
@@ -122,7 +124,7 @@ final class TouchSurfaceView: UIView, UIGestureRecognizerDelegate {
         longPress.minimumPressDuration = 0.45
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan))
         pan.maximumNumberOfTouches = 1
-        let scroll = UIPanGestureRecognizer(target: self, action: #selector(handleScroll))
+        scroll.addTarget(self, action: #selector(handleScroll))
         scroll.minimumNumberOfTouches = 2
         scroll.maximumNumberOfTouches = 2
         scroll.delegate = self
@@ -213,18 +215,30 @@ final class TouchSurfaceView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func handlePan(_ g: UIPanGestureRecognizer) {
+        // Never emit a single-finger drag if a two-finger pinch or scroll is underway.
+        if pinch.isActive || scroll.isActive || g.numberOfTouches > 1 {
+            if isTouchDragging {
+                isTouchDragging = false
+                absolute(.up, at: g.location(in: self))
+            }
+            return
+        }
         let p = g.location(in: self)
         let t = g.translation(in: self)
         switch (mode, g.state) {
         case (.touch, .began):
+            isTouchDragging = true
             let start = CGPoint(x: p.x - t.x, y: p.y - t.y)
             absolute(.move, at: start)
             absolute(.down, at: start)
             absolute(.move, at: p)
         case (.touch, .changed):
-            absolute(.move, at: p)
+            if isTouchDragging { absolute(.move, at: p) }
         case (.touch, .ended), (.touch, .cancelled):
-            absolute(.up, at: p)
+            if isTouchDragging {
+                isTouchDragging = false
+                absolute(.up, at: p)
+            }
         case (.trackpad, .began), (.trackpad, .changed):
             relative(.move, dx: t.x * Self.trackpadGain, dy: t.y * Self.trackpadGain)
             g.setTranslation(.zero, in: self)
@@ -233,8 +247,9 @@ final class TouchSurfaceView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    /// Pinch zooms the local view (1x–3x) around the fingers; moving the fingers while pinching pans.
+    /// Pinch zooms the local view (1x–4x) around the fingers; moving the fingers while pinching pans seamlessly.
     @objc private func handlePinch(_ g: UIPinchGestureRecognizer) {
+        guard g.numberOfTouches >= 2 || g.state == .ended || g.state == .cancelled else { return }
         let p = g.location(in: self)
         switch g.state {
         case .began:
@@ -246,13 +261,20 @@ final class TouchSurfaceView: UIView, UIGestureRecognizerDelegate {
             lastPinchLocation = p
             zoom = next
             onZoomChange?(next)
+        case .ended, .cancelled:
+            lastPinchLocation = nil
+            if zoom.scale < 1.04 {
+                zoom = StreamZoom()
+                onZoomChange?(zoom)
+            }
         default:
             lastPinchLocation = nil
         }
     }
 
     @objc private func resetZoom() {
-        onZoomChange?(StreamZoom())
+        zoom = StreamZoom()
+        onZoomChange?(zoom)
     }
 
     @objc private func handleThreeFingerTap() {
@@ -260,13 +282,22 @@ final class TouchSurfaceView: UIView, UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        (g === pinch) != (other === pinch)
+        (g === pinch && other === scroll) || (g === scroll && other === pinch)
     }
 
+    /// Two-finger drag pans around the zoomed viewport when zoomed in (> 1x), and scrolls the remote Mac at 1x.
     @objc private func handleScroll(_ g: UIPanGestureRecognizer) {
-        guard g.state == .began || g.state == .changed, !pinch.isActive else { return }
+        guard g.state == .began || g.state == .changed else { return }
         let t = g.translation(in: self)
         g.setTranslation(.zero, in: self)
+        if pinch.isActive { return }
+        if zoom.isZoomed {
+            var next = zoom
+            next.pan(by: CGSize(width: t.x, height: t.y), in: bounds.size)
+            zoom = next
+            onZoomChange?(next)
+            return
+        }
         switch mode {
         case .touch:
             absolute(.scroll, at: g.location(in: self), dx: t.x, dy: t.y)

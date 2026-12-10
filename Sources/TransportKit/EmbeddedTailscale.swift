@@ -61,7 +61,9 @@ public final class EmbeddedTailscale {
         }
     }
 
+    @ObservationIgnored public var onSelfIPChanged: (@MainActor (String?) -> Void)?
     @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var pollingPaused = false
     @ObservationIgnored private var startingSince: Date?
     @ObservationIgnored private var kickedLoginForCurrentStart = false
     @ObservationIgnored private let stateDir: URL
@@ -172,6 +174,17 @@ public final class EmbeddedTailscale {
         startPolling()
     }
 
+    public func setPollingPaused(_ paused: Bool) {
+        guard paused != pollingPaused else { return }
+        pollingPaused = paused
+        if paused {
+            pollTask?.cancel()
+            pollTask = nil
+        } else if isEnabled || state != .stopped {
+            startPolling()
+        }
+    }
+
     public func stop() {
         isEnabled = false
         pollTask?.cancel()
@@ -228,7 +241,11 @@ public final class EmbeddedTailscale {
         }.value
 
         guard let raw else { return }
+        let previousIP = selfIP
         selfIP = raw.selfIP
+        if selfIP != previousIP {
+            onSelfIPChanged?(selfIP)
+        }
         loginName = raw.loginName
         peers = raw.peers.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
 
@@ -265,6 +282,7 @@ public final class EmbeddedTailscale {
 
     private func startPolling() {
         pollTask?.cancel()
+        guard !pollingPaused else { return }
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
