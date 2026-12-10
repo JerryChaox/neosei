@@ -21,6 +21,10 @@ final class ClientSession {
         case idle
         case connecting
         case streaming(hostName: String)
+        /// The host doesn't trust this device yet and wants its 6-digit code.
+        case pairingRequired(hostName: String, invalidCode: Bool)
+        /// A live stream dropped; retrying with backoff.
+        case reconnecting
         case failed(String)
         case closed
     }
@@ -45,8 +49,14 @@ final class ClientSession {
     @ObservationIgnored private let target: MacTarget
     @ObservationIgnored private var mediaClient: MediaStreamClient?
     @ObservationIgnored private var control: ControlSession?
-    @ObservationIgnored private var controlReady = false
+    /// Set once the host accepts our identity; the control channel is encrypted from then on.
+    @ObservationIgnored private var mediaCipher: SessionCipher?
+    @ObservationIgnored private var pairingCode: String?
     @ObservationIgnored private var helloSent = false
+    /// True after a stream was established, until the user or host ends it deliberately.
+    @ObservationIgnored private var autoReconnect = false
+    @ObservationIgnored private var reconnectAttempt = 0
+    @ObservationIgnored private var reconnectTask: Task<Void, Never>?
     @ObservationIgnored private var requestedSpec: DisplaySpec?
     @ObservationIgnored private var viewportMetrics: ViewportMetrics?
     @ObservationIgnored private var resizeTask: Task<Void, Never>?
@@ -63,14 +73,23 @@ final class ClientSession {
     // MARK: Lifecycle
 
     func connect() {
-        guard connectionState == .idle || connectionState == .closed || isFailed else { return }
-        teardown()
-        decoder.resync()
-        connectionState = .connecting
-        openControlChannel()
+        switch connectionState {
+        case .idle, .closed, .failed, .pairingRequired: break
+        case .connecting, .streaming, .reconnecting: return
+        }
+        reconnectTask?.cancel()
+        startAttempt(.connecting)
+    }
+
+    /// Reconnects presenting the code shown on the host; the host then remembers this device.
+    func submitPairingCode(_ code: String) {
+        pairingCode = code
+        connect()
     }
 
     func disconnect() {
+        autoReconnect = false
+        reconnectTask?.cancel()
         control?.send(.bye(reason: "client disconnect"))
         teardown()
         connectionState = .closed
@@ -156,14 +175,14 @@ final class ClientSession {
 
     // MARK: Control channel
 
-    private var isFailed: Bool {
-        if case .failed = connectionState { return true }
-        return false
+    private func startAttempt(_ state: ConnectionState) {
+        teardown()
+        decoder.resync()
+        connectionState = state
+        openControlChannel()
     }
 
     private func openControlChannel() {
-        guard connectionState == .connecting, control == nil else { return }
-
         let session: ControlSession
         switch target {
         case let .address(host, controlPort):
@@ -173,15 +192,15 @@ final class ClientSession {
         }
         control = session
         let sessionID = ObjectIdentifier(session)
+        let auth = ClientAuth(session: session, clientName: Self.clientName, pairingCode: pairingCode)
         session.start(
-            onReady: { [weak self] in
-                Task { @MainActor in
-                    self?.controlReady = true
-                    self?.sendHelloIfReady()
-                }
-            },
             onMessage: { [weak self] message in
-                Task { @MainActor in self?.handle(message) }
+                // Auth runs on the connection queue so the rx cipher is live before the next frame.
+                let step = auth.handle(message)
+                Task { @MainActor in
+                    guard let self, let control = self.control, ObjectIdentifier(control) == sessionID else { return }
+                    self.handle(step)
+                }
             },
             onClose: { [weak self] error in
                 let reason = error?.localizedDescription
@@ -191,7 +210,7 @@ final class ClientSession {
     }
 
     private func sendHelloIfReady() {
-        guard controlReady, !helloSent, let control, let spec = requestedSpec else { return }
+        guard mediaCipher != nil, !helloSent, let control, let spec = requestedSpec else { return }
         helloSent = true
         control.send(.hello(
             protocolVersion: NeoseiProtocol.version,
@@ -200,6 +219,24 @@ final class ClientSession {
             mediaUDPPort: NeoseiProtocol.defaultMediaPort
         ))
         startTelemetry()
+    }
+
+    private func handle(_ step: ClientAuth.Step) {
+        switch step {
+        case let .passthrough(message):
+            handle(message)
+        case .consumed:
+            break
+        case let .accepted(cipher):
+            mediaCipher = cipher
+            pairingCode = nil
+            sendHelloIfReady()
+        case let .rejected(hostName, invalidCode):
+            autoReconnect = false
+            reconnectTask?.cancel()
+            teardown()
+            connectionState = .pairingRequired(hostName: hostName, invalidCode: invalidCode)
+        }
     }
 
     private func handle(_ message: ControlMessage) {
@@ -211,6 +248,9 @@ final class ClientSession {
             }
             activeDisplay = display
             connectionState = .streaming(hostName: hostName)
+            autoReconnect = true
+            reconnectAttempt = 0
+            reconnectTask?.cancel()
             audioPlayer.start()
             openMediaChannel(port: hostMediaPort)
             if let requestedSpec, requestedSpec != display {
@@ -224,19 +264,50 @@ final class ClientSession {
             lastSyncedClipboard = text
             lastPasteboardChangeCount = Self.writeClipboard(text)
         case let .bye(reason):
+            autoReconnect = false
             teardown()
             connectionState = reason.isEmpty ? .closed : .failed(reason)
         case let .ping(nonce, sentAtUs):
             control?.send(.pong(nonce: nonce, clientSentAtUs: sentAtUs, serverReceivedAtUs: Self.nowUs))
-        case .hello, .input, .requestIDR, .requestPreview, .previewFrame:
+        case .hello, .input, .requestIDR, .requestPreview, .previewFrame, .authChallenge, .authResponse, .authResult:
             break
         }
     }
 
     private func controlClosed(_ sessionID: ObjectIdentifier, reason: String?) {
         guard let control, ObjectIdentifier(control) == sessionID else { return }
+        if autoReconnect {
+            scheduleReconnect()
+            return
+        }
         teardown()
         connectionState = reason.map { .failed($0) } ?? .closed
+    }
+
+    private static let maxReconnectAttempts = 6
+    private static let reconnectAttemptTimeout: Duration = .seconds(5)
+
+    /// Backoff 0.5s → 1s → 2s → 4s (capped), up to six attempts; an attempt that doesn't
+    /// reach `welcome` in time counts as failed (e.g. a socket stuck waiting for a network).
+    private func scheduleReconnect() {
+        reconnectTask?.cancel()
+        teardown()
+        guard reconnectAttempt < Self.maxReconnectAttempts else {
+            autoReconnect = false
+            connectionState = .failed("Connection lost")
+            return
+        }
+        connectionState = .reconnecting
+        let delay = min(0.5 * Double(1 << reconnectAttempt), 4)
+        reconnectAttempt += 1
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self, !Task.isCancelled, self.connectionState == .reconnecting else { return }
+            self.startAttempt(.reconnecting)
+            try? await Task.sleep(for: Self.reconnectAttemptTimeout)
+            guard !Task.isCancelled, self.connectionState == .reconnecting else { return }
+            self.scheduleReconnect()
+        }
     }
 
     private func fail(_ reason: String) {
@@ -251,7 +322,7 @@ final class ClientSession {
         case .service: control?.remoteHostString
         }
         guard let host else { return }
-        let client = MediaStreamClient(host: host, port: port)
+        let client = MediaStreamClient(host: host, port: port, cipher: mediaCipher)
         mediaClient = client
         client.start(
             onReady: { [weak self] in
@@ -276,7 +347,7 @@ final class ClientSession {
         mediaClient?.stop()
         mediaClient = nil
         audioPlayer.stop()
-        controlReady = false
+        mediaCipher = nil
         helloSent = false
         fps = 0
         rttMs = nil
@@ -299,7 +370,7 @@ final class ClientSession {
 
     private static var nowUs: UInt64 { DispatchTime.now().uptimeNanoseconds / 1000 }
 
-    private static var clientName: String {
+    static var clientName: String {
         #if os(iOS)
         UIDevice.current.name
         #else

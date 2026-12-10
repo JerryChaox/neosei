@@ -36,7 +36,12 @@ struct StreamView: View {
                     onToggleChrome: toggleChrome
                 )
                 #else
-                InputSurface(session: session, hideLocalCursor: !hoveringChrome, onToggleChrome: toggleChrome)
+                InputSurface(
+                    session: session,
+                    hideLocalCursor: isStreaming && !hoveringChrome,
+                    capturesKeyboard: !isPairing,
+                    onToggleChrome: toggleChrome
+                )
                 #endif
             }
             .clipped()
@@ -113,9 +118,31 @@ struct StreamView: View {
             .padding(.vertical, 12)
             .glassEffect(.regular.interactive(), in: .capsule)
             .help(failureReason ?? "")
+        case let .pairingRequired(hostName, invalidCode):
+            PairingCard(hostName: hostName, invalidCode: invalidCode, onSubmit: session.submitPairingCode, onCancel: exit)
+        case .reconnecting:
+            HStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Reconnecting")
+                    .font(.subheadline.weight(.medium))
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .glassEffect(.regular, in: .capsule)
         case .streaming:
             EmptyView()
         }
+    }
+
+    private var isStreaming: Bool {
+        if case .streaming = session.connectionState { return true }
+        return false
+    }
+
+    private var isPairing: Bool {
+        if case .pairingRequired = session.connectionState { return true }
+        return false
     }
 
     private var failureReason: String? {
@@ -141,6 +168,97 @@ struct StreamView: View {
         #else
         .all
         #endif
+    }
+}
+
+// MARK: - Pairing
+
+/// Six-digit code entry for a host that doesn't trust this device yet; submits on the sixth digit.
+private struct PairingCard: View {
+    let hostName: String
+    let invalidCode: Bool
+    let onSubmit: (String) -> Void
+    let onCancel: () -> Void
+
+    @State private var code = ""
+    @State private var shakes: CGFloat = 0
+    @FocusState private var focused: Bool
+
+    private static let length = 6
+
+    var body: some View {
+        VStack(spacing: 20) {
+            Label(hostName, systemImage: "lock.shield")
+                .font(.headline)
+                .lineLimit(1)
+            digits
+                .background {
+                    TextField("", text: $code)
+                        .textFieldStyle(.plain)
+                        .focusEffectDisabled()
+                        .focused($focused)
+                        .textContentType(.oneTimeCode)
+                        #if os(iOS)
+                        .keyboardType(.numberPad)
+                        #endif
+                        .opacity(0.01)
+                }
+                .contentShape(.rect)
+                .onTapGesture { focused = true }
+                .modifier(Shake(phase: shakes))
+            Button("Cancel", action: onCancel)
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+        }
+        .padding(28)
+        .frame(width: 300)
+        .glassEffect(.regular, in: .rect(cornerRadius: 28, style: .continuous))
+        .task {
+            if invalidCode {
+                withAnimation(.linear(duration: 0.4)) { shakes += 1 }
+            }
+            // The stream's input surface claims first responder as it lands in the window; focus after it.
+            try? await Task.sleep(for: .milliseconds(150))
+            focused = true
+        }
+        .onChange(of: code) { _, newValue in
+            let digitsOnly = String(newValue.filter(\.isWholeNumber).prefix(Self.length))
+            if digitsOnly != newValue {
+                code = digitsOnly
+            } else if digitsOnly.count == Self.length {
+                onSubmit(digitsOnly)
+            }
+        }
+    }
+
+    private var digits: some View {
+        let entered = Array(code)
+        return HStack(spacing: 6) {
+            ForEach(0..<Self.length, id: \.self) { index in
+                Text(index < entered.count ? String(entered[index]) : "0")
+                    .foregroundStyle(digitStyle(filled: index < entered.count))
+                    .padding(.leading, index == 3 ? 12 : 0)
+            }
+        }
+        .font(.system(size: 34, weight: .semibold, design: .monospaced))
+    }
+
+    private func digitStyle(filled: Bool) -> AnyShapeStyle {
+        if filled { return AnyShapeStyle(.primary) }
+        return invalidCode && code.isEmpty ? AnyShapeStyle(.red.opacity(0.6)) : AnyShapeStyle(.tertiary)
+    }
+}
+
+private struct Shake: GeometryEffect {
+    var phase: CGFloat
+
+    var animatableData: CGFloat {
+        get { phase }
+        set { phase = newValue }
+    }
+
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        ProjectionTransform(CGAffineTransform(translationX: 8 * sin(phase * .pi * 6), y: 0))
     }
 }
 

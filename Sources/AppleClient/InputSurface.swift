@@ -385,6 +385,7 @@ private extension UIGestureRecognizer {
 struct InputSurface: NSViewRepresentable {
     let session: ClientSession
     let hideLocalCursor: Bool
+    let capturesKeyboard: Bool
     let onToggleChrome: () -> Void
 
     func makeNSView(context: Context) -> PointerSurfaceView {
@@ -396,6 +397,7 @@ struct InputSurface: NSViewRepresentable {
     func updateNSView(_ view: PointerSurfaceView, context: Context) {
         view.session = session
         view.hideLocalCursor = hideLocalCursor
+        view.capturesKeyboard = capturesKeyboard
         view.onToggleChrome = onToggleChrome
     }
 }
@@ -403,6 +405,17 @@ struct InputSurface: NSViewRepresentable {
 final class PointerSurfaceView: NSView {
     weak var session: ClientSession?
     var onToggleChrome: (() -> Void)?
+    /// False while an overlay (pairing card) needs the keyboard.
+    var capturesKeyboard = true {
+        didSet {
+            guard capturesKeyboard != oldValue else { return }
+            if capturesKeyboard {
+                window?.makeFirstResponder(self)
+            } else if window?.firstResponder === self {
+                window?.makeFirstResponder(nil)
+            }
+        }
+    }
     /// False while hovering the glass chrome, so its buttons get a visible local arrow.
     var hideLocalCursor = true {
         didSet {
@@ -421,7 +434,7 @@ final class PointerSurfaceView: NSView {
     }()
 
     override var isFlipped: Bool { true }
-    override var acceptsFirstResponder: Bool { true }
+    override var acceptsFirstResponder: Bool { capturesKeyboard }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func resetCursorRects() {
@@ -434,7 +447,7 @@ final class PointerSurfaceView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         window?.acceptsMouseMovedEvents = true
-        window?.makeFirstResponder(self)
+        if capturesKeyboard { window?.makeFirstResponder(self) }
         window?.invalidateCursorRects(for: self)
     }
 

@@ -29,6 +29,8 @@ final class PreviewFetcher {
     private(set) var images: [MacEntry.ID: PlatformImage] = [:]
     private(set) var online: [MacEntry.ID: Bool] = [:]
     private(set) var hostNames: [MacEntry.ID: String] = [:]
+    /// Reachable, but the host doesn't trust this device yet.
+    private(set) var needsPairing: [MacEntry.ID: Bool] = [:]
 
     @ObservationIgnored private var inFlight: Set<MacEntry.ID> = []
     @ObservationIgnored private let cacheDirectory: URL
@@ -58,13 +60,19 @@ final class PreviewFetcher {
         guard inFlight.insert(mac.id).inserted else { return }
         Task {
             defer { inFlight.remove(mac.id) }
-            guard case let .previewFrame(hostName, _, _, jpegData)? = await Self.requestPreview(from: mac.target),
-                  let image = PlatformImage(data: jpegData) else {
+            let result = await Self.requestPreview(from: mac.target)
+            if case .pairingRequired = result {
+                online[mac.id] = true
+                needsPairing[mac.id] = true
+                return
+            }
+            guard case let .frame(hostName, jpegData) = result, let image = PlatformImage(data: jpegData) else {
                 online[mac.id] = false
                 return
             }
             images[mac.id] = image
             online[mac.id] = true
+            needsPairing[mac.id] = false
             hostNames[mac.id] = hostName
             let url = cacheURL(for: mac.id)
             Task.detached(priority: .utility) { try? jpegData.write(to: url, options: .atomic) }
@@ -75,6 +83,7 @@ final class PreviewFetcher {
         images[id] = nil
         online[id] = nil
         hostNames[id] = nil
+        needsPairing[id] = nil
         try? FileManager.default.removeItem(at: cacheURL(for: id))
     }
 
@@ -83,28 +92,44 @@ final class PreviewFetcher {
         return cacheDirectory.appending(path: "\(safe).jpg")
     }
 
-    /// Opens a short-lived control connection; resolves with the first `previewFrame`, or nil on timeout/close.
-    private static func requestPreview(from target: MacTarget) async -> ControlMessage? {
+    private enum PreviewResult: Sendable {
+        case frame(hostName: String, jpeg: Data)
+        case pairingRequired
+        case unreachable
+    }
+
+    /// Opens a short-lived control connection, authenticates silently (trusted key or iCloud auto-trust,
+    /// never a pairing code), then asks for one encrypted `previewFrame`.
+    private static func requestPreview(from target: MacTarget) async -> PreviewResult {
         let session: ControlSession = switch target {
         case let .address(host, port): ControlClient.connect(host: host, port: port)
         case let .service(endpoint): ControlClient.connect(endpoint: endpoint)
         }
-        let result = OneShot<ControlMessage?>()
+        let auth = ClientAuth(session: session, clientName: ClientSession.clientName)
+        let result = OneShot<PreviewResult>()
         return await withCheckedContinuation { continuation in
             result.onResolve = { value in
                 session.close()
                 continuation.resume(returning: value)
             }
             session.start(
-                onReady: { session.send(.requestPreview(maxWidth: maxWidth)) },
                 onMessage: { message in
-                    if case .previewFrame = message { result.resolve(message) }
+                    switch auth.handle(message) {
+                    case .accepted:
+                        session.send(.requestPreview(maxWidth: maxWidth))
+                    case .rejected:
+                        result.resolve(.pairingRequired)
+                    case let .passthrough(.previewFrame(hostName, _, _, jpeg)):
+                        result.resolve(.frame(hostName: hostName, jpeg: jpeg))
+                    case .passthrough, .consumed:
+                        break
+                    }
                 },
-                onClose: { _ in result.resolve(nil) }
+                onClose: { _ in result.resolve(.unreachable) }
             )
             Task {
                 try? await Task.sleep(for: timeout)
-                result.resolve(nil)
+                result.resolve(.unreachable)
             }
         }
     }
