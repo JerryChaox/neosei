@@ -15,7 +15,7 @@ import TransportKit
             }, onAccept: { session in
                 session.start(onMessage: { msg in
                     if case .hello(_, let name, let spec, let udpPort) = msg {
-                        session.send(.welcome(protocolVersion: 1, hostName: "Echo-\(name)", activeDisplay: spec, mediaUDPPort: udpPort))
+                        session.send(.welcome(protocolVersion: 1, hostName: "Echo-\(name)", activeDisplay: spec, mediaUDPPort: udpPort, tailscaleHosts: ["100.64.0.1"]))
                     }
                 }, onClose: { _ in })
             })
@@ -36,10 +36,11 @@ import TransportKit
         }, onClose: { _ in })
     }
 
-    if case let .welcome(ver, hostName, activeDisplay, _) = welcome {
+    if case let .welcome(ver, hostName, activeDisplay, _, tsHosts) = welcome {
         #expect(ver == 1)
         #expect(hostName == "Echo-iPhone")
         #expect(activeDisplay == spec)
+        #expect(tsHosts == ["100.64.0.1"])
     } else {
         Issue.record("Unexpected response: \(welcome)")
     }
