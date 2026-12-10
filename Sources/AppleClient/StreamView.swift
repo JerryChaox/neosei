@@ -8,6 +8,9 @@ struct StreamView: View {
     @State private var session: ClientSession
     @State private var mode: PointerMode = .touch
     @State private var keyboardActive = false
+    @State private var hoveringChrome = false
+    @State private var chromeHidden = false
+    @State private var zoom = StreamZoom()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
 
@@ -21,18 +24,29 @@ struct StreamView: View {
         GeometryReader { geo in
             ZStack {
                 VideoDecoderView(decoder: session.decoder) { session.updateViewport($0) }
+                    .scaleEffect(zoom.scale)
+                    .offset(zoom.offset)
                 #if os(iOS)
-                InputSurface(session: session, mode: mode, softKeyboard: keyboardActive)
+                InputSurface(
+                    session: session,
+                    mode: mode,
+                    softKeyboard: keyboardActive,
+                    zoom: zoom,
+                    onZoomChange: applyZoom,
+                    onToggleChrome: toggleChrome
+                )
                 #else
-                InputSurface(session: session)
+                InputSurface(session: session, hideLocalCursor: !hoveringChrome, onToggleChrome: toggleChrome)
                 #endif
             }
+            .clipped()
             .onAppear {
                 if geo.size.width > 0, geo.size.height > 0 {
                     session.updateViewport(ViewportMetrics(pointSize: geo.size, scale: displayScale, maximumFramesPerSecond: 60))
                 }
             }
             .onChange(of: geo.size) { _, newSize in
+                zoom = StreamZoom()
                 if newSize.width > 0, newSize.height > 0 {
                     session.updateViewport(ViewportMetrics(pointSize: newSize, scale: displayScale, maximumFramesPerSecond: 60))
                 }
@@ -42,7 +56,18 @@ struct StreamView: View {
         .background(.black)
         .overlay { status }
         .overlay {
-            StreamChrome(session: session, mode: $mode, keyboardActive: $keyboardActive, onDisconnect: exit)
+            if !chromeHidden {
+                StreamChrome(
+                    session: session,
+                    mode: $mode,
+                    keyboardActive: $keyboardActive,
+                    hovering: $hoveringChrome,
+                    isZoomed: zoom.isZoomed,
+                    onResetZoom: { applyZoom(StreamZoom()) },
+                    onDisconnect: exit
+                )
+                .transition(.opacity)
+            }
         }
         #if os(iOS)
         .statusBarHidden()
@@ -56,6 +81,15 @@ struct StreamView: View {
         .task { session.connect() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { session.resumeFromBackground() }
+        }
+    }
+
+    /// Pinch updates track the fingers directly; a reset springs back.
+    private func applyZoom(_ next: StreamZoom) {
+        if next == StreamZoom() {
+            withAnimation(.spring(duration: 0.35)) { zoom = next }
+        } else {
+            zoom = next
         }
     }
 
@@ -94,6 +128,11 @@ struct StreamView: View {
         onExit()
     }
 
+    private func toggleChrome() {
+        withAnimation(.spring(duration: 0.3)) { chromeHidden.toggle() }
+        hoveringChrome = false
+    }
+
     /// iPhone keeps the remote desktop inside the safe area so the menu bar sits below the
     /// Dynamic Island and the Dock above the Home Indicator; iPad and Mac go edge to edge.
     private static var fullBleedEdges: Edge.Set {
@@ -129,24 +168,33 @@ private struct StreamChrome: View {
     let session: ClientSession
     @Binding var mode: PointerMode
     @Binding var keyboardActive: Bool
+    @Binding var hovering: Bool
+    let isZoomed: Bool
+    let onResetZoom: () -> Void
     let onDisconnect: () -> Void
 
     @State private var expanded = false
-    @State private var dock: ChromeDock = .top
+    @State private var dock: ChromeDock = Self.defaultDock
     @State private var drag: CGSize = .zero
     @Namespace private var glass
 
     private static let edgeInset: CGFloat = 8
     private static let snapDistance: CGFloat = 90
+    #if os(macOS)
+    private static let defaultDock: ChromeDock = .trailing // clear of app toolbars on the remote Mac
+    #else
+    private static let defaultDock: ChromeDock = .top
+    #endif
 
     var body: some View {
         GeometryReader { geo in
             GlassEffectContainer(spacing: 10) {
-                (stack(spacing: 10)) {
+                axisStack(spacing: 10) {
                     if expanded {
                         controlBar
                             .glassEffect(.regular.interactive(), in: .capsule)
                             .glassEffectID("chrome", in: glass)
+                            .onHover { hovering = $0 }
                         #if os(iOS)
                         if keyboardActive {
                             modifierRow
@@ -158,6 +206,7 @@ private struct StreamChrome: View {
                         handle(in: geo.size)
                             .glassEffect(.regular.interactive(), in: .capsule)
                             .glassEffectID("chrome", in: glass)
+                            .onHover { hovering = $0 }
                     }
                 }
             }
@@ -166,6 +215,7 @@ private struct StreamChrome: View {
             .offset(drag)
             .frame(width: geo.size.width, height: geo.size.height, alignment: dock.alignment)
         }
+        .onDisappear { hovering = false }
     }
 
     private var floatingOffset: CGSize {
@@ -173,8 +223,14 @@ private struct StreamChrome: View {
         return .zero
     }
 
-    private func stack(spacing: CGFloat) -> AnyLayout {
-        dock.isSide ? AnyLayout(VStackLayout(spacing: spacing)) : AnyLayout(HStackLayout(spacing: spacing))
+    /// Concrete stacks (not `AnyLayout`) so the glass capsule sizes exactly to its content.
+    @ViewBuilder
+    private func axisStack<Content: View>(spacing: CGFloat, @ViewBuilder _ content: () -> Content) -> some View {
+        if dock.isSide {
+            VStack(spacing: spacing, content: content).fixedSize()
+        } else {
+            HStack(spacing: spacing, content: content).fixedSize()
+        }
     }
 
     private func toggleExpanded() {
@@ -224,7 +280,7 @@ private struct StreamChrome: View {
     // MARK: Expanded bar
 
     private var controlBar: some View {
-        (stack(spacing: 18)) {
+        axisStack(spacing: 6) {
             Button("Controls", systemImage: "ellipsis", action: toggleExpanded)
                 .rotationEffect(dock.isSide ? .degrees(90) : .zero)
             #if os(iOS)
@@ -246,15 +302,34 @@ private struct StreamChrome: View {
                 session.isMuted.toggle()
             }
             .contentTransition(.symbolEffect(.replace))
+            #if os(iOS)
+            Button("Display Scale", systemImage: "textformat.size", action: session.cycleDisplayScale)
+                .overlay(alignment: .bottomTrailing) { scaleBadge }
+            if isZoomed {
+                Button("Reset Zoom", systemImage: "arrow.down.right.and.arrow.up.left", action: onResetZoom)
+            }
+            #endif
             Button("Refresh", systemImage: "arrow.triangle.2.circlepath") { session.requestIDR() }
             telemetry
+                .padding(dock.isSide ? .vertical : .horizontal, 4)
             Button("Disconnect", systemImage: "xmark", action: onDisconnect)
         }
         .labelStyle(.iconOnly)
-        .buttonStyle(.plain)
+        .buttonStyle(ChromeIconButtonStyle())
         .font(.body.weight(.medium))
-        .padding(.horizontal, dock.isSide ? 10 : 18)
-        .padding(.vertical, dock.isSide ? 18 : 10)
+        .padding(dock.isSide ? .vertical : .horizontal, 10)
+        .padding(dock.isSide ? .horizontal : .vertical, 6)
+    }
+
+    @ViewBuilder
+    private var scaleBadge: some View {
+        if session.displayScaleFactor != 1 {
+            Text(session.displayScaleFactor.formatted(.number.precision(.fractionLength(0...2))) + "×")
+                .font(.system(size: 8, weight: .semibold).monospacedDigit())
+                .foregroundStyle(.tint)
+                .offset(x: 6, y: 4)
+                .allowsHitTesting(false)
+        }
     }
 
     private var telemetry: some View {
@@ -276,7 +351,7 @@ private struct StreamChrome: View {
 
     #if os(iOS)
     private var modifierRow: some View {
-        (stack(spacing: 16)) {
+        axisStack(spacing: 6) {
             modifierToggle(.command, "command")
             modifierToggle(.option, "option")
             modifierToggle(.control, "control")
@@ -285,10 +360,10 @@ private struct StreamChrome: View {
             Button("Tab", systemImage: "arrow.right.to.line") { session.sendKey(MacKeyCode.tab) }
         }
         .labelStyle(.iconOnly)
-        .buttonStyle(.plain)
+        .buttonStyle(ChromeIconButtonStyle())
         .font(.body.weight(.medium))
-        .padding(.horizontal, dock.isSide ? 10 : 18)
-        .padding(.vertical, dock.isSide ? 18 : 10)
+        .padding(dock.isSide ? .vertical : .horizontal, 10)
+        .padding(dock.isSide ? .horizontal : .vertical, 6)
     }
 
     private func modifierToggle(_ modifier: KeyModifiers, _ symbol: String) -> some View {
@@ -303,4 +378,56 @@ private struct StreamChrome: View {
         .foregroundStyle(latched ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
     }
     #endif
+}
+
+/// 30pt circular hit target with a subtle hover highlight on macOS.
+private struct ChromeIconButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        ChromeIcon(configuration: configuration)
+    }
+
+    private struct ChromeIcon: View {
+        let configuration: Configuration
+        @State private var hovering = false
+
+        var body: some View {
+            configuration.label
+                .frame(width: 30, height: 30)
+                .background(.primary.opacity(configuration.isPressed ? 0.16 : hovering ? 0.08 : 0), in: .circle)
+                .contentShape(.circle)
+                .onHover { hovering = $0 }
+                .animation(.easeOut(duration: 0.12), value: hovering)
+        }
+    }
+}
+
+/// Local magnification of the stream (iPhone pinch): content point `c` is drawn at
+/// `center + (c - center) * scale + offset`.
+struct StreamZoom: Equatable {
+    static let maxScale: CGFloat = 3
+
+    var scale: CGFloat = 1
+    var offset: CGSize = .zero
+
+    var isZoomed: Bool { scale > 1.001 }
+
+    /// Maps a point on screen back to the unzoomed surface.
+    func contentPoint(_ point: CGPoint, in size: CGSize) -> CGPoint {
+        CGPoint(
+            x: size.width / 2 + (point.x - size.width / 2 - offset.width) / scale,
+            y: size.height / 2 + (point.y - size.height / 2 - offset.height) / scale
+        )
+    }
+
+    /// Scales by `factor`, keeping the content under `from` pinned under `to` (pinch + pan).
+    mutating func pinch(by factor: CGFloat, from: CGPoint, to: CGPoint, in size: CGSize) {
+        let anchor = contentPoint(from, in: size)
+        scale = min(max(scale * factor, 1), Self.maxScale)
+        let maxX = (scale - 1) * size.width / 2
+        let maxY = (scale - 1) * size.height / 2
+        offset = CGSize(
+            width: min(max(to.x - size.width / 2 - (anchor.x - size.width / 2) * scale, -maxX), maxX),
+            height: min(max(to.y - size.height / 2 - (anchor.y - size.height / 2) * scale, -maxY), maxY)
+        )
+    }
 }

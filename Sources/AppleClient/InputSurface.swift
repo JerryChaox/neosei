@@ -66,10 +66,13 @@ struct InputSurface: UIViewRepresentable {
     let session: ClientSession
     let mode: PointerMode
     let softKeyboard: Bool
+    let zoom: StreamZoom
+    let onZoomChange: (StreamZoom) -> Void
+    let onToggleChrome: () -> Void
 
     func makeUIView(context: Context) -> TouchSurfaceView {
         let view = TouchSurfaceView()
-        view.session = session
+        updateUIView(view, context: context)
         return view
     }
 
@@ -77,18 +80,26 @@ struct InputSurface: UIViewRepresentable {
         view.session = session
         view.mode = mode
         view.softKeyboard = softKeyboard
+        view.zoom = zoom
+        view.onZoomChange = onZoomChange
+        view.onToggleChrome = onToggleChrome
     }
 }
 
-final class TouchSurfaceView: UIView {
+final class TouchSurfaceView: UIView, UIGestureRecognizerDelegate {
     weak var session: ClientSession?
     var mode: PointerMode = .touch
+    var zoom = StreamZoom()
+    var onZoomChange: ((StreamZoom) -> Void)?
+    var onToggleChrome: (() -> Void)?
     var softKeyboard = false {
         didSet { if softKeyboard != oldValue { claimKeyboard() } }
     }
 
     private let keyboardProxy = KeyboardProxyView()
     private var lastLongPressLocation: CGPoint?
+    private var lastPinchLocation: CGPoint?
+    private let pinch = UIPinchGestureRecognizer()
     private static let trackpadGain = 1.6
 
     override init(frame: CGRect) {
@@ -99,6 +110,14 @@ final class TouchSurfaceView: UIView {
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
         let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleTwoFingerTap))
         twoFingerTap.numberOfTouchesRequired = 2
+        let twoFingerDoubleTap = UITapGestureRecognizer(target: self, action: #selector(resetZoom))
+        twoFingerDoubleTap.numberOfTouchesRequired = 2
+        twoFingerDoubleTap.numberOfTapsRequired = 2
+        twoFingerTap.require(toFail: twoFingerDoubleTap)
+        let threeFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleThreeFingerTap))
+        threeFingerTap.numberOfTouchesRequired = 3
+        pinch.addTarget(self, action: #selector(handlePinch))
+        pinch.delegate = self
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress))
         longPress.minimumPressDuration = 0.45
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan))
@@ -106,7 +125,8 @@ final class TouchSurfaceView: UIView {
         let scroll = UIPanGestureRecognizer(target: self, action: #selector(handleScroll))
         scroll.minimumNumberOfTouches = 2
         scroll.maximumNumberOfTouches = 2
-        [tap, twoFingerTap, longPress, pan, scroll].forEach(addGestureRecognizer)
+        scroll.delegate = self
+        [tap, twoFingerTap, twoFingerDoubleTap, threeFingerTap, longPress, pan, scroll, pinch].forEach(addGestureRecognizer)
 
         keyboardProxy.session = { [weak self] in self?.session }
         keyboardProxy.pressHandler = { [weak self] presses, isDown in self?.forward(presses, isDown: isDown) ?? false }
@@ -134,7 +154,8 @@ final class TouchSurfaceView: UIView {
     // MARK: Gestures
 
     private func absolute(_ action: PointerAction, at point: CGPoint, dx: Double = 0, dy: Double = 0) {
-        let p = normalizedPoint(point, bounds: bounds.size, display: session?.activeDisplay)
+        let content = zoom.contentPoint(point, in: bounds.size)
+        let p = normalizedPoint(content, bounds: bounds.size, display: session?.activeDisplay)
         session?.sendInput(.absolutePointer(action: action, x: p.x, y: p.y, deltaX: dx, deltaY: dy))
     }
 
@@ -212,8 +233,38 @@ final class TouchSurfaceView: UIView {
         }
     }
 
+    /// Pinch zooms the local view (1x–3x) around the fingers; moving the fingers while pinching pans.
+    @objc private func handlePinch(_ g: UIPinchGestureRecognizer) {
+        let p = g.location(in: self)
+        switch g.state {
+        case .began:
+            lastPinchLocation = p
+        case .changed:
+            var next = zoom
+            next.pinch(by: g.scale, from: lastPinchLocation ?? p, to: p, in: bounds.size)
+            g.scale = 1
+            lastPinchLocation = p
+            zoom = next
+            onZoomChange?(next)
+        default:
+            lastPinchLocation = nil
+        }
+    }
+
+    @objc private func resetZoom() {
+        onZoomChange?(StreamZoom())
+    }
+
+    @objc private func handleThreeFingerTap() {
+        onToggleChrome?()
+    }
+
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        (g === pinch) != (other === pinch)
+    }
+
     @objc private func handleScroll(_ g: UIPanGestureRecognizer) {
-        guard g.state == .began || g.state == .changed else { return }
+        guard g.state == .began || g.state == .changed, !pinch.isActive else { return }
         let t = g.translation(in: self)
         g.setTranslation(.zero, in: self)
         switch mode {
@@ -262,24 +313,56 @@ final class TouchSurfaceView: UIView {
     }
 }
 
-/// Invisible first responder that summons the software keyboard and forwards typed text.
-private final class KeyboardProxyView: UIView, UIKeyInput {
+/// Invisible first responder that summons the software keyboard. Backed by a text view so system
+/// IMEs (Pinyin, emoji, dictation) compose normally; only committed text is sent to the host.
+private final class KeyboardProxyView: UITextView, UITextViewDelegate {
     var session: () -> ClientSession? = { nil }
     var pressHandler: (Set<UIPress>, Bool) -> Bool = { _, _ in false }
 
-    var autocorrectionType: UITextAutocorrectionType = .no
-    var autocapitalizationType: UITextAutocapitalizationType = .none
-    var spellCheckingType: UITextSpellCheckingType = .no
-    var smartQuotesType: UITextSmartQuotesType = .no
-    var smartDashesType: UITextSmartDashesType = .no
-    var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
-    var keyboardType: UIKeyboardType = .asciiCapable
+    init() {
+        // Outside the parent's bounds so it never intercepts touches.
+        super.init(frame: CGRect(x: -2, y: -2, width: 1, height: 1), textContainer: nil)
+        delegate = self
+        autocorrectionType = .no
+        autocapitalizationType = .none
+        spellCheckingType = .no
+        smartQuotesType = .no
+        smartDashesType = .no
+        smartInsertDeleteType = .no
+        keyboardType = .default
+        backgroundColor = .clear
+        textColor = .clear
+        tintColor = .clear
+        isScrollEnabled = false
+    }
 
-    override var canBecomeFirstResponder: Bool { true }
-    var hasText: Bool { true }
+    required init?(coder: NSCoder) { fatalError() }
 
-    func insertText(_ text: String) { session()?.sendText(text) }
-    func deleteBackward() { session()?.sendKey(MacKeyCode.delete) }
+    func textViewDidChange(_ textView: UITextView) {
+        guard let session = session(), !text.isEmpty else { return }
+        // With ⌘/⌥/⌃ latched, a composing letter is a shortcut, not Pinyin input.
+        if markedTextRange != nil {
+            guard !session.latchedModifiers.isEmpty, text.count == 1 else { return }
+            unmarkText()
+        }
+        let committed = text!
+        text = ""
+        session.sendText(committed)
+    }
+
+    func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText: String) -> Bool {
+        guard replacementText == "\n", markedTextRange == nil else { return true }
+        session()?.sendKey(MacKeyCode.returnKey)
+        return false
+    }
+
+    override func deleteBackward() {
+        if text.isEmpty {
+            session()?.sendKey(MacKeyCode.delete)
+        } else {
+            super.deleteBackward()
+        }
+    }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         if !pressHandler(presses, true) { super.pressesBegan(presses, with: event) }
@@ -294,23 +377,40 @@ private final class KeyboardProxyView: UIView, UIKeyInput {
     }
 }
 
+private extension UIGestureRecognizer {
+    var isActive: Bool { state == .began || state == .changed }
+}
+
 #elseif os(macOS)
 struct InputSurface: NSViewRepresentable {
     let session: ClientSession
+    let hideLocalCursor: Bool
+    let onToggleChrome: () -> Void
 
     func makeNSView(context: Context) -> PointerSurfaceView {
         let view = PointerSurfaceView()
-        view.session = session
+        updateNSView(view, context: context)
         return view
     }
 
     func updateNSView(_ view: PointerSurfaceView, context: Context) {
         view.session = session
+        view.hideLocalCursor = hideLocalCursor
+        view.onToggleChrome = onToggleChrome
     }
 }
 
 final class PointerSurfaceView: NSView {
     weak var session: ClientSession?
+    var onToggleChrome: (() -> Void)?
+    /// False while hovering the glass chrome, so its buttons get a visible local arrow.
+    var hideLocalCursor = true {
+        didSet {
+            guard hideLocalCursor != oldValue else { return }
+            window?.invalidateCursorRects(for: self)
+            currentCursor.set()
+        }
+    }
     private static let lineScrollPoints = 10.0
     /// Transparent 1x1 cursor hides the local pointer inside the stream canvas so only the remote Mac's
     /// real cursor (with native I-beam / hand / resize shapes) is visible; AppKit restores the system cursor
@@ -326,8 +426,10 @@ final class PointerSurfaceView: NSView {
 
     override func resetCursorRects() {
         super.resetCursorRects()
-        addCursorRect(bounds, cursor: Self.invisibleCursor)
+        addCursorRect(bounds, cursor: currentCursor)
     }
+
+    private var currentCursor: NSCursor { hideLocalCursor ? Self.invisibleCursor : .arrow }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -364,11 +466,25 @@ final class PointerSurfaceView: NSView {
     }
 
     override func keyDown(with event: NSEvent) { key(event, isDown: true) }
-    override func keyUp(with event: NSEvent) { key(event, isDown: false) }
+
+    override func keyUp(with event: NSEvent) {
+        if isToggleChromeShortcut(event) { return }
+        key(event, isDown: false)
+    }
+
+    /// ⌃⌥H shows or hides the stream chrome locally instead of reaching the remote Mac.
+    private func isToggleChromeShortcut(_ event: NSEvent) -> Bool {
+        event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.control, .option]
+            && event.keyCode == 4 // H
+    }
 
     /// ⌘-shortcuts go to the remote Mac; AppKit never delivers their keyUp, so send both edges here.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard window?.firstResponder === self, event.type == .keyDown else { return false }
+        if isToggleChromeShortcut(event) {
+            if !event.isARepeat { onToggleChrome?() }
+            return true
+        }
         key(event, isDown: true)
         key(event, isDown: false)
         return true
