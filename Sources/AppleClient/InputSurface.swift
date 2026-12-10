@@ -62,52 +62,79 @@ private func normalizedPoint(_ point: CGPoint, bounds: CGSize, display: DisplayS
 }
 
 #if os(iOS)
-struct InputSurface: UIViewRepresentable {
+/// Unified iOS stream canvas hosting `AVSampleBufferDisplayLayer` inside a native `UIScrollView`.
+/// Because touch gestures convert directly via `gesture.location(in: videoView)`, finger coordinates
+/// stay sub-pixel aligned with rendered video at any zoom (1x–4x), pan offset, or rotation.
+struct IOSStreamCanvas: UIViewRepresentable {
     let session: ClientSession
     let mode: PointerMode
     let softKeyboard: Bool
-    let zoom: StreamZoom
-    let onZoomChange: (StreamZoom) -> Void
+    let resetZoomToken: Int
+    let onMetrics: (ViewportMetrics) -> Void
+    let onZoomStateChanged: (Bool) -> Void
     let onToggleChrome: () -> Void
 
-    func makeUIView(context: Context) -> TouchSurfaceView {
-        let view = TouchSurfaceView()
+    func makeUIView(context: Context) -> StreamCanvasView {
+        let view = StreamCanvasView(decoder: session.decoder)
         updateUIView(view, context: context)
         return view
     }
 
-    func updateUIView(_ view: TouchSurfaceView, context: Context) {
+    func updateUIView(_ view: StreamCanvasView, context: Context) {
         view.session = session
         view.mode = mode
         view.softKeyboard = softKeyboard
-        view.zoom = zoom
-        view.onZoomChange = onZoomChange
+        view.onMetrics = onMetrics
+        view.onZoomStateChanged = onZoomStateChanged
         view.onToggleChrome = onToggleChrome
+        view.applyResetToken(resetZoomToken)
     }
 }
 
-final class TouchSurfaceView: UIView, UIGestureRecognizerDelegate {
+final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
     weak var session: ClientSession?
     var mode: PointerMode = .touch
-    var zoom = StreamZoom()
-    var onZoomChange: ((StreamZoom) -> Void)?
+    var onMetrics: ((ViewportMetrics) -> Void)?
+    var onZoomStateChanged: ((Bool) -> Void)?
     var onToggleChrome: (() -> Void)?
     var softKeyboard = false {
         didSet { if softKeyboard != oldValue { claimKeyboard() } }
     }
 
+    private let scrollView = UIScrollView()
+    private let videoView = VideoDecoderView.SampleBufferView()
     private let keyboardProxy = KeyboardProxyView()
+    private let remoteScroll = UIPanGestureRecognizer()
     private var lastLongPressLocation: CGPoint?
-    private var lastPinchLocation: CGPoint?
     private var isTouchDragging = false
-    private let pinch = UIPinchGestureRecognizer()
-    private let scroll = UIPanGestureRecognizer()
+    private var lastLayoutSize: CGSize = .zero
+    private var lastMetrics: ViewportMetrics?
+    private var lastReportedZoomed = false
+    private var lastResetToken = 0
     private static let trackpadGain = 1.6
 
-    override init(frame: CGRect) {
-        super.init(frame: frame)
+    init(decoder: VideoStreamDecoder) {
+        super.init(frame: .zero)
+        backgroundColor = .black
         isMultipleTouchEnabled = true
-        backgroundColor = .clear
+
+        scrollView.delegate = self
+        scrollView.minimumZoomScale = 1.0
+        scrollView.maximumZoomScale = 4.0
+        scrollView.bounces = false
+        scrollView.bouncesZoom = false
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.backgroundColor = .black
+        scrollView.panGestureRecognizer.minimumNumberOfTouches = 2
+        scrollView.panGestureRecognizer.maximumNumberOfTouches = 2
+        scrollView.panGestureRecognizer.isEnabled = false
+        addSubview(scrollView)
+
+        videoView.isUserInteractionEnabled = false
+        scrollView.addSubview(videoView)
+        decoder.attach(videoView.displayLayer.sampleBufferRenderer)
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
         let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleTwoFingerTap))
@@ -118,17 +145,18 @@ final class TouchSurfaceView: UIView, UIGestureRecognizerDelegate {
         twoFingerTap.require(toFail: twoFingerDoubleTap)
         let threeFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleThreeFingerTap))
         threeFingerTap.numberOfTouchesRequired = 3
-        pinch.addTarget(self, action: #selector(handlePinch))
-        pinch.delegate = self
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress))
         longPress.minimumPressDuration = 0.45
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan))
         pan.maximumNumberOfTouches = 1
-        scroll.addTarget(self, action: #selector(handleScroll))
-        scroll.minimumNumberOfTouches = 2
-        scroll.maximumNumberOfTouches = 2
-        scroll.delegate = self
-        [tap, twoFingerTap, twoFingerDoubleTap, threeFingerTap, longPress, pan, scroll, pinch].forEach(addGestureRecognizer)
+        remoteScroll.addTarget(self, action: #selector(handleScroll))
+        remoteScroll.minimumNumberOfTouches = 2
+        remoteScroll.maximumNumberOfTouches = 2
+        remoteScroll.delegate = self
+        if let pinch = scrollView.pinchGestureRecognizer {
+            remoteScroll.require(toFail: pinch)
+        }
+        [tap, twoFingerTap, twoFingerDoubleTap, threeFingerTap, longPress, pan, remoteScroll].forEach(addGestureRecognizer)
 
         keyboardProxy.session = { [weak self] in self?.session }
         keyboardProxy.pressHandler = { [weak self] presses, isDown in self?.forward(presses, isDown: isDown) ?? false }
@@ -142,6 +170,31 @@ final class TouchSurfaceView: UIView, UIGestureRecognizerDelegate {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         claimKeyboard()
+        reportMetrics()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        if scrollView.frame != bounds {
+            scrollView.frame = bounds
+        }
+        if bounds.size != lastLayoutSize {
+            lastLayoutSize = bounds.size
+            scrollView.setZoomScale(1.0, animated: false)
+            scrollView.contentOffset = .zero
+            videoView.transform = .identity
+            videoView.frame = CGRect(origin: .zero, size: bounds.size)
+            scrollView.contentSize = bounds.size
+            updateZoomRouting()
+        }
+        reportMetrics()
+    }
+
+    func applyResetToken(_ token: Int) {
+        guard token != lastResetToken else { return }
+        lastResetToken = token
+        resetZoom()
     }
 
     private func claimKeyboard() {
@@ -153,11 +206,54 @@ final class TouchSurfaceView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    private func reportMetrics() {
+        guard let screen = window?.windowScene?.screen, bounds.width > 0, bounds.height > 0 else { return }
+        let metrics = ViewportMetrics(
+            pointSize: bounds.size,
+            scale: screen.scale,
+            maximumFramesPerSecond: screen.maximumFramesPerSecond
+        )
+        guard metrics != lastMetrics else { return }
+        lastMetrics = metrics
+        onMetrics?(metrics)
+    }
+
+    // MARK: UIScrollViewDelegate
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+        videoView
+    }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        updateZoomRouting()
+    }
+
+    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        if scale < 1.04 {
+            scrollView.setZoomScale(1.0, animated: true)
+        }
+        updateZoomRouting()
+    }
+
+    private func updateZoomRouting() {
+        let zoomed = scrollView.zoomScale > 1.01
+        scrollView.panGestureRecognizer.isEnabled = zoomed
+        remoteScroll.isEnabled = !zoomed
+        if zoomed != lastReportedZoomed {
+            lastReportedZoomed = zoomed
+            onZoomStateChanged?(zoomed)
+        }
+    }
+
     // MARK: Gestures
 
-    private func absolute(_ action: PointerAction, at point: CGPoint, dx: Double = 0, dy: Double = 0) {
-        let content = zoom.contentPoint(point, in: bounds.size)
-        let p = normalizedPoint(content, bounds: bounds.size, display: session?.activeDisplay)
+    private func isPinching() -> Bool {
+        scrollView.isZooming || scrollView.isZoomBouncing || (scrollView.pinchGestureRecognizer?.isActive == true)
+    }
+
+    /// Maps a point already in `videoView`'s local (unscaled) bounds to normalized Mac display coordinates.
+    private func absolute(_ action: PointerAction, inVideoPoint pt: CGPoint, dx: Double = 0, dy: Double = 0) {
+        let p = normalizedPoint(pt, bounds: videoView.bounds.size, display: session?.activeDisplay)
         session?.sendInput(.absolutePointer(action: action, x: p.x, y: p.y, deltaX: dx, deltaY: dy))
     }
 
@@ -166,12 +262,13 @@ final class TouchSurfaceView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func handleTap(_ g: UITapGestureRecognizer) {
+        guard !isPinching() else { return }
         switch mode {
         case .touch:
-            let p = g.location(in: self)
-            absolute(.move, at: p)
-            absolute(.down, at: p)
-            absolute(.up, at: p)
+            let p = g.location(in: videoView)
+            absolute(.move, inVideoPoint: p)
+            absolute(.down, inVideoPoint: p)
+            absolute(.up, inVideoPoint: p)
         case .trackpad:
             relative(.down)
             relative(.up)
@@ -181,9 +278,9 @@ final class TouchSurfaceView: UIView, UIGestureRecognizerDelegate {
     @objc private func handleTwoFingerTap(_ g: UITapGestureRecognizer) {
         switch mode {
         case .touch:
-            let p = g.location(in: self)
-            absolute(.rightDown, at: p)
-            absolute(.rightUp, at: p)
+            let p = g.location(in: videoView)
+            absolute(.rightDown, inVideoPoint: p)
+            absolute(.rightUp, inVideoPoint: p)
         case .trackpad:
             relative(.rightDown)
             relative(.rightUp)
@@ -192,20 +289,21 @@ final class TouchSurfaceView: UIView, UIGestureRecognizerDelegate {
 
     /// Touch: right click. Trackpad: press-and-hold then drag.
     @objc private func handleLongPress(_ g: UILongPressGestureRecognizer) {
-        let p = g.location(in: self)
+        let p = g.location(in: videoView)
         switch (mode, g.state) {
         case (.touch, .began):
-            absolute(.move, at: p)
-            absolute(.rightDown, at: p)
-            absolute(.rightUp, at: p)
+            absolute(.move, inVideoPoint: p)
+            absolute(.rightDown, inVideoPoint: p)
+            absolute(.rightUp, inVideoPoint: p)
         case (.trackpad, .began):
-            lastLongPressLocation = p
+            lastLongPressLocation = g.location(in: self)
             relative(.down)
         case (.trackpad, .changed):
+            let loc = g.location(in: self)
             if let last = lastLongPressLocation {
-                relative(.move, dx: (p.x - last.x) * Self.trackpadGain, dy: (p.y - last.y) * Self.trackpadGain)
+                relative(.move, dx: (loc.x - last.x) * Self.trackpadGain, dy: (loc.y - last.y) * Self.trackpadGain)
             }
-            lastLongPressLocation = p
+            lastLongPressLocation = loc
         case (.trackpad, .ended), (.trackpad, .cancelled):
             lastLongPressLocation = nil
             relative(.up)
@@ -215,29 +313,28 @@ final class TouchSurfaceView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func handlePan(_ g: UIPanGestureRecognizer) {
-        // Never emit a single-finger drag if a two-finger pinch or scroll is underway.
-        if pinch.isActive || scroll.isActive || g.numberOfTouches > 1 {
+        if isPinching() || scrollView.isDragging || scrollView.panGestureRecognizer.isActive || remoteScroll.isActive || g.numberOfTouches > 1 {
             if isTouchDragging {
                 isTouchDragging = false
-                absolute(.up, at: g.location(in: self))
+                absolute(.up, inVideoPoint: g.location(in: videoView))
             }
             return
         }
-        let p = g.location(in: self)
+        let p = g.location(in: videoView)
         let t = g.translation(in: self)
         switch (mode, g.state) {
         case (.touch, .began):
             isTouchDragging = true
-            let start = CGPoint(x: p.x - t.x, y: p.y - t.y)
-            absolute(.move, at: start)
-            absolute(.down, at: start)
-            absolute(.move, at: p)
+            let start = CGPoint(x: p.x - t.x / scrollView.zoomScale, y: p.y - t.y / scrollView.zoomScale)
+            absolute(.move, inVideoPoint: start)
+            absolute(.down, inVideoPoint: start)
+            absolute(.move, inVideoPoint: p)
         case (.touch, .changed):
-            if isTouchDragging { absolute(.move, at: p) }
+            if isTouchDragging { absolute(.move, inVideoPoint: p) }
         case (.touch, .ended), (.touch, .cancelled):
             if isTouchDragging {
                 isTouchDragging = false
-                absolute(.up, at: p)
+                absolute(.up, inVideoPoint: p)
             }
         case (.trackpad, .began), (.trackpad, .changed):
             relative(.move, dx: t.x * Self.trackpadGain, dy: t.y * Self.trackpadGain)
@@ -247,34 +344,9 @@ final class TouchSurfaceView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    /// Pinch zooms the local view (1x–4x) around the fingers; moving the fingers while pinching pans seamlessly.
-    @objc private func handlePinch(_ g: UIPinchGestureRecognizer) {
-        guard g.numberOfTouches >= 2 || g.state == .ended || g.state == .cancelled else { return }
-        let p = g.location(in: self)
-        switch g.state {
-        case .began:
-            lastPinchLocation = p
-        case .changed:
-            var next = zoom
-            next.pinch(by: g.scale, from: lastPinchLocation ?? p, to: p, in: bounds.size)
-            g.scale = 1
-            lastPinchLocation = p
-            zoom = next
-            onZoomChange?(next)
-        case .ended, .cancelled:
-            lastPinchLocation = nil
-            if zoom.scale < 1.04 {
-                zoom = StreamZoom()
-                onZoomChange?(zoom)
-            }
-        default:
-            lastPinchLocation = nil
-        }
-    }
-
     @objc private func resetZoom() {
-        zoom = StreamZoom()
-        onZoomChange?(zoom)
+        scrollView.setZoomScale(1.0, animated: true)
+        updateZoomRouting()
     }
 
     @objc private func handleThreeFingerTap() {
@@ -282,25 +354,19 @@ final class TouchSurfaceView: UIView, UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        (g === pinch && other === scroll) || (g === scroll && other === pinch)
+        // Allow remoteScroll to co-exist only with scrollView's pinch recognizer (failed via require(toFail:)).
+        if g === remoteScroll && other === scrollView.pinchGestureRecognizer { return true }
+        return false
     }
 
-    /// Two-finger drag pans around the zoomed viewport when zoomed in (> 1x), and scrolls the remote Mac at 1x.
+    /// Two-finger drag scrolls the remote Mac at 1x (at > 1x, scrollView's built-in 2-finger pan takes over).
     @objc private func handleScroll(_ g: UIPanGestureRecognizer) {
-        guard g.state == .began || g.state == .changed else { return }
+        guard g.state == .began || g.state == .changed, !isPinching(), scrollView.zoomScale <= 1.01 else { return }
         let t = g.translation(in: self)
         g.setTranslation(.zero, in: self)
-        if pinch.isActive { return }
-        if zoom.isZoomed {
-            var next = zoom
-            next.pan(by: CGSize(width: t.x, height: t.y), in: bounds.size)
-            zoom = next
-            onZoomChange?(next)
-            return
-        }
         switch mode {
         case .touch:
-            absolute(.scroll, at: g.location(in: self), dx: t.x, dy: t.y)
+            absolute(.scroll, inVideoPoint: g.location(in: videoView), dx: t.x, dy: t.y)
         case .trackpad:
             relative(.scroll, dx: t.x, dy: t.y)
         }

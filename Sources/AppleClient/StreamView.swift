@@ -11,7 +11,8 @@ struct StreamView: View {
     @State private var keyboardActive = false
     @State private var hoveringChrome = false
     @State private var chromeHidden = false
-    @State private var zoom = StreamZoom()
+    @State private var isZoomed = false
+    @State private var resetZoomToken = 0
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
 
@@ -36,13 +37,15 @@ struct StreamView: View {
         GeometryReader { geo in
             ZStack {
                 #if os(iOS)
-                VideoDecoderView(decoder: session.decoder, zoom: zoom) { session.updateViewport($0) }
-                InputSurface(
+                IOSStreamCanvas(
                     session: session,
                     mode: mode,
                     softKeyboard: keyboardActive,
-                    zoom: zoom,
-                    onZoomChange: applyZoom,
+                    resetZoomToken: resetZoomToken,
+                    onMetrics: { session.updateViewport($0) },
+                    onZoomStateChanged: { zoomed in
+                        withAnimation(.spring(duration: 0.25)) { isZoomed = zoomed }
+                    },
                     onToggleChrome: toggleChrome
                 )
                 #else
@@ -62,7 +65,7 @@ struct StreamView: View {
                 }
             }
             .onChange(of: geo.size) { _, newSize in
-                zoom = StreamZoom()
+                isZoomed = false
                 if newSize.width > 0, newSize.height > 0 {
                     session.updateViewport(ViewportMetrics(pointSize: newSize, scale: displayScale, maximumFramesPerSecond: 60))
                 }
@@ -78,8 +81,8 @@ struct StreamView: View {
                     mode: $mode,
                     keyboardActive: $keyboardActive,
                     hovering: $hoveringChrome,
-                    isZoomed: zoom.isZoomed,
-                    onResetZoom: { applyZoom(StreamZoom()) },
+                    isZoomed: isZoomed,
+                    onResetZoom: { resetZoomToken &+= 1 },
                     onDisconnect: exit
                 )
                 .transition(.opacity)
@@ -103,15 +106,6 @@ struct StreamView: View {
         .task { session.connect() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { session.resumeFromBackground() }
-        }
-    }
-
-    /// Pinch updates track the fingers directly; a reset springs back.
-    private func applyZoom(_ next: StreamZoom) {
-        if next == StreamZoom() {
-            withAnimation(.spring(duration: 0.35)) { zoom = next }
-        } else {
-            zoom = next
         }
     }
 
