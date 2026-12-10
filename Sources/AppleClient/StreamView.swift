@@ -195,53 +195,89 @@ private struct PairingCard: View {
     let onCancel: () -> Void
 
     @State private var code = ""
+    @State private var showCodeEntry: Bool
     @State private var shakes: CGFloat = 0
     @FocusState private var focused: Bool
 
     private static let length = 6
+
+    init(
+        hostName: String,
+        invalidCode: Bool,
+        awaitingHostTrust: Bool,
+        onSubmit: @escaping (String) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.hostName = hostName
+        self.invalidCode = invalidCode
+        self.awaitingHostTrust = awaitingHostTrust
+        self.onSubmit = onSubmit
+        self.onCancel = onCancel
+        _showCodeEntry = State(initialValue: !awaitingHostTrust || invalidCode)
+    }
 
     var body: some View {
         VStack(spacing: 18) {
             Label(hostName, systemImage: "lock.shield")
                 .font(.headline)
                 .lineLimit(1)
-            if awaitingHostTrust {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.mini)
-                    Text("Trust on Mac")
-                        .font(.caption.weight(.medium))
+            if awaitingHostTrust && !showCodeEntry {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("Slide to Trust on Mac")
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
-            }
-            digits
-                .background {
-                    TextField("", text: $code)
-                        .textFieldStyle(.plain)
-                        .focusEffectDisabled()
-                        .focused($focused)
-                        .textContentType(.oneTimeCode)
-                        #if os(iOS)
-                        .keyboardType(.numberPad)
-                        #endif
-                        .opacity(0.01)
+                .padding(.vertical, 6)
+                HStack(spacing: 16) {
+                    Button("Use Code") {
+                        withAnimation(.spring(duration: 0.3)) { showCodeEntry = true }
+                        Task {
+                            try? await Task.sleep(for: .milliseconds(120))
+                            focused = true
+                        }
+                    }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
+                    Button("Cancel", action: onCancel)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
                 }
-                .contentShape(.rect)
-                .onTapGesture { focused = true }
-                .modifier(Shake(phase: shakes))
-            Button("Cancel", action: onCancel)
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
+            } else {
+                digits
+                    .background {
+                        TextField("", text: $code)
+                            .textFieldStyle(.plain)
+                            .focusEffectDisabled()
+                            .focused($focused)
+                            .textContentType(.oneTimeCode)
+                            #if os(iOS)
+                            .keyboardType(.numberPad)
+                            #endif
+                            .opacity(0.01)
+                    }
+                    .contentShape(.rect)
+                    .onTapGesture { focused = true }
+                    .modifier(Shake(phase: shakes))
+                Button("Cancel", action: onCancel)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(28)
         .frame(width: 300)
         .glassEffect(.regular, in: .rect(cornerRadius: 28, style: .continuous))
         .task {
             if invalidCode {
+                showCodeEntry = true
                 withAnimation(.linear(duration: 0.4)) { shakes += 1 }
             }
-            // The stream's input surface claims first responder as it lands in the window; focus after it.
-            try? await Task.sleep(for: .milliseconds(150))
-            focused = true
+            if showCodeEntry {
+                // The stream's input surface claims first responder as it lands in the window; focus after it.
+                try? await Task.sleep(for: .milliseconds(150))
+                focused = true
+            }
         }
         .onChange(of: code) { _, newValue in
             let digitsOnly = String(newValue.filter(\.isWholeNumber).prefix(Self.length))

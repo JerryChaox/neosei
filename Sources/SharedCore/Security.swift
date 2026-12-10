@@ -1,6 +1,9 @@
 import CryptoKit
 import Foundation
+import OSLog
 import Security
+
+private let secLog = Logger(subsystem: "com.jerrychaox.neosei.security", category: "keychain")
 
 /// Persistent Ed25519 device identity stored in Keychain, plus optional iCloud Keychain auto-trust token
 /// so devices signed into the same Apple ID pair silently with zero codes.
@@ -121,6 +124,9 @@ public struct DeviceIdentity: Sendable {
         if status == errSecSuccess, let data = result as? Data {
             return data
         }
+        if synchronizable {
+            secLog.notice("iCloud Keychain lookup \(service, privacy: .public)/\(account, privacy: .public) status=\(status)")
+        }
         #if os(macOS)
         if !synchronizable, let data = try? Data(contentsOf: localKeyURL(service: service, account: account)), !data.isEmpty {
             return data
@@ -146,6 +152,9 @@ public struct DeviceIdentity: Sendable {
         add[kSecValueData] = data
         add[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
         let status = SecItemAdd(add as CFDictionary, nil)
+        if synchronizable || status != errSecSuccess {
+            secLog.notice("Keychain save \(service, privacy: .public)/\(account, privacy: .public) sync=\(synchronizable) status=\(status)")
+        }
         #if os(macOS)
         if status != errSecSuccess && !synchronizable {
             let url = localKeyURL(service: service, account: account)
