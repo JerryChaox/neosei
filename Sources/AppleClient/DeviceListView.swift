@@ -511,7 +511,7 @@ struct DeviceListView: View {
         if case let .needsLogin(url) = tailscale.state, !dismissedTailscalePrompt, directory.discovered.isEmpty {
             HStack(spacing: 10) {
                 TailscaleMark(size: 14)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(.primary)
                 Text("Tailscale")
                     .font(.subheadline.weight(.medium))
                 Button("Sign in") {
@@ -660,7 +660,7 @@ private struct PreviewCard: View {
                     .foregroundStyle(.green)
             case .tailscale:
                 TailscaleMark(size: 12)
-                    .foregroundStyle(.cyan)
+                    .foregroundStyle(.primary)
             case .usb:
                 Image(systemName: "cable.connector")
                     .font(.caption2.weight(.semibold))
