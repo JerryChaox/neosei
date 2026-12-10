@@ -35,6 +35,9 @@ final class HostServer {
     @ObservationIgnored private var input: InputInjector?
     @ObservationIgnored private var statsTask: Task<Void, Never>?
     @ObservationIgnored private var clipboardTask: Task<Void, Never>?
+    @ObservationIgnored private var bonjourRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private let pathWatcher = NetworkPathWatcher()
+    @ObservationIgnored private var lastPublishedTXTKey = ""
     @ObservationIgnored private var displaySleepAssertion: DisplaySleepAssertion?
     /// Includes our own writes of client text, so they are never echoed back.
     @ObservationIgnored private var lastLocalPasteboardChangeCount = NSPasteboard.general.changeCount
@@ -70,11 +73,15 @@ final class HostServer {
                         DispatchQueue.main.async { MainActor.assumeIsolated { self?.pipeline?.notifyCongestion() } }
                     }
                 )
+                let lanIPv4 = Self.primaryLANIPv4()
+                let tsHosts = currentTailscaleHosts()
+                lastPublishedTXTKey = "\(lanIPv4 ?? "")|\(tsHosts.joined(separator: ","))"
                 try server.start(
                     port: NeoseiProtocol.defaultControlPort,
                     serviceName: hostName,
                     hostID: trust.identity.deviceID,
-                    lanIPv4: Self.primaryLANIPv4()
+                    lanIPv4: lanIPv4,
+                    tailscaleHosts: tsHosts
                 ) { [weak self] session in
                     DispatchQueue.main.async { MainActor.assumeIsolated { self?.accept(session) } }
                 }
@@ -86,7 +93,9 @@ final class HostServer {
             }
             self.mediaServer = mediaServer
             self.server = server
+            startBonjourTXTMonitor()
         } else {
+            stopBonjourTXTMonitor()
             endSession()
             pendingConnections.values.forEach { $0.session.close() }
             pendingConnections = [:]
@@ -96,6 +105,80 @@ final class HostServer {
             server = nil
         }
         isHosting = on
+    }
+
+    private func startBonjourTXTMonitor() {
+        pathWatcher.start { [weak self] in
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(500))
+                self?.refreshBonjourTXTIfChanged()
+            }
+        }
+        bonjourRefreshTask?.cancel()
+        bonjourRefreshTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                guard let self, !Task.isCancelled else { return }
+                self.refreshBonjourTXTIfChanged()
+            }
+        }
+    }
+
+    private func stopBonjourTXTMonitor() {
+        pathWatcher.stop()
+        bonjourRefreshTask?.cancel()
+        bonjourRefreshTask = nil
+    }
+
+    private func refreshBonjourTXTIfChanged() {
+        guard let server else { return }
+        let lanIPv4 = Self.primaryLANIPv4()
+        let tsHosts = currentTailscaleHosts()
+        let key = "\(lanIPv4 ?? "")|\(tsHosts.joined(separator: ","))"
+        guard key != lastPublishedTXTKey else { return }
+        lastPublishedTXTKey = key
+        server.updateBonjourTXT(
+            serviceName: hostName,
+            hostID: trust.identity.deviceID,
+            lanIPv4: lanIPv4,
+            tailscaleHosts: tsHosts
+        )
+        hostLog.info("Updated Bonjour TXT ip4=\(lanIPv4 ?? "-", privacy: .public) ts=\(tsHosts.joined(separator: ","), privacy: .public)")
+    }
+
+    /// Live Tailscale IPv4 addresses for this Mac (built-in `tsnet` IP first if running, then system Tailscale `utun` IP).
+    private func currentTailscaleHosts() -> [String] {
+        var result: [String] = []
+        if let embedded = EmbeddedTailscale.shared.selfIP, !embedded.isEmpty {
+            result.append(embedded)
+        }
+        for ip in Self.systemTailscaleIPv4s() where !result.contains(ip) {
+            result.append(ip)
+        }
+        return result
+    }
+
+    private static func systemTailscaleIPv4s() -> [String] {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
+        defer { freeifaddrs(ifaddr) }
+        var ips: [String] = []
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0 && (flags & IFF_LOOPBACK) == 0
+            if isUp, let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: host)
+                    if EmbeddedTailscale.isTailscaleAddress(ip), !ips.contains(ip) {
+                        ips.append(ip)
+                    }
+                }
+            }
+            ptr = current.pointee.ifa_next
+        }
+        return ips
     }
 
     /// Returns this Mac's primary physical Wi-Fi/Ethernet IPv4 (e.g. `en0` = `192.168.5.19`),
@@ -474,7 +557,14 @@ final class HostServer {
             refreshRate: spec.refreshRate,
             codec: .hevc
         )
-        source.send(.welcome(protocolVersion: NeoseiProtocol.version, hostName: hostName, activeDisplay: active, mediaUDPPort: NeoseiProtocol.defaultMediaPort))
+        let tsHosts = currentTailscaleHosts()
+        source.send(.welcome(
+            protocolVersion: NeoseiProtocol.version,
+            hostName: hostName,
+            activeDisplay: active,
+            mediaUDPPort: NeoseiProtocol.defaultMediaPort,
+            tailscaleHosts: tsHosts.isEmpty ? nil : tsHosts
+        ))
         hostLog.info("Streaming \(active.pixelWidth)x\(active.pixelHeight)@\(active.refreshRate)Hz (media port \(NeoseiProtocol.defaultMediaPort))")
         await startPipeline()
     }

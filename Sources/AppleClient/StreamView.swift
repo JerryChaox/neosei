@@ -25,6 +25,9 @@ struct StreamView: View {
             candidatesProvider: { directory.candidates(for: mac) },
             onResolvedIdentity: { hostID, hostName, target in
                 directory.recordIdentity(hostID: hostID, hostName: hostName, for: target)
+            },
+            onUpdatedTailscaleHosts: { hostID, hostName, hosts in
+                directory.recordTailscaleHosts(hosts, forHostID: hostID, hostName: hostName)
             }
         ))
     }

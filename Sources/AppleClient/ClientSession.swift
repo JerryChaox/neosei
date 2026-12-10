@@ -50,8 +50,10 @@ final class ClientSession {
     @ObservationIgnored private var lastSyncedClipboard: String?
     @ObservationIgnored private var lastPasteboardChangeCount: Int?
     @ObservationIgnored private var activeTarget: MacTarget
+    @ObservationIgnored private var resolvedHostID: String?
     @ObservationIgnored private let candidatesProvider: @MainActor () -> [MacRouteCandidate]
     @ObservationIgnored private let onResolvedIdentity: (@MainActor (String, String, MacTarget) -> Void)?
+    @ObservationIgnored private let onUpdatedTailscaleHosts: (@MainActor (String, String, [String]) -> Void)?
     @ObservationIgnored private var mediaClient: MediaStreamClient?
     @ObservationIgnored private let proxies = TailnetProxies()
     @ObservationIgnored private var control: ControlSession?
@@ -76,12 +78,14 @@ final class ClientSession {
         target: MacTarget,
         initialRoute: ConnectionRoute = .tailscale,
         candidatesProvider: (@MainActor () -> [MacRouteCandidate])? = nil,
-        onResolvedIdentity: (@MainActor (String, String, MacTarget) -> Void)? = nil
+        onResolvedIdentity: (@MainActor (String, String, MacTarget) -> Void)? = nil,
+        onUpdatedTailscaleHosts: (@MainActor (String, String, [String]) -> Void)? = nil
     ) {
         self.activeTarget = target
         self.activeRoute = initialRoute
         self.candidatesProvider = candidatesProvider ?? { [MacRouteCandidate(route: initialRoute, target: target)] }
         self.onResolvedIdentity = onResolvedIdentity
+        self.onUpdatedTailscaleHosts = onUpdatedTailscaleHosts
         decoder.onRequestIDR = { [weak self] in
             Task { @MainActor in self?.requestIDR() }
         }
@@ -252,6 +256,7 @@ final class ClientSession {
                             self.promoteWinningProbe(sessionID)
                         }
                         if let hostID, let hostName {
+                            self.resolvedHostID = hostID
                             self.onResolvedIdentity?(hostID, hostName, candidate.target)
                         }
                         guard let control = self.control, ObjectIdentifier(control) == sessionID else { return }
@@ -381,10 +386,13 @@ final class ClientSession {
 
     private func handle(_ message: ControlMessage) {
         switch message {
-        case let .welcome(version, hostName, display, hostMediaPort):
+        case let .welcome(version, hostName, display, hostMediaPort, tailscaleHosts):
             guard version == NeoseiProtocol.version else {
                 fail("Protocol v\(version)")
                 return
+            }
+            if let hostID = resolvedHostID, let tailscaleHosts, !tailscaleHosts.isEmpty {
+                onUpdatedTailscaleHosts?(hostID, hostName, tailscaleHosts)
             }
             activeDisplay = display
             connectionState = .streaming(hostName: hostName)

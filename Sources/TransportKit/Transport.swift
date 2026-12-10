@@ -262,6 +262,7 @@ public final class ControlServer: @unchecked Sendable {
         serviceName: String? = nil,
         hostID: String? = nil,
         lanIPv4: String? = nil,
+        tailscaleHosts: [String] = [],
         onReady: (@Sendable (UInt16) -> Void)? = nil,
         onAccept: @escaping @Sendable (ControlSession) -> Void
     ) throws {
@@ -274,14 +275,12 @@ public final class ControlServer: @unchecked Sendable {
         let nwPort = port == 0 ? NWEndpoint.Port.any : (NWEndpoint.Port(rawValue: port) ?? .any)
         let listener = try NWListener(using: params, on: nwPort)
         if let serviceName {
-            var txt = NWTXTRecord()
-            if let hostID, !hostID.isEmpty {
-                txt["id"] = hostID
-            }
-            if let lanIPv4, !lanIPv4.isEmpty {
-                txt["ip4"] = lanIPv4
-            }
-            listener.service = NWListener.Service(name: serviceName, type: NeoseiProtocol.bonjourServiceType, txtRecord: txt)
+            listener.service = Self.makeService(
+                serviceName: serviceName,
+                hostID: hostID,
+                lanIPv4: lanIPv4,
+                tailscaleHosts: tailscaleHosts
+            )
         }
         listener.stateUpdateHandler = { [weak listener] state in
             if case .ready = state, let actualPort = listener?.port?.rawValue {
@@ -293,6 +292,44 @@ public final class ControlServer: @unchecked Sendable {
         }
         listener.start(queue: queue)
         self.listener = listener
+    }
+
+    /// Updates the live Bonjour TXT record (e.g. when the Mac's LAN or Tailscale IP changes) without dropping clients.
+    public func updateBonjourTXT(
+        serviceName: String,
+        hostID: String?,
+        lanIPv4: String?,
+        tailscaleHosts: [String]
+    ) {
+        let service = Self.makeService(
+            serviceName: serviceName,
+            hostID: hostID,
+            lanIPv4: lanIPv4,
+            tailscaleHosts: tailscaleHosts
+        )
+        queue.async { [weak self] in
+            self?.listener?.service = service
+        }
+    }
+
+    private static func makeService(
+        serviceName: String,
+        hostID: String?,
+        lanIPv4: String?,
+        tailscaleHosts: [String]
+    ) -> NWListener.Service {
+        var txt = NWTXTRecord()
+        if let hostID, !hostID.isEmpty {
+            txt["id"] = hostID
+        }
+        if let lanIPv4, !lanIPv4.isEmpty {
+            txt["ip4"] = lanIPv4
+        }
+        let cleanTS = tailscaleHosts.filter { !$0.isEmpty }
+        if !cleanTS.isEmpty {
+            txt["ts"] = cleanTS.joined(separator: ",")
+        }
+        return NWListener.Service(name: serviceName, type: NeoseiProtocol.bonjourServiceType, txtRecord: txt)
     }
 
     public func stop() {

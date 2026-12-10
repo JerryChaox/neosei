@@ -116,11 +116,8 @@ public final class EmbeddedTailscale {
     private init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         stateDir = appSupport.appending(path: "Neosei/tsnet", directoryHint: .isDirectory)
-        if UserDefaults.standard.object(forKey: Self.enabledKey) == nil {
-            isEnabled = true
-        } else {
-            isEnabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
-        }
+        // Off by default so users can connect via LAN or existing system/Clash Tailscale with zero extra nodes.
+        isEnabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
     }
 
     public func start(hostname: String, hostMode: Bool) {

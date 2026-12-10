@@ -24,6 +24,7 @@ private struct BonjourMac: Hashable {
     let name: String
     let hostID: String?
     let lanIPv4: String?
+    let tailscaleHosts: [String]
     let endpoint: NWEndpoint
 }
 
@@ -44,6 +45,9 @@ final class MacDirectory {
     private var saved: [SavedMac]
     private var hostIDByAddress: [String: String]
     private var hostNameByID: [String: String]
+    /// Latest Tailscale IP(s) advertised by each Mac via Bonjour TXT or `.welcome`, keyed by permanent `hostID`.
+    /// Overwritten whenever the Mac rotates its Tailscale IP so stale addresses never linger.
+    private var learnedTailscaleByHostID: [String: [String]]
 
     @ObservationIgnored private let browser = BonjourHostBrowser()
     @ObservationIgnored private let pathWatcher = NetworkPathWatcher()
@@ -51,10 +55,12 @@ final class MacDirectory {
     @ObservationIgnored private static let defaultsKey = "savedMacs"
     @ObservationIgnored private static let hostIDMapKey = "neosei.hostIDByAddress"
     @ObservationIgnored private static let hostNameMapKey = "neosei.hostNameByID"
+    @ObservationIgnored private static let learnedTSMapKey = "neosei.tailscaleByHostID"
 
     init() {
         hostIDByAddress = (UserDefaults.standard.dictionary(forKey: Self.hostIDMapKey) as? [String: String]) ?? [:]
         hostNameByID = (UserDefaults.standard.dictionary(forKey: Self.hostNameMapKey) as? [String: String]) ?? [:]
+        learnedTailscaleByHostID = (UserDefaults.standard.dictionary(forKey: Self.learnedTSMapKey) as? [String: [String]]) ?? [:]
         if let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
            let decoded = try? JSONDecoder().decode([SavedMac].self, from: data) {
             saved = decoded
@@ -93,11 +99,15 @@ final class MacDirectory {
                 guard case let .service(name, _, _, _) = result.endpoint else { return nil }
                 var hostID: String?
                 var lanIPv4: String?
+                var tailscaleHosts: [String] = []
                 if case let .bonjour(txt) = result.metadata {
                     if let id = txt["id"], !id.isEmpty { hostID = id }
                     if let ip4 = txt["ip4"], !ip4.isEmpty { lanIPv4 = ip4 }
+                    if let ts = txt["ts"], !ts.isEmpty {
+                        tailscaleHosts = ts.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                    }
                 }
-                return BonjourMac(name: name, hostID: hostID, lanIPv4: lanIPv4, endpoint: result.endpoint)
+                return BonjourMac(name: name, hostID: hostID, lanIPv4: lanIPv4, tailscaleHosts: tailscaleHosts, endpoint: result.endpoint)
             }
             Task { @MainActor in self?.updateDiscovered(parsed) }
         }
@@ -138,6 +148,44 @@ final class MacDirectory {
         }
         if changed {
             refreshDiscoveredProjection()
+        }
+    }
+
+    /// Replaces the cached Tailscale address list for `hostID` whenever the Mac announces a new IP
+    /// (via LAN Bonjour TXT or `.welcome`), automatically pruning any old/rotated Tailscale IPs.
+    func recordTailscaleHosts(_ hosts: [String], forHostID hostID: String, hostName: String? = nil) {
+        if let local = ClientAuth.localHostID, hostID == local { return }
+        let clean = hosts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !clean.isEmpty else { return }
+
+        if let hostName, !hostName.isEmpty, hostNameByID[hostID] != hostName {
+            hostNameByID[hostID] = hostName
+            UserDefaults.standard.set(hostNameByID, forKey: Self.hostNameMapKey)
+        }
+        let previous = learnedTailscaleByHostID[hostID] ?? []
+        if previous != clean {
+            learnedTailscaleByHostID[hostID] = clean
+            UserDefaults.standard.set(learnedTailscaleByHostID, forKey: Self.learnedTSMapKey)
+            // Remove stale Tailscale IP -> hostID bindings that belonged to this hostID.
+            let freshSet = Set(clean.map { $0.lowercased() })
+            var mapChanged = false
+            for old in previous {
+                let key = old.lowercased()
+                if !freshSet.contains(key), hostIDByAddress[key] == hostID {
+                    hostIDByAddress.removeValue(forKey: key)
+                    mapChanged = true
+                }
+            }
+            for host in clean {
+                let key = host.lowercased()
+                if hostIDByAddress[key] != hostID {
+                    hostIDByAddress[key] = hostID
+                    mapChanged = true
+                }
+            }
+            if mapChanged {
+                UserDefaults.standard.set(hostIDByAddress, forKey: Self.hostIDMapKey)
+            }
         }
     }
 
@@ -227,6 +275,19 @@ final class MacDirectory {
             }
         }
 
+        // 2b. Tailscale addresses learned automatically from Macs previously seen on LAN or `.welcome`.
+        // Enables zero-login 5G failover via system/Clash Tailscale without needing an extra iPhone tsnet node.
+        for (hostID, hosts) in learnedTailscaleByHostID {
+            let name = hostNameByID[hostID] ?? hosts[0]
+            for host in hosts {
+                merge(
+                    hostID: hostID,
+                    name: name,
+                    candidate: MacRouteCandidate(route: .tailscale, target: .address(host: host, port: NeoseiProtocol.defaultControlPort))
+                )
+            }
+        }
+
         // 3. Manually saved Macs
         for item in saved {
             let knownID = hostIDByAddress[item.host.lowercased()]
@@ -298,7 +359,10 @@ final class MacDirectory {
     }
 
     func isSaved(_ mac: MacEntry) -> Bool {
-        saved.contains { item in
+        if let hostID = mac.hostID, learnedTailscaleByHostID[hostID] != nil {
+            return true
+        }
+        return saved.contains { item in
             mac.candidates.contains { candidate in
                 if case let .address(host, port) = candidate.target {
                     return host.lowercased() == item.host.lowercased() && port == item.port
@@ -309,6 +373,9 @@ final class MacDirectory {
     }
 
     func remove(_ mac: MacEntry) {
+        if let hostID = mac.hostID, learnedTailscaleByHostID.removeValue(forKey: hostID) != nil {
+            UserDefaults.standard.set(learnedTailscaleByHostID, forKey: Self.learnedTSMapKey)
+        }
         let hosts = Set(mac.candidates.compactMap { candidate -> String? in
             if case let .address(host, _) = candidate.target { return host.lowercased() }
             return nil
@@ -331,6 +398,11 @@ final class MacDirectory {
             return true
         }
         .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        for mac in bonjourMacs {
+            if let hostID = mac.hostID, !mac.tailscaleHosts.isEmpty {
+                recordTailscaleHosts(mac.tailscaleHosts, forHostID: hostID, hostName: mac.name)
+            }
+        }
         refreshDiscoveredProjection()
     }
 
@@ -605,15 +677,56 @@ struct DeviceListView: View {
         .padding(.top, 12)
     }
 
+    /// True when at least one Mac with a Tailscale route has already been probed and is unreachable,
+    /// indicating the device has no active system/Clash Tailscale VPN and could benefit from built-in tsnet.
+    private var hasUnreachableTailscaleMac: Bool {
+        macs.contains { mac in
+            previews.online[mac.id] == false && mac.candidates.contains { $0.route == .tailscale }
+        }
+    }
+
     @ViewBuilder
     private var tailscalePromptPill: some View {
-        if case let .needsLogin(url) = tailscale.state, !dismissedTailscalePrompt, directory.discovered.isEmpty {
+        if case let .needsLogin(url) = tailscale.state, !dismissedTailscalePrompt {
             HStack(spacing: 10) {
                 TailscaleMark(size: 15)
                 Text("Tailscale")
                     .font(.subheadline.weight(.medium))
                 Button("Sign in") {
                     openURL(url)
+                }
+                .buttonStyle(.glassProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
+                Button("Dismiss", systemImage: "xmark") {
+                    dismissedTailscalePrompt = true
+                }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.plain)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 24, height: 24)
+                .contentShape(.circle)
+            }
+            .padding(.leading, 16)
+            .padding(.trailing, 10)
+            .padding(.vertical, 8)
+            .fixedSize()
+            .glassEffect(.regular.interactive(), in: .capsule)
+            .shadow(color: .black.opacity(0.28), radius: 20, y: 10)
+            .padding(.bottom, 24)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if tailscale.state == .stopped, !dismissedTailscalePrompt, directory.discovered.isEmpty, hasUnreachableTailscaleMac {
+            HStack(spacing: 10) {
+                TailscaleMark(size: 15)
+                Text("Tailscale")
+                    .font(.subheadline.weight(.medium))
+                Button("Enable") {
+                    #if os(macOS)
+                    tailscale.start(hostname: Host.current().localizedName ?? "mac", hostMode: true)
+                    #else
+                    tailscale.start(hostname: UIDevice.current.name, hostMode: false)
+                    #endif
                 }
                 .buttonStyle(.glassProminent)
                 .buttonBorderShape(.capsule)
