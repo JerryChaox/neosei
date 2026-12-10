@@ -23,7 +23,7 @@ final class ClientAuth: @unchecked Sendable {
 
     static let identity = DeviceIdentity(service: "com.jerrychaox.neosei.client")
     #if os(macOS)
-    static let localHostID = DeviceIdentity(service: "com.jerrychaox.neosei.host").deviceID
+    static let localHostID: String? = DeviceIdentity(service: "com.jerrychaox.neosei.host").deviceID
     #else
     static let localHostID: String? = nil
     #endif
