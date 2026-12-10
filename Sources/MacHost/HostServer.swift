@@ -1,5 +1,6 @@
 import AppKit
 import CVirtualDisplayBridge
+import IOKit.pwr_mgt
 import Observation
 import OSLog
 import SharedCore
@@ -28,6 +29,7 @@ final class HostServer {
     @ObservationIgnored private var input: InputInjector?
     @ObservationIgnored private var statsTask: Task<Void, Never>?
     @ObservationIgnored private var clipboardTask: Task<Void, Never>?
+    @ObservationIgnored private var displaySleepAssertion: DisplaySleepAssertion?
     /// Includes our own writes of client text, so they are never echoed back.
     @ObservationIgnored private var lastLocalPasteboardChangeCount = NSPasteboard.general.changeCount
     /// Display/pipeline reconfiguration awaits across suspension points; chaining keeps hello → resize → resize ordered.
@@ -158,10 +160,16 @@ final class HostServer {
     private func endSession() {
         clipboardTask?.cancel()
         clipboardTask = nil
-        stopPipeline()
-        mediaServer?.closeClient()
-        display?.invalidate()
+        displaySleepAssertion = nil
+        // Invalidating the display under a live SCStream makes it fail with "no displays to capture".
+        let stopping = stopPipeline()
+        let oldDisplay = display
         display = nil
+        Task {
+            await stopping?.value
+            oldDisplay?.invalidate()
+        }
+        mediaServer?.closeClient()
         input = nil
         session?.close()
         session = nil
@@ -231,8 +239,10 @@ final class HostServer {
 
     private func beginStreaming(spec: DisplaySpec, clientHost: String, mediaPort: UInt16, for source: ControlSession) async {
         guard source === session else { return }
-        stopPipeline()
+        await stopPipeline()?.value
         display?.invalidate()
+        display = nil
+        guard source === session else { return }
 
         let handle: NSVirtualDisplayHandle
         do {
@@ -266,7 +276,8 @@ final class HostServer {
 
     private func resize(to spec: DisplaySpec) async {
         guard let handle = display else { return }
-        stopPipeline()
+        await stopPipeline()?.value
+        guard display === handle else { return }
         guard handle.applyPixelWidth(UInt(spec.pixelWidth), pixelHeight: UInt(spec.pixelHeight),
                                      refreshRate: Double(spec.refreshRate), hiDPI: spec.scale >= 2.0) else {
             hostLog.error("Virtual display resize to \(spec.pixelWidth)x\(spec.pixelHeight) failed")
@@ -303,6 +314,7 @@ final class HostServer {
         }
         guard self.pipeline === pipeline else { return }
         isStreaming = true
+        if displaySleepAssertion == nil { displaySleepAssertion = DisplaySleepAssertion() }
         statsTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
@@ -313,15 +325,36 @@ final class HostServer {
         }
     }
 
-    private func stopPipeline() {
+    @discardableResult
+    private func stopPipeline() -> Task<Void, Never>? {
         statsTask?.cancel()
         statsTask = nil
-        if let pipeline {
-            Task { await pipeline.stop() }
-        }
+        let stopping = pipeline.map { pipeline in Task { await pipeline.stop() } }
         pipeline = nil
         isStreaming = false
         currentFPS = 0
         currentMbps = 0
+        return stopping
+    }
+}
+
+/// Keeps the host's displays awake while a client streams; released on deinit.
+private final class DisplaySleepAssertion {
+    private var id = IOPMAssertionID(0)
+
+    init?() {
+        guard IOPMAssertionCreateWithName(
+            kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+            IOPMAssertionLevel(kIOPMAssertionLevelOn),
+            "Neosei streaming" as CFString,
+            &id
+        ) == kIOReturnSuccess else {
+            hostLog.error("Failed to create display sleep assertion")
+            return nil
+        }
+    }
+
+    deinit {
+        IOPMAssertionRelease(id)
     }
 }
