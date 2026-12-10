@@ -67,6 +67,7 @@ final class ClientSession {
     }
 
     func requestIDR() {
+        guard helloSent else { return }
         control?.send(.requestIDR)
     }
 

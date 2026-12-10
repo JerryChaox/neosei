@@ -124,15 +124,22 @@ final class HostServer {
     }
 
     private func handleFirst(_ message: ControlMessage, from source: ControlSession) {
-        guard pendingSessions.removeValue(forKey: ObjectIdentifier(source)) != nil else { return }
+        let id = ObjectIdentifier(source)
+        guard pendingSessions[id] != nil else { return }
         switch message {
         case .hello:
+            pendingSessions.removeValue(forKey: id)
             endSession()
             session = source
             handle(message, from: source)
         case let .requestPreview(maxWidth):
+            pendingSessions.removeValue(forKey: id)
             servePreview(maxWidth: maxWidth, to: source, closeAfter: true)
+        case .requestIDR, .ping:
+            break
         default:
+            pendingSessions.removeValue(forKey: id)
+            hostLog.warning("Closing pending session on unexpected first message")
             source.close()
         }
     }
