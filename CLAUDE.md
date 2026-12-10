@@ -56,8 +56,14 @@ Every view in `MacHost` and `AppleClient` MUST follow these rules:
    - Remote Mac desktop fills **100% edge-to-edge** (`.ignoresSafeArea()`), zero letterbox bars.
    - Default chrome is **one minimal draggable/dockable Liquid Glass handle** (side edge / top / floating / hidden).
    - Tapping the handle morphs (`glassEffectID`) into a compact glass icon bar: Touch/Trackpad toggle, Keyboard, `⌘⌥⌃⇧` modifiers, Audio mute, Settings, Disconnect.
-4. **Device List (`AppleClient` Home)**:
-   - Clean native list/cards: `[SF Symbol] + [Mac Name] + [tiny status dot: LAN / Tailscale]`. Tap to connect. One `+` glass button for IP / 6-digit code. Nothing else.
+4. **Home Stage (`AppleClient` — Jobs-Grade Liquid Glass Preview Gallery)**:
+   - **NEVER** use a boring Settings-style grey `List` for Macs.
+   - Show each Mac as a **tactile, rounded-corner Liquid Glass display preview frame** displaying a **real live/cached screenshot of that Mac's screen** (fetched via `ControlMessage.requestPreview` / `.previewFrame`, cached locally for 0ms instant open).
+   - Minimal floating glass caption on/below the frame: `[SF Symbol] + [Mac Name] + [tiny LAN/Tailscale/offline dot]`. No IPs, no subtitles, no "Tap to connect" text.
+   - iPhone: smooth horizontal snapping showcase carousel; iPad/macOS: centered hero glass preview when 1 Mac, adaptive glass preview grid when 2+ Macs.
+   - Subtle ambient backdrop derived from the active preview (ultra-low opacity blur, Apple-grade restraint).
+   - One floating circular Liquid Glass `+` button top-right. Context menu for Refresh / Remove.
+   - Tapping the preview card transitions seamlessly into full-screen edge-to-edge `StreamView`.
 5. **Mac Menu Bar (`MacHost`)**:
    - Compact glass popover: status dot + connected client name + 2 permission rows (`Screen Recording`, `Accessibility` with an `Allow` button only if missing) + Hosting toggle + Quit.
 
