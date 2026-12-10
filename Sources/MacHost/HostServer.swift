@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import CVirtualDisplayBridge
 import IOKit.pwr_mgt
 import Observation
@@ -9,7 +10,8 @@ import TransportKit
 let hostLog = Logger(subsystem: "com.jerrychaox.neosei.host", category: "host")
 
 /// Streams to one client at a time: a virtual display sized to the client, streamed while the session lives.
-/// Other connections may ask for a one-shot preview without disturbing the active stream.
+/// Every connection must authenticate (and is then encrypted) before it may stream or ask for a one-shot preview;
+/// previews never disturb the active stream.
 @MainActor @Observable
 final class HostServer {
     private(set) var isHosting = false
@@ -18,12 +20,15 @@ final class HostServer {
     private(set) var currentFPS = 0
     private(set) var currentMbps = 0.0
 
+    let trust = TrustStore()
+
     @ObservationIgnored private let hostName = Host.current().localizedName ?? "Mac"
     @ObservationIgnored private var server: ControlServer?
     @ObservationIgnored private var mediaServer: MediaStreamServer?
     @ObservationIgnored private var session: ControlSession?
-    /// Connections that have not yet said whether they want to stream (`hello`) or a preview.
-    @ObservationIgnored private var pendingSessions: [ObjectIdentifier: ControlSession] = [:]
+    @ObservationIgnored private var activeClientID: String?
+    /// Connections not yet authenticated, or authenticated but not yet asking to stream (`hello`) or for a preview.
+    @ObservationIgnored private var pendingConnections: [ObjectIdentifier: PendingConnection] = [:]
     @ObservationIgnored private var display: NSVirtualDisplayHandle?
     @ObservationIgnored private var pipeline: StreamPipeline?
     @ObservationIgnored private var input: InputInjector?
@@ -68,8 +73,8 @@ final class HostServer {
             self.server = server
         } else {
             endSession()
-            pendingSessions.values.forEach { $0.close() }
-            pendingSessions = [:]
+            pendingConnections.values.forEach { $0.session.close() }
+            pendingConnections = [:]
             mediaServer?.stop()
             mediaServer = nil
             server?.stop()
@@ -80,18 +85,43 @@ final class HostServer {
 
     // MARK: - Session
 
+    func revoke(clientID: String) {
+        trust.revoke(clientID: clientID)
+        for (id, pending) in pendingConnections where pending.clientID == clientID {
+            pendingConnections[id] = nil
+            pending.session.close()
+        }
+        if activeClientID == clientID { endSession() }
+    }
+
+    private static let authTimeout = Duration.seconds(120)
+
     private func accept(_ newSession: ControlSession) {
         let id = ObjectIdentifier(newSession)
-        pendingSessions[id] = newSession
+        let pending = PendingConnection(session: newSession)
+        pendingConnections[id] = pending
+        let challenge = ControlMessage.authChallenge(
+            hostID: trust.identity.deviceID,
+            hostName: hostName,
+            nonce: pending.nonce,
+            ephemeralPublicKey: pending.hostEphemeral.publicKey.rawRepresentation
+        )
+        Task { [weak self] in
+            try? await Task.sleep(for: Self.authTimeout)
+            guard let self, self.pendingConnections[id] === pending, !pending.authenticated else { return }
+            self.pendingConnections[id] = nil
+            newSession.close()
+        }
         // Main-queue hops (not Tasks) keep control messages strictly FIFO, which input down/up pairs rely on.
         newSession.start(
+            onReady: { newSession.send(challenge) },
             onMessage: { [weak self] message in
                 DispatchQueue.main.async { MainActor.assumeIsolated { self?.handle(message, from: newSession) } }
             },
             onClose: { [weak self] _ in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        self?.pendingSessions[id] = nil
+                        self?.pendingConnections[id] = nil
                         if self?.session === newSession { self?.endSession() }
                     }
                 }
@@ -131,29 +161,102 @@ final class HostServer {
             endSession()
         case .requestPreview:
             servePreview(maxWidth: Self.previewDefaultWidth, to: source, closeAfter: false)
-        case .welcome, .pong, .previewFrame:
+        case .welcome, .pong, .previewFrame, .authChallenge, .authResponse, .authResult:
             break
         }
     }
 
     private func handleFirst(_ message: ControlMessage, from source: ControlSession) {
         let id = ObjectIdentifier(source)
-        guard pendingSessions[id] != nil else { return }
+        guard let pending = pendingConnections[id] else { return }
+        guard pending.authenticated else {
+            guard case let .authResponse(clientID, clientName, publicKey, clientEphemeral, signature, proof, code) = message else {
+                pendingConnections[id] = nil
+                hostLog.warning("Closing unauthenticated connection on unexpected message")
+                source.close()
+                return
+            }
+            authenticate(pending, clientID: clientID, clientName: clientName, publicKey: publicKey,
+                         clientEphemeral: clientEphemeral, signature: signature, proof: proof, code: code)
+            return
+        }
         switch message {
         case .hello:
-            pendingSessions.removeValue(forKey: id)
+            pendingConnections[id] = nil
             endSession()
+            // Set before the pipeline exists so no media frame ever leaves unencrypted.
+            mediaServer?.setCipher(pending.mediaCipher)
             session = source
+            activeClientID = pending.clientID
             handle(message, from: source)
         case let .requestPreview(maxWidth):
-            pendingSessions.removeValue(forKey: id)
+            pendingConnections[id] = nil
             servePreview(maxWidth: maxWidth, to: source, closeAfter: true)
         case .requestIDR, .ping:
             break
         default:
-            pendingSessions.removeValue(forKey: id)
+            pendingConnections[id] = nil
             hostLog.warning("Closing pending session on unexpected first message")
             source.close()
+        }
+    }
+
+    // MARK: - Authentication
+
+    private func authenticate(_ pending: PendingConnection, clientID: String, clientName: String, publicKey: Data,
+                              clientEphemeral: Data, signature: Data, proof: Data?, code: String?) {
+        let source = pending.session
+        let transcript = DeviceIdentity.authTranscript(
+            nonce: pending.nonce,
+            hostEphemeral: pending.hostEphemeral.publicKey.rawRepresentation,
+            clientEphemeral: clientEphemeral
+        )
+        guard DeviceIdentity.deriveDeviceID(from: publicKey) == clientID,
+              DeviceIdentity.verify(signature: signature, for: transcript, publicKeyData: publicKey),
+              let clientKey = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: clientEphemeral),
+              let sharedSecret = try? pending.hostEphemeral.sharedSecretFromKeyAgreement(with: clientKey)
+        else {
+            hostLog.warning("Rejecting client with invalid identity proof")
+            reject(pending, reason: "pairing_required")
+            return
+        }
+
+        let client = TrustedClient(id: clientID, name: clientName, publicKeyData: publicKey)
+        if trust.isTrusted(clientID: clientID, publicKey: publicKey) {
+            hostLog.info("Trusted client \(clientName, privacy: .public) authenticated")
+        } else if let proof, DeviceIdentity.verifyAutoTrustProof(proof, token: trust.autoTrustToken, nonce: pending.nonce) {
+            trust.trust(client)
+            hostLog.info("Auto-trusted iCloud client \(clientName, privacy: .public)")
+        } else if let code = code?.filter(\.isNumber), !code.isEmpty {
+            guard trust.redeemPairingCode(code) else {
+                // Stay open so the user can retype the code against the same challenge.
+                source.send(.authResult(accepted: false, reason: "invalid_code"))
+                return
+            }
+            trust.trust(client)
+            hostLog.info("Paired client \(clientName, privacy: .public) with code")
+        } else {
+            reject(pending, reason: "pairing_required")
+            return
+        }
+
+        let (controlCipher, mediaCipher) = SessionCipher.derivePair(sharedSecret: sharedSecret, nonce: pending.nonce, isHost: true)
+        // Decrypt from here on before the client can possibly answer; only the result itself goes out in plaintext.
+        source.enableEncryption(tx: nil, rx: controlCipher)
+        source.send(.authResult(accepted: true, reason: nil))
+        source.enableEncryption(tx: controlCipher, rx: nil)
+        pending.authenticated = true
+        pending.clientID = clientID
+        pending.mediaCipher = mediaCipher
+    }
+
+    private func reject(_ pending: PendingConnection, reason: String) {
+        pendingConnections[ObjectIdentifier(pending.session)] = nil
+        pending.session.send(.authResult(accepted: false, reason: reason))
+        Task {
+            // close() cancels outright; let the result flush first.
+            try? await Task.sleep(for: .seconds(1))
+            pending.session.close()
         }
     }
 
@@ -173,6 +276,7 @@ final class HostServer {
         input = nil
         session?.close()
         session = nil
+        activeClientID = nil
         connectedClientName = nil
     }
 
@@ -356,5 +460,20 @@ private final class DisplaySleepAssertion {
 
     deinit {
         IOPMAssertionRelease(id)
+    }
+}
+
+/// Per-connection handshake state, from the challenge until the client streams or gets its preview.
+@MainActor
+private final class PendingConnection {
+    let session: ControlSession
+    let nonce = Data((0..<32).map { _ in UInt8.random(in: .min ... .max) })
+    let hostEphemeral = Curve25519.KeyAgreement.PrivateKey()
+    var authenticated = false
+    var clientID: String?
+    var mediaCipher: SessionCipher?
+
+    init(session: ControlSession) {
+        self.session = session
     }
 }

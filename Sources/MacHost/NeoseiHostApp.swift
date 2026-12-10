@@ -35,6 +35,7 @@ private struct HostPopover: View {
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var address = HostAddress.preferred()
     @State private var copied = false
+    @State private var codeCopied = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -61,6 +62,13 @@ private struct HostPopover: View {
 
             if let address {
                 addressChip(address)
+            }
+
+            Divider()
+
+            pairingRow
+            if !host.trust.trustedClients.isEmpty {
+                pairedSection
             }
 
             Divider()
@@ -95,15 +103,61 @@ private struct HostPopover: View {
         }
     }
 
+    private var pairingRow: some View {
+        let code = host.trust.pairingCode
+        return HStack(spacing: 8) {
+            Image(systemName: codeCopied ? "checkmark" : "key")
+                .foregroundStyle(.secondary)
+                .frame(width: 18)
+                .contentTransition(.symbolEffect(.replace))
+            Button {
+                copy(code, flag: $codeCopied)
+            } label: {
+                Text("\(code.prefix(3)) \(code.suffix(3))")
+                    .font(.title3.monospacedDigit().bold())
+                    .contentTransition(.numericText())
+            }
+            .buttonStyle(.plain)
+            Spacer()
+            Button("Rotate", systemImage: "arrow.clockwise") {
+                withAnimation { host.trust.rotatePairingCode() }
+            }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
+        }
+    }
+
+    private var pairedSection: some View {
+        DisclosureGroup("Paired (\(host.trust.trustedClients.count))") {
+            ForEach(host.trust.trustedClients) { client in
+                HStack {
+                    Text(client.name)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("Revoke", systemImage: "xmark") { host.revoke(clientID: client.id) }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                }
+                .font(.caption)
+            }
+        }
+        .font(.caption)
+    }
+
+    private func copy(_ text: String, flag: Binding<Bool>) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        flag.wrappedValue = true
+        Task {
+            try? await Task.sleep(for: .seconds(1.2))
+            flag.wrappedValue = false
+        }
+    }
+
     private func addressChip(_ address: String) -> some View {
         Button {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(address, forType: .string)
-            copied = true
-            Task {
-                try? await Task.sleep(for: .seconds(1.2))
-                copied = false
-            }
+            copy(address, flag: $copied)
         } label: {
             Label(address, systemImage: copied ? "checkmark" : "doc.on.doc")
                 .font(.caption.monospaced())
