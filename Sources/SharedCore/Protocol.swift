@@ -1,0 +1,319 @@
+import Foundation
+
+/// Protocol version for wire compatibility checks.
+public enum NeoseiProtocol {
+    public static let version: UInt16 = 1
+    public static let bonjourServiceType = "_neosei._tcp"
+    public static let defaultControlPort: UInt16 = 47910
+    public static let defaultMediaPort: UInt16 = 47911
+    public static let packetMagic: UInt16 = 0x4E53 // "NS"
+}
+
+// MARK: - Display & Session Negotiation
+
+public struct DisplaySpec: Codable, Sendable, Equatable {
+    /// Physical backing pixel width requested for the virtual display.
+    public let pixelWidth: Int
+    /// Physical backing pixel height requested for the virtual display.
+    public let pixelHeight: Int
+    /// Logical scale factor (e.g., 2.0 for HiDPI, 3.0 for iPhone).
+    public let scale: Double
+    /// Target refresh rate in Hz (e.g., 60, 120).
+    public let refreshRate: Int
+    /// Preferred video codec.
+    public let codec: VideoCodec
+
+    public init(
+        pixelWidth: Int,
+        pixelHeight: Int,
+        scale: Double = 2.0,
+        refreshRate: Int = 60,
+        codec: VideoCodec = .hevc
+    ) {
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.scale = scale
+        self.refreshRate = refreshRate
+        self.codec = codec
+    }
+}
+
+public enum VideoCodec: String, Codable, Sendable {
+    case hevc
+    case h264
+}
+
+// MARK: - Input Events
+
+public enum PointerAction: String, Codable, Sendable {
+    case move
+    case down
+    case up
+    case rightDown
+    case rightUp
+    case scroll
+    case pinch
+}
+
+public struct KeyModifiers: OptionSet, Codable, Sendable, Equatable {
+    public let rawValue: UInt32
+    public init(rawValue: UInt32) { self.rawValue = rawValue }
+
+    public static let shift   = KeyModifiers(rawValue: 1 << 0)
+    public static let control = KeyModifiers(rawValue: 1 << 1)
+    public static let option  = KeyModifiers(rawValue: 1 << 2)
+    public static let command = KeyModifiers(rawValue: 1 << 3)
+}
+
+public enum InputEvent: Codable, Sendable, Equatable {
+    /// Absolute normalized coordinates [0.0, 1.0] in virtual display space (Direct Touch mode).
+    case absolutePointer(action: PointerAction, x: Double, y: Double, deltaX: Double = 0, deltaY: Double = 0)
+    /// Relative cursor deltas in points (Trackpad mode).
+    case relativePointer(action: PointerAction, dx: Double, dy: Double)
+    /// macOS virtual key code (CGKeyCode) down/up.
+    case key(keyCode: UInt16, isDown: Bool, modifiers: KeyModifiers)
+    /// Direct Unicode text input (for iOS software keyboard / IME).
+    case text(String)
+}
+
+// MARK: - Control Channel Messages
+
+public enum ControlMessage: Codable, Sendable, Equatable {
+    case hello(protocolVersion: UInt16, clientName: String, display: DisplaySpec, mediaUDPPort: UInt16)
+    case welcome(protocolVersion: UInt16, hostName: String, activeDisplay: DisplaySpec, mediaUDPPort: UInt16)
+    case displayResize(DisplaySpec)
+    case input(InputEvent)
+    case clipboard(text: String)
+    case requestIDR
+    case ping(nonce: UInt64, sentAtUs: UInt64)
+    case pong(nonce: UInt64, clientSentAtUs: UInt64, serverReceivedAtUs: UInt64)
+    case bye(reason: String)
+}
+
+// MARK: - Media Packet Header (20 bytes, big-endian)
+
+public enum MediaKind: UInt8, Sendable {
+    case video = 1
+    case audio = 2
+}
+
+public struct MediaFlags: OptionSet, Sendable, Equatable {
+    public let rawValue: UInt8
+    public init(rawValue: UInt8) { self.rawValue = rawValue }
+
+    public static let keyframe  = MediaFlags(rawValue: 1 << 0)
+    public static let config    = MediaFlags(rawValue: 1 << 1) // VPS/SPS/PPS
+    public static let endOfUnit = MediaFlags(rawValue: 1 << 2)
+}
+
+/// Fixed 24-byte header for UDP/QUIC low-latency media packets (supports MTU fragmentation).
+public struct MediaPacketHeader: Sendable, Equatable {
+    public static let byteSize = 24
+
+    public let kind: MediaKind
+    public let flags: MediaFlags
+    public let frameSeq: UInt32
+    public let fragIndex: UInt16
+    public let fragCount: UInt16
+    public let timestampUs: UInt64
+    public let payloadLength: UInt32
+
+    public init(
+        kind: MediaKind,
+        flags: MediaFlags,
+        frameSeq: UInt32,
+        fragIndex: UInt16 = 0,
+        fragCount: UInt16 = 1,
+        timestampUs: UInt64,
+        payloadLength: UInt32
+    ) {
+        self.kind = kind
+        self.flags = flags
+        self.frameSeq = frameSeq
+        self.fragIndex = fragIndex
+        self.fragCount = fragCount
+        self.timestampUs = timestampUs
+        self.payloadLength = payloadLength
+    }
+
+    public func serialize() -> Data {
+        var data = Data(capacity: Self.byteSize)
+        data.appendBigEndian(NeoseiProtocol.packetMagic)
+        data.append(kind.rawValue)
+        data.append(flags.rawValue)
+        data.appendBigEndian(frameSeq)
+        data.appendBigEndian(fragIndex)
+        data.appendBigEndian(fragCount)
+        data.appendBigEndian(timestampUs)
+        data.appendBigEndian(payloadLength)
+        return data
+    }
+
+    public static func deserialize(_ data: Data) -> MediaPacketHeader? {
+        guard data.count >= Self.byteSize else { return nil }
+        return data.withUnsafeBytes { raw -> MediaPacketHeader? in
+            let magic = raw.loadUnaligned(fromByteOffset: 0, as: UInt16.self).bigEndian
+            guard magic == NeoseiProtocol.packetMagic else { return nil }
+            guard let kind = MediaKind(rawValue: raw.load(fromByteOffset: 2, as: UInt8.self)) else { return nil }
+            let flags = MediaFlags(rawValue: raw.load(fromByteOffset: 3, as: UInt8.self))
+            let frameSeq = raw.loadUnaligned(fromByteOffset: 4, as: UInt32.self).bigEndian
+            let fragIndex = raw.loadUnaligned(fromByteOffset: 8, as: UInt16.self).bigEndian
+            let fragCount = raw.loadUnaligned(fromByteOffset: 10, as: UInt16.self).bigEndian
+            let timestampUs = raw.loadUnaligned(fromByteOffset: 12, as: UInt64.self).bigEndian
+            let payloadLength = raw.loadUnaligned(fromByteOffset: 20, as: UInt32.self).bigEndian
+            return MediaPacketHeader(
+                kind: kind,
+                flags: flags,
+                frameSeq: frameSeq,
+                fragIndex: fragIndex,
+                fragCount: fragCount,
+                timestampUs: timestampUs,
+                payloadLength: payloadLength
+            )
+        }
+    }
+}
+
+/// Splits an encoded video/audio frame into MTU-safe UDP datagrams (default payload chunk 1180B to stay safe over WireGuard/Tailscale MTU 1280).
+public enum MediaPacketizer {
+    public static let defaultMaxPayloadBytes = 1180
+
+    public static func fragment(
+        payload: Data,
+        kind: MediaKind,
+        flags: MediaFlags,
+        frameSeq: UInt32,
+        timestampUs: UInt64,
+        maxPayloadBytes: Int = defaultMaxPayloadBytes
+    ) -> [Data] {
+        let total = max(1, (payload.count + maxPayloadBytes - 1) / maxPayloadBytes)
+        guard total <= Int(UInt16.max) else { return [] }
+
+        var packets: [Data] = []
+        packets.reserveCapacity(total)
+
+        for i in 0..<total {
+            let start = i * maxPayloadBytes
+            let end = min(start + maxPayloadBytes, payload.count)
+            let chunk = payload.subdata(in: start..<end)
+            var pktFlags = flags
+            if i == total - 1 {
+                pktFlags.insert(.endOfUnit)
+            }
+            let header = MediaPacketHeader(
+                kind: kind,
+                flags: pktFlags,
+                frameSeq: frameSeq,
+                fragIndex: UInt16(i),
+                fragCount: UInt16(total),
+                timestampUs: timestampUs,
+                payloadLength: UInt32(chunk.count)
+            )
+            var packet = header.serialize()
+            packet.append(chunk)
+            packets.append(packet)
+        }
+        return packets
+    }
+}
+
+/// Reassembles fragmented UDP packets into complete frames, dropping stale incomplete frames cleanly.
+public final class MediaReassembler: @unchecked Sendable {
+    private struct PartialFrame {
+        let kind: MediaKind
+        let flags: MediaFlags
+        let timestampUs: UInt64
+        let fragCount: Int
+        var chunks: [Data?]
+        var receivedCount: Int
+    }
+
+    public struct AssembledFrame: Sendable {
+        public let kind: MediaKind
+        public let flags: MediaFlags
+        public let frameSeq: UInt32
+        public let timestampUs: UInt64
+        public let payload: Data
+    }
+
+    private var partials: [UInt32: PartialFrame] = [:]
+    private var lastCompletedSeq: UInt32?
+    private let maxBufferedFrames: Int
+
+    public init(maxBufferedFrames: Int = 8) {
+        self.maxBufferedFrames = maxBufferedFrames
+    }
+
+    public func ingest(_ datagram: Data) -> AssembledFrame? {
+        guard let header = MediaPacketHeader.deserialize(datagram) else { return nil }
+        let expectedEnd = MediaPacketHeader.byteSize + Int(header.payloadLength)
+        guard datagram.count >= expectedEnd, header.fragCount > 0, header.fragIndex < header.fragCount else {
+            return nil
+        }
+
+        let payloadSlice = datagram.subdata(in: MediaPacketHeader.byteSize..<expectedEnd)
+
+        if header.fragCount == 1 {
+            lastCompletedSeq = header.frameSeq
+            pruneStale(before: header.frameSeq)
+            return AssembledFrame(
+                kind: header.kind,
+                flags: header.flags,
+                frameSeq: header.frameSeq,
+                timestampUs: header.timestampUs,
+                payload: payloadSlice
+            )
+        }
+
+        var partial = partials[header.frameSeq] ?? PartialFrame(
+            kind: header.kind,
+            flags: header.flags,
+            timestampUs: header.timestampUs,
+            fragCount: Int(header.fragCount),
+            chunks: Array(repeating: nil, count: Int(header.fragCount)),
+            receivedCount: 0
+        )
+
+        let idx = Int(header.fragIndex)
+        if partial.chunks[idx] == nil {
+            partial.chunks[idx] = payloadSlice
+            partial.receivedCount += 1
+        }
+
+        if partial.receivedCount == partial.fragCount {
+            partials.removeValue(forKey: header.frameSeq)
+            var full = Data()
+            for chunk in partial.chunks {
+                if let chunk { full.append(chunk) }
+            }
+            lastCompletedSeq = header.frameSeq
+            pruneStale(before: header.frameSeq)
+            return AssembledFrame(
+                kind: partial.kind,
+                flags: partial.flags,
+                frameSeq: header.frameSeq,
+                timestampUs: partial.timestampUs,
+                payload: full
+            )
+        } else {
+            partials[header.frameSeq] = partial
+            if partials.count > maxBufferedFrames {
+                if let oldest = partials.keys.min() {
+                    partials.removeValue(forKey: oldest)
+                }
+            }
+            return nil
+        }
+    }
+
+    private func pruneStale(before seq: UInt32) {
+        partials = partials.filter { $0.key > seq }
+    }
+}
+
+private extension Data {
+    mutating func appendBigEndian<T: FixedWidthInteger>(_ value: T) {
+        var big = value.bigEndian
+        Swift.withUnsafeBytes(of: &big) { append(contentsOf: $0) }
+    }
+}

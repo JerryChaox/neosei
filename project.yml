@@ -1,0 +1,65 @@
+name: Neosei
+options:
+  bundleIdPrefix: com.jerrychaox.neosei
+  deploymentTarget:
+    iOS: "26.0"
+    macOS: "26.0"
+  xcodeVersion: "27.0"
+  createIntermediateGroups: true
+
+packages:
+  NeoseiKit:
+    path: .
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    DEVELOPMENT_TEAM: USU5UKX65A
+    CODE_SIGN_STYLE: Automatic
+
+targets:
+  NeoseiHost:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/MacHost
+    dependencies:
+      - package: NeoseiKit
+        product: SharedCore
+      - package: NeoseiKit
+        product: TransportKit
+      - package: NeoseiKit
+        product: CVirtualDisplayBridge
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jerrychaox.neosei.host
+        PRODUCT_NAME: Neosei Host
+        ENABLE_APP_SANDBOX: NO
+        INFOPLIST_KEY_LSUIElement: YES
+        INFOPLIST_KEY_NSScreenCaptureUsageDescription: "Stream virtual display to your devices."
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Connect to nearby Neosei clients."
+        INFOPLIST_KEY_NSBonjourServices:
+          - _neosei._tcp
+
+  NeoseiClient:
+    type: application
+    platform: [iOS, macOS]
+    sources:
+      - path: Sources/AppleClient
+    dependencies:
+      - package: NeoseiKit
+        product: SharedCore
+      - package: NeoseiKit
+        product: TransportKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jerrychaox.neosei.client
+        PRODUCT_NAME: Neosei
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Discover and connect to your Macs."
+        INFOPLIST_KEY_NSBonjourServices:
+          - _neosei._tcp
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIStatusBarHidden: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"

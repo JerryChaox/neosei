@@ -1,0 +1,49 @@
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "Neosei",
+    platforms: [
+        .macOS(.v15),
+        .iOS(.v18)
+    ],
+    products: [
+        .library(name: "SharedCore", targets: ["SharedCore"]),
+        .library(name: "TransportKit", targets: ["TransportKit"]),
+        .library(name: "CVirtualDisplayBridge", targets: ["CVirtualDisplayBridge"]),
+        .executable(name: "display-probe", targets: ["DisplayProbe"])
+    ],
+    targets: [
+        .target(
+            name: "CVirtualDisplayBridge",
+            path: "Sources/CVirtualDisplayBridge",
+            publicHeadersPath: "include"
+        ),
+        .target(
+            name: "SharedCore",
+            path: "Sources/SharedCore"
+        ),
+        .target(
+            name: "TransportKit",
+            dependencies: ["SharedCore"],
+            path: "Sources/TransportKit"
+        ),
+        .executableTarget(
+            name: "DisplayProbe",
+            dependencies: ["CVirtualDisplayBridge", "SharedCore"],
+            path: "Sources/DisplayProbe",
+            linkerSettings: [
+                .linkedFramework("CoreGraphics", .when(platforms: [.macOS])),
+                .linkedFramework("ScreenCaptureKit", .when(platforms: [.macOS])),
+                .linkedFramework("VideoToolbox", .when(platforms: [.macOS])),
+                .linkedFramework("CoreMedia", .when(platforms: [.macOS])),
+                .linkedFramework("CoreVideo", .when(platforms: [.macOS]))
+            ]
+        ),
+        .testTarget(
+            name: "SharedCoreTests",
+            dependencies: ["SharedCore"],
+            path: "Tests/SharedCoreTests"
+        )
+    ]
+)

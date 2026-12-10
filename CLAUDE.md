@@ -1,0 +1,65 @@
+# Neosei — Engineering & Design Contract
+
+Native Apple-ecosystem remote desktop over Tailscale (inspired by Yosei).
+Host: macOS 26+ (Apple Silicon). Clients: iOS 26+ / iPadOS 26+ / macOS 26+.
+
+## Architecture (Monorepo)
+
+```
+neosei/
+├── Package.swift                 # SwiftPM shared libraries & CLI tools
+├── project.yml                   # XcodeGen spec (MacHost + AppleClient apps)
+├── Sources/
+│   ├── CVirtualDisplayBridge/    # ObjC declarations for CGVirtualDisplay
+│   ├── SharedCore/               # Wire protocol, frame headers, control messages, crypto
+│   ├── TransportKit/             # Network.framework (QUIC control + UDP/QUIC media), Bonjour, Tailscale
+│   ├── DisplayProbe/             # CLI probe & benchmark (virtual display + SCK + VT)
+│   ├── MacHost/                  # macOS menu bar host app (owned by claude-host)
+│   └── AppleClient/              # iOS/iPadOS/macOS SwiftUI client (owned by claude-client)
+└── Tests/
+    └── SharedCoreTests/
+```
+
+### Module Ownership (Multi-Agent Collaboration)
+- `SharedCore` & `TransportKit` & `project.yml` & `Package.swift`: **Contract files** — coordinate before changing wire types or target names.
+- `Sources/MacHost/**`: Owned by `claude-host` (work on branch `feat/mac-host` when doing parallel work).
+- `Sources/AppleClient/**`: Owned by `claude-client` (work on branch `feat/apple-client` when doing parallel work).
+- `Sources/DisplayProbe/**` & `macmini` remote verification: Driven by coordinator (`Antigravity`).
+
+## Wire Protocol v1 (`SharedCore`)
+
+1. **Control Channel** (TCP/QUIC length-prefixed JSON `ControlMessage`):
+   - `hello` / `welcome`: protocol version, device name, capabilities, display spec (logical width/height, scale, refreshRate).
+   - `displayResize`: dynamic virtual display rebuild on device rotation or window resize.
+   - `input`: pointer move/down/up (direct touch & relative trackpad), scroll, pinch, key down/up with modifiers.
+   - `clipboard`: bidirectional UTF-8 text sync.
+   - `requestIDR`: client requests immediate keyframe on packet loss / foreground resume.
+   - `ping` / `pong`: RTT & clock telemetry.
+2. **Media Channel** (low-latency framed HEVC Annex-B / AVCC NALUs with `MediaPacketHeader`):
+   - `magic` (2B `0x4E53`), `kind` (1B: video=1, audio=2), `flags` (1B: keyframe=1, config=2), `seq` (4B), `timestampUs` (8B), `payloadLen` (4B).
+   - Prefer UDP / QUIC datagrams (with small fragment header if > MTU) to avoid TCP head-of-line blocking; keep TCP framed fallback for debugging.
+
+## UI Design Rules (STRICT — Apple Liquid Glass, Zero AI Slop)
+
+Every view in `MacHost` and `AppleClient` MUST follow these rules:
+
+1. **Native Apple Liquid Glass (iOS/macOS 26+ SDK)**:
+   - Use `.glassEffect(.regular.interactive(), in: .capsule)` / `GlassEffectContainer` / `glassEffectID(_:in:)` morphing for floating controls, pills, and overlays.
+   - Reserve Liquid Glass **strictly for the floating navigation/control layer** — never coat lists, content backgrounds, or settings rows in glass.
+   - Use SF Symbols exclusively for icons; follow system dynamic type, spacing, and automatic Light/Dark Mode.
+2. **Zero AI Slop / Zero Filler Copy**:
+   - **NEVER** add welcome screens, marketing taglines, explanatory paragraphs, "How it works" cards, security reassurance banners ("End-to-end encrypted for your privacy!"), decorative gradients, or multi-line settings footers.
+   - **One icon + 1–3 words max** wherever an icon + label already communicates intent.
+3. **Stream Canvas (`AppleClient`)**:
+   - Remote Mac desktop fills **100% edge-to-edge** (`.ignoresSafeArea()`), zero letterbox bars.
+   - Default chrome is **one minimal draggable/dockable Liquid Glass handle** (side edge / top / floating / hidden).
+   - Tapping the handle morphs (`glassEffectID`) into a compact glass icon bar: Touch/Trackpad toggle, Keyboard, `⌘⌥⌃⇧` modifiers, Audio mute, Settings, Disconnect.
+4. **Device List (`AppleClient` Home)**:
+   - Clean native list/cards: `[SF Symbol] + [Mac Name] + [tiny status dot: LAN / Tailscale]`. Tap to connect. One `+` glass button for IP / 6-digit code. Nothing else.
+5. **Mac Menu Bar (`MacHost`)**:
+   - Compact glass popover: status dot + connected client name + 2 permission rows (`Screen Recording`, `Accessibility` with an `Allow` button only if missing) + Hosting toggle + Quit.
+
+## Hardware Test Rig
+- **Host test machine**: `macmini` (`ssh://macmini`, Apple M6, macOS 27.0, Tailscale Direct `100.75.204.89`).
+- **Dev & macOS Client**: local MacBook (`jiawei-macbook`, macOS 26.6.2, Xcode 27.2, Tailscale `100.91.2.97`).
+- **iOS Client**: paired physical iPhone (`00008150-001E611C1439401C`).
