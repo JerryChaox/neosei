@@ -58,8 +58,14 @@ final class MacDirectory {
         persist()
     }
 
-    func removeSaved(at offsets: IndexSet) {
-        saved.remove(atOffsets: offsets)
+    var allEntries: [MacEntry] { discovered + savedEntries }
+
+    func isSaved(_ mac: MacEntry) -> Bool {
+        saved.contains { $0.id.uuidString == mac.id }
+    }
+
+    func remove(_ mac: MacEntry) {
+        saved.removeAll { $0.id.uuidString == mac.id }
         persist()
     }
 
@@ -80,67 +86,235 @@ final class MacDirectory {
 
 struct DeviceListView: View {
     let directory: MacDirectory
+    let previews: PreviewFetcher
     let onConnect: (MacEntry) -> Void
 
     @State private var showAddSheet = false
+    @State private var focusedID: MacEntry.ID?
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
 
-    var body: some View {
-        NavigationStack {
-            List {
-                if !directory.discovered.isEmpty {
-                    Section {
-                        ForEach(directory.discovered, content: row)
-                    }
-                }
-                Section {
-                    ForEach(directory.savedEntries, content: row)
-                        .onDelete(perform: directory.removeSaved)
-                }
-            }
-            .navigationTitle("Neosei")
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    Button("Add Mac", systemImage: "plus") { showAddSheet = true }
-                }
-            }
-            .sheet(isPresented: $showAddSheet) {
-                AddMacSheet { name, host in directory.add(name: name, host: host) }
-            }
-        }
-        .onAppear(perform: directory.startBrowsing)
-        .onDisappear(perform: directory.stopBrowsing)
+    private var macs: [MacEntry] { directory.allEntries }
+
+    private var focusedMac: MacEntry? {
+        macs.first { $0.id == focusedID } ?? macs.first
     }
 
-    private func row(_ mac: MacEntry) -> some View {
-        Button { onConnect(mac) } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "macmini")
-                    .font(.title2)
-                    .frame(width: 32)
-                Text(mac.name)
-                    .font(.body.weight(.medium))
-                Spacer()
-                RouteDot(route: mac.route)
+    var body: some View {
+        stage
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background { AmbientBackdrop(image: focusedMac.flatMap(previews.image(for:))) }
+            .overlay(alignment: .top) { topChrome }
+            .sheet(isPresented: $showAddSheet) {
+                AddMacSheet { name, host in
+                    directory.add(name: name, host: host)
+                    previews.refresh(directory.allEntries)
+                }
             }
-            .padding(.vertical, 6)
-            .contentShape(.rect)
+            .onAppear {
+                directory.startBrowsing()
+                previews.refresh(macs)
+            }
+            .onDisappear(perform: directory.stopBrowsing)
+            .onChange(of: macs.map(\.id)) { previews.refresh(macs) }
+            #if os(macOS)
+            .toolbar(removing: .title)
+            .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+            #endif
+    }
+
+    // MARK: Layout
+
+    @ViewBuilder
+    private var stage: some View {
+        #if os(iOS)
+        if sizeClass == .compact {
+            carousel
+        } else {
+            gallery
         }
-        .buttonStyle(.plain)
+        #else
+        gallery
+        #endif
+    }
+
+    private var carousel: some View {
+        ScrollView(.horizontal) {
+            LazyHStack(spacing: 16) {
+                ForEach(macs) { mac in
+                    card(mac)
+                        .containerRelativeFrame(.horizontal) { width, _ in width - 48 }
+                }
+            }
+            .frame(maxHeight: .infinity)
+            .scrollTargetLayout()
+        }
+        .contentMargins(.horizontal, 24, for: .scrollContent)
+        .scrollTargetBehavior(.viewAligned)
+        .scrollPosition(id: $focusedID)
+        .scrollIndicators(.hidden)
+    }
+
+    private var gallery: some View {
+        ScrollView {
+            if macs.count == 1, let mac = macs.first {
+                card(mac)
+                    .frame(maxWidth: 640)
+                    .containerRelativeFrame(.vertical)
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 300, maximum: 560), spacing: 32)], spacing: 32) {
+                    ForEach(macs, content: card)
+                }
+                .padding(.top, 88)
+            }
+        }
+        .contentMargins(.horizontal, 32, for: .scrollContent)
+        .scrollIndicators(.hidden)
+    }
+
+    private func card(_ mac: MacEntry) -> some View {
+        PreviewCard(
+            name: displayName(mac),
+            route: mac.route,
+            isOnline: previews.isOnline(mac),
+            image: previews.image(for: mac)
+        ) {
+            onConnect(mac)
+        }
+        .contextMenu {
+            Button("Refresh", systemImage: "arrow.clockwise") { previews.refresh(mac) }
+            if directory.isSaved(mac) {
+                Button("Remove", systemImage: "trash", role: .destructive) {
+                    previews.forget(mac.id)
+                    directory.remove(mac)
+                }
+            }
+        }
+        .onHover { if $0 { focusedID = mac.id } }
+    }
+
+    /// Macs saved without a name carry their host string; prefer the host's own name once known.
+    private func displayName(_ mac: MacEntry) -> String {
+        guard case let .address(host, _) = mac.target, mac.name == host else { return mac.name }
+        return previews.hostNames[mac.id] ?? mac.name
+    }
+
+    // MARK: Chrome
+
+    private var topChrome: some View {
+        GlassEffectContainer(spacing: 12) {
+            HStack {
+                #if os(iOS)
+                Text("Neosei")
+                    .font(.title2.weight(.semibold))
+                #endif
+                Spacer()
+                Button("Add Mac", systemImage: "plus") { showAddSheet = true }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .font(.title3.weight(.medium))
+                    .frame(width: 44, height: 44)
+                    .contentShape(.circle)
+                    .glassEffect(.regular.interactive(), in: .circle)
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.top, 12)
     }
 }
 
-private struct RouteDot: View {
+// MARK: - Preview card
+
+private struct PreviewCard: View {
+    let name: String
     let route: ConnectionRoute
+    let isOnline: Bool
+    let image: PlatformImage?
+    let action: () -> Void
+
+    private static let screenShape = RoundedRectangle(cornerRadius: 28, style: .continuous)
 
     var body: some View {
-        HStack(spacing: 5) {
-            Circle()
-                .fill(route == .lan ? Color.green : Color.blue)
-                .frame(width: 7, height: 7)
-            Text(route == .lan ? "LAN" : "Tailscale")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        Button(action: action) {
+            screen
+                .aspectRatio(16 / 10, contentMode: .fit)
+                .clipShape(Self.screenShape)
+                .overlay(alignment: .bottomLeading) { caption.padding(12) }
+                .padding(6)
+                .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 34, style: .continuous))
+                .shadow(color: .black.opacity(0.25), radius: 24, y: 12)
         }
+        .buttonStyle(PressScaleStyle())
+        .accessibilityLabel(name)
+    }
+
+    @ViewBuilder
+    private var screen: some View {
+        if let image {
+            Color.clear.overlay {
+                Image(platformImage: image)
+                    .resizable()
+                    .scaledToFill()
+            }
+            .opacity(isOnline ? 1 : 0.55)
+            .saturation(isOnline ? 1 : 0.6)
+        } else {
+            Color(white: 0.1).overlay {
+                Image(systemName: route == .lan ? "desktopcomputer" : "macmini")
+                    .font(.system(size: 44, weight: .light))
+                    .foregroundStyle(.white.opacity(0.25))
+            }
+        }
+    }
+
+    private var caption: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "macmini")
+            Text(name)
+                .lineLimit(1)
+            Circle()
+                .fill(dotColor)
+                .frame(width: 7, height: 7)
+        }
+        .font(.subheadline.weight(.medium))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .glassEffect(.regular, in: .capsule)
+    }
+
+    private var dotColor: Color {
+        guard isOnline else { return .gray }
+        return route == .lan ? .green : .blue
+    }
+}
+
+private struct PressScaleStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .animation(.spring(duration: 0.3, bounce: 0.3), value: configuration.isPressed)
+    }
+}
+
+private struct AmbientBackdrop: View {
+    let image: PlatformImage?
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack {
+            colorScheme == .dark ? Color.black : Color(white: 0.94)
+            if let image {
+                Image(platformImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .blur(radius: 80)
+                    .opacity(0.18)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.6), value: image)
+        .ignoresSafeArea()
     }
 }
 

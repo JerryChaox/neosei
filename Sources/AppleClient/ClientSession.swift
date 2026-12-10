@@ -215,7 +215,7 @@ final class ClientSession {
             connectionState = reason.isEmpty ? .closed : .failed(reason)
         case let .ping(nonce, sentAtUs):
             control?.send(.pong(nonce: nonce, clientSentAtUs: sentAtUs, serverReceivedAtUs: Self.nowUs))
-        case .hello, .input, .requestIDR:
+        case .hello, .input, .requestIDR, .requestPreview, .previewFrame:
             break
         }
     }
