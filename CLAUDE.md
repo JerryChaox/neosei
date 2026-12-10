@@ -81,7 +81,7 @@ Every view in `MacHost` and `AppleClient` MUST follow these rules:
    - **NEVER** use a boring Settings-style grey `List` for Macs.
    - Show each Mac as a **tactile, rounded-corner Liquid Glass display preview frame** displaying a **real live/cached screenshot of that Mac's screen** (fetched via `ControlMessage.requestPreview` / `.previewFrame`, cached locally for 0ms instant open).
    - Minimal floating glass caption on/below the frame: `[SF Symbol] + [Mac Name] + [tiny LAN/Tailscale/offline dot]`. No IPs, no subtitles, no "Tap to connect" text.
-   - iPhone: smooth horizontal snapping showcase carousel; iPad/macOS: centered hero glass preview when 1 Mac, adaptive glass preview grid when 2+ Macs.
+   - iPhone: smooth vertical preview stack (centered hero card when 1 Mac, vertical `LazyVStack` when 2+ Macs); iPad/macOS: centered hero glass preview when 1 Mac, adaptive glass preview grid when 2+ Macs.
    - Subtle ambient backdrop derived from the active preview (ultra-low opacity blur, Apple-grade restraint).
    - One floating circular Liquid Glass `+` button top-right. Context menu for Refresh / Remove.
    - Tapping the preview card transitions seamlessly into full-screen edge-to-edge `StreamView`.

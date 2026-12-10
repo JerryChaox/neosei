@@ -389,7 +389,7 @@ struct DeviceListView: View {
     private var stage: some View {
         #if os(iOS)
         if sizeClass == .compact {
-            carousel
+            verticalStack
         } else {
             gallery
         }
@@ -398,20 +398,20 @@ struct DeviceListView: View {
         #endif
     }
 
-    private var carousel: some View {
-        ScrollView(.horizontal) {
-            LazyHStack(spacing: 16) {
-                ForEach(macs) { mac in
-                    card(mac)
-                        .containerRelativeFrame(.horizontal) { width, _ in width - 48 }
+    private var verticalStack: some View {
+        ScrollView {
+            if macs.count == 1, let mac = macs.first {
+                card(mac)
+                    .containerRelativeFrame(.vertical)
+            } else {
+                LazyVStack(spacing: 20) {
+                    ForEach(macs, content: card)
                 }
+                .padding(.top, 76)
+                .padding(.bottom, 32)
             }
-            .frame(maxHeight: .infinity)
-            .scrollTargetLayout()
         }
-        .contentMargins(.horizontal, 24, for: .scrollContent)
-        .scrollTargetBehavior(.viewAligned)
-        .scrollPosition(id: $focusedID)
+        .contentMargins(.horizontal, 20, for: .scrollContent)
         .scrollIndicators(.hidden)
     }
 
