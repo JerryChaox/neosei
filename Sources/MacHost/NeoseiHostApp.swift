@@ -2,33 +2,7 @@ import Darwin
 import ServiceManagement
 import SwiftUI
 
-@main
-struct NeoseiHostApp: App {
-    @State private var host: HostServer
-    @State private var permissions = Permissions()
-
-    init() {
-        let host = HostServer()
-        host.setHosting(true)
-        _host = State(initialValue: host)
-    }
-
-    var body: some Scene {
-        MenuBarExtra("Neosei", systemImage: host.isStreaming ? "display.2" : "display") {
-            HostPopover(host: host, permissions: permissions)
-        }
-        .menuBarExtraStyle(.window)
-
-        Window("Neosei Setup", id: OnboardingView.windowID) {
-            OnboardingView(permissions: permissions)
-        }
-        .windowStyle(.hiddenTitleBar)
-        .windowResizability(.contentSize)
-        .defaultLaunchBehavior(permissions.allGranted ? .suppressed : .presented)
-    }
-}
-
-private struct HostPopover: View {
+struct HostPopover: View {
     let host: HostServer
     let permissions: Permissions
     @Environment(\.openWindow) private var openWindow
@@ -83,8 +57,10 @@ private struct HostPopover: View {
             Divider()
 
             HStack {
-                Button("Quit") { NSApplication.shared.terminate(nil) }
-                    .keyboardShortcut("q")
+                Button("Open Neosei") {
+                    openWindow(id: "main")
+                    NSApplication.shared.activate()
+                }
                 Spacer()
                 if !permissions.allGranted || permissions.needsRelaunch {
                     Button("Setup…") {
@@ -92,6 +68,8 @@ private struct HostPopover: View {
                         NSApplication.shared.activate()
                     }
                 }
+                Button("Quit") { NSApplication.shared.terminate(nil) }
+                    .keyboardShortcut("q")
             }
         }
         .padding(14)

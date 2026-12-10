@@ -19,10 +19,11 @@ settings:
     GENERATE_INFOPLIST_FILE: YES
 
 targets:
-  NeoseiHost:
+  Neosei_macOS:
     type: application
     platform: macOS
     sources:
+      - path: Sources/AppleClient
       - path: Sources/MacHost
     dependencies:
       - package: NeoseiKit
@@ -33,18 +34,17 @@ targets:
         product: CVirtualDisplayBridge
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.jerrychaox.neosei.host
-        PRODUCT_NAME: Neosei Host
+        PRODUCT_BUNDLE_IDENTIFIER: com.jerrychaox.neosei
+        PRODUCT_NAME: Neosei
         ENABLE_APP_SANDBOX: NO
-        INFOPLIST_KEY_LSUIElement: YES
         INFOPLIST_KEY_NSScreenCaptureUsageDescription: "Stream virtual display to your devices."
-        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Connect to nearby Neosei clients."
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Discover and connect to nearby Neosei devices."
         INFOPLIST_KEY_NSBonjourServices:
           - _neosei._tcp
 
-  NeoseiClient:
+  Neosei_iOS:
     type: application
-    platform: [iOS, macOS]
+    platform: iOS
     sources:
       - path: Sources/AppleClient
     dependencies:
@@ -54,7 +54,7 @@ targets:
         product: TransportKit
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.jerrychaox.neosei.client
+        PRODUCT_BUNDLE_IDENTIFIER: com.jerrychaox.neosei
         PRODUCT_NAME: Neosei
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Discover and connect to your Macs."
         INFOPLIST_KEY_NSBonjourServices:

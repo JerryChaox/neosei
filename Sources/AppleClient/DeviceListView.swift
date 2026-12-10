@@ -70,8 +70,13 @@ final class MacDirectory {
     }
 
     private func updateDiscovered(_ endpoints: [NWEndpoint]) {
+        #if os(macOS)
+        let localHostName = Host.current().localizedName
+        #else
+        let localHostName: String? = nil
+        #endif
         discovered = endpoints.compactMap { endpoint in
-            guard case let .service(name, _, _, _) = endpoint else { return nil }
+            guard case let .service(name, _, _, _) = endpoint, name != localHostName else { return nil }
             return MacEntry(id: "bonjour:\(name)", name: name, route: .lan, target: .service(endpoint))
         }
         .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }

@@ -1,16 +1,54 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 @main
-struct NeoseiClientApp: App {
+struct NeoseiApp: App {
+    #if os(macOS)
+    @NSApplicationDelegateAdaptor(NeoseiAppDelegate.self) private var appDelegate
+    @State private var host: HostServer
+    @State private var permissions = Permissions()
+
+    init() {
+        let host = HostServer()
+        host.setHosting(true)
+        _host = State(initialValue: host)
+    }
+    #endif
+
     var body: some Scene {
-        WindowGroup {
+        WindowGroup("Neosei", id: "main") {
             RootView()
         }
         #if os(macOS)
         .defaultSize(width: 1280, height: 800)
         #endif
+
+        #if os(macOS)
+        MenuBarExtra("Neosei", systemImage: host.isStreaming ? "display.2" : "display") {
+            HostPopover(host: host, permissions: permissions)
+        }
+        .menuBarExtraStyle(.window)
+
+        Window("Neosei Setup", id: OnboardingView.windowID) {
+            OnboardingView(permissions: permissions)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentSize)
+        .defaultLaunchBehavior(permissions.allGranted ? .suppressed : .presented)
+        #endif
     }
 }
+
+#if os(macOS)
+final class NeoseiAppDelegate: NSObject, NSApplicationDelegate {
+    /// Keep Neosei hosting quietly in the menu bar after the user closes the client window.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+}
+#endif
 
 private struct RootView: View {
     @State private var directory = MacDirectory()
