@@ -31,8 +31,15 @@ final class ClientSession {
     private(set) var activeDisplay: DisplaySpec?
     /// Sticky modifiers from the on-screen modifier row, applied to the next key or character.
     var latchedModifiers: KeyModifiers = []
+    var isMuted = false {
+        didSet { audioPlayer.isMuted = isMuted }
+    }
 
     @ObservationIgnored let decoder = VideoStreamDecoder()
+    @ObservationIgnored private let audioPlayer = AudioStreamPlayer()
+    /// Last text exchanged with the host, so a synced value is never echoed back.
+    @ObservationIgnored private var lastSyncedClipboard: String?
+    @ObservationIgnored private var lastPasteboardChangeCount: Int?
     @ObservationIgnored private let target: MacTarget
     @ObservationIgnored private var mediaClient: MediaStreamClient?
     @ObservationIgnored private var control: ControlSession?
@@ -73,6 +80,7 @@ final class ClientSession {
 
     func resumeFromBackground() {
         decoder.resync()
+        syncLocalClipboardToHost()
     }
 
     // MARK: Viewport
@@ -108,6 +116,9 @@ final class ClientSession {
 
     func sendInput(_ event: InputEvent) {
         guard helloSent else { return }
+        if case let .key(keyCode, true, modifiers) = event, keyCode == MacKeyCode.v, modifiers.contains(.command) {
+            syncLocalClipboardToHost()
+        }
         control?.send(.input(event))
     }
 
@@ -187,6 +198,7 @@ final class ClientSession {
             }
             activeDisplay = display
             connectionState = .streaming(hostName: hostName)
+            audioPlayer.start()
             openMediaChannel(port: hostMediaPort)
             if let requestedSpec, requestedSpec != display {
                 control?.send(.displayResize(requestedSpec))
@@ -196,7 +208,8 @@ final class ClientSession {
         case let .pong(_, clientSentAtUs, _):
             rttMs = Int((Self.nowUs &- clientSentAtUs) / 1000)
         case let .clipboard(text):
-            Self.writeClipboard(text)
+            lastSyncedClipboard = text
+            lastPasteboardChangeCount = Self.writeClipboard(text)
         case let .bye(reason):
             teardown()
             connectionState = reason.isEmpty ? .closed : .failed(reason)
@@ -231,7 +244,13 @@ final class ClientSession {
             onReady: { [weak self] in
                 Task { @MainActor in self?.requestIDR() }
             },
-            onFrame: { [decoder] frame in decoder.ingest(frame) }
+            onFrame: { [decoder, audioPlayer] frame in
+                if frame.kind == .audio {
+                    audioPlayer.ingest(frame)
+                } else {
+                    decoder.ingest(frame)
+                }
+            }
         )
     }
 
@@ -243,6 +262,7 @@ final class ClientSession {
         control?.close()
         mediaClient?.stop()
         mediaClient = nil
+        audioPlayer.stop()
         controlReady = false
         helloSent = false
         fps = 0
@@ -274,12 +294,42 @@ final class ClientSession {
         #endif
     }
 
-    private static func writeClipboard(_ text: String) {
+    /// Sends local clipboard text to the host so ⌘V on the remote Mac pastes it.
+    /// Reads only when the pasteboard changed, which keeps iOS paste prompts to a minimum.
+    private func syncLocalClipboardToHost() {
+        guard helloSent, let control else { return }
+        let changeCount = Self.pasteboardChangeCount
+        guard changeCount != lastPasteboardChangeCount else { return }
+        lastPasteboardChangeCount = changeCount
+        guard let text = Self.readClipboard(), !text.isEmpty, text != lastSyncedClipboard else { return }
+        lastSyncedClipboard = text
+        control.send(.clipboard(text: text))
+    }
+
+    /// Returns the pasteboard change count after writing.
+    private static func writeClipboard(_ text: String) -> Int {
         #if os(iOS)
         UIPasteboard.general.string = text
         #else
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+        #endif
+        return pasteboardChangeCount
+    }
+
+    private static func readClipboard() -> String? {
+        #if os(iOS)
+        UIPasteboard.general.hasStrings ? UIPasteboard.general.string : nil
+        #else
+        NSPasteboard.general.string(forType: .string)
+        #endif
+    }
+
+    private static var pasteboardChangeCount: Int {
+        #if os(iOS)
+        UIPasteboard.general.changeCount
+        #else
+        NSPasteboard.general.changeCount
         #endif
     }
 }

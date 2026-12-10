@@ -38,7 +38,7 @@ struct StreamView: View {
                 }
             }
         }
-        .ignoresSafeArea()
+        .ignoresSafeArea(edges: Self.fullBleedEdges)
         .background(.black)
         .overlay { status }
         .overlay {
@@ -92,6 +92,16 @@ struct StreamView: View {
     private func exit() {
         session.disconnect()
         onExit()
+    }
+
+    /// iPhone keeps the remote desktop inside the safe area so the menu bar sits below the
+    /// Dynamic Island and the Dock above the Home Indicator; iPad and Mac go edge to edge.
+    private static var fullBleedEdges: Edge.Set {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .phone ? [] : .all
+        #else
+        .all
+        #endif
     }
 }
 
@@ -224,10 +234,18 @@ private struct StreamChrome: View {
             ) {
                 mode = mode == .touch ? .trackpad : .touch
             }
+            .foregroundStyle(mode == .trackpad ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
             Button("Keyboard", systemImage: keyboardActive ? "keyboard.chevron.compact.down" : "keyboard") {
                 withAnimation(.spring(duration: 0.3)) { keyboardActive.toggle() }
             }
             #endif
+            Button(
+                session.isMuted ? "Unmute" : "Mute",
+                systemImage: session.isMuted ? "speaker.slash" : "speaker.wave.2"
+            ) {
+                session.isMuted.toggle()
+            }
+            .contentTransition(.symbolEffect(.replace))
             Button("Refresh", systemImage: "arrow.triangle.2.circlepath") { session.requestIDR() }
             telemetry
             Button("Disconnect", systemImage: "xmark", action: onDisconnect)

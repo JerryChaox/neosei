@@ -12,6 +12,7 @@ enum MacKeyCode {
     static let tab: UInt16 = 48
     static let delete: UInt16 = 51
     static let escape: UInt16 = 53
+    static let v: UInt16 = 9
 
     static let forCharacter: [Character: UInt16] = [
         "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
