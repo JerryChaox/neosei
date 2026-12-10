@@ -585,7 +585,7 @@ private struct PreviewCard: View {
                 .fill(.ultraThinMaterial)
                 .opacity(0.65)
             HStack(spacing: 6) {
-                Image(systemName: "lock.open.fill")
+                Image(systemName: "lock.fill")
                 Text("Trust")
             }
             .font(.subheadline.weight(.semibold))
@@ -624,11 +624,6 @@ private struct PreviewCard: View {
             Circle()
                 .fill(dotColor)
                 .frame(width: 7, height: 7)
-            if needsPairing && image == nil {
-                Image(systemName: "lock.fill")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
         }
         .font(.subheadline.weight(.medium))
         .padding(.horizontal, 14)
