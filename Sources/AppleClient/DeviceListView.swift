@@ -212,25 +212,16 @@ final class MacDirectory {
             )
         }
 
-        // 2. Built-in Tailscale: always include `neosei-*` hosts; only include generic macOS Tailscale peers
-        // once a silent probe confirmed they actually run Neosei (prevents Rex / Clash / non-Neosei ghost cards).
+        // 2. Built-in Tailscale: include any online peer that has been cryptographically verified to speak
+        // Neosei (by `hostID` from `.authChallenge`, never by brittle hostname heuristics).
         let tailscale = EmbeddedTailscale.shared
         if tailscale.isRunning {
-            for peer in tailscale.neoseiMacPeers {
-                let ip = peer.ip
-                let knownID = hostIDByAddress[ip.lowercased()]
-                merge(
-                    hostID: knownID,
-                    name: peer.displayName,
-                    candidate: MacRouteCandidate(route: .tailscale, target: .address(host: ip, port: NeoseiProtocol.defaultControlPort))
-                )
-            }
-            for peer in tailscale.onlineMacPeers where !peer.isNeoseiHost {
+            for peer in tailscale.peers where peer.online {
                 let ip = peer.ip
                 guard let knownID = hostIDByAddress[ip.lowercased()] else { continue }
                 merge(
                     hostID: knownID,
-                    name: peer.displayName,
+                    name: hostNameByID[knownID] ?? peer.displayName,
                     candidate: MacRouteCandidate(route: .tailscale, target: .address(host: ip, port: NeoseiProtocol.defaultControlPort))
                 )
             }
@@ -355,21 +346,15 @@ final class MacDirectory {
         }
     }
 
-    /// Generic online macOS Tailscale peers (not `neosei-*` and not yet confirmed) to probe silently in the
-    /// background; only peers that respond with a Neosei handshake (and aren't self) ever enter `allEntries`.
+    /// Online macOS Tailscale peers not yet cryptographically verified to run Neosei (probed silently on
+    /// port 47910; zero hostname matching — only peers replying with a non-self Neosei `hostID` ever show up).
     var unverifiedTailnetPeers: [MacEntry] {
         let tailscale = EmbeddedTailscale.shared
         guard tailscale.isRunning else { return [] }
         let savedHosts = Set(saved.map { $0.host.lowercased() })
         return tailscale.onlineMacPeers.compactMap { peer in
-            guard !peer.isNeoseiHost else { return nil }
             let ipKey = peer.ip.lowercased()
             guard hostIDByAddress[ipKey] == nil, !savedHosts.contains(ipKey) else { return nil }
-            let lowerName = peer.hostName.lowercased()
-            // Skip known non-host helper tsnet nodes (Clash / Rex).
-            if lowerName.hasSuffix("-clash") || lowerName.hasSuffix("-rex") || lowerName.contains("clash-") {
-                return nil
-            }
             return MacEntry(
                 id: "probe:\(peer.ip)",
                 hostID: nil,
@@ -382,14 +367,11 @@ final class MacDirectory {
 
     var onlineTailnetMacCount: Int {
         let tailscale = EmbeddedTailscale.shared
-        let neoseiIDs = tailscale.neoseiMacPeers.map(\.id)
-        let confirmedIDs = tailscale.onlineMacPeers.filter {
-            if let id = hostIDByAddress[$0.ip.lowercased()] {
-                return id != ClientAuth.localHostID
-            }
-            return false
-        }.map(\.id)
-        return Set(neoseiIDs + confirmedIDs).count
+        let confirmedHostIDs = Set(tailscale.peers.compactMap { peer -> String? in
+            guard peer.online, let id = hostIDByAddress[peer.ip.lowercased()], id != ClientAuth.localHostID else { return nil }
+            return id
+        })
+        return confirmedHostIDs.count
     }
 
     private func persist() {

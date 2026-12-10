@@ -64,7 +64,7 @@ final class PreviewFetcher {
     }
 
     func refresh(_ mac: MacEntry) {
-        guard inFlight.insert(mac.id).inserted else { return }
+        guard !selfHostIDs.contains(mac.id), inFlight.insert(mac.id).inserted else { return }
         let candidates = mac.candidates
         Task {
             defer { inFlight.remove(mac.id) }
