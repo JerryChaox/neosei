@@ -8,6 +8,7 @@ import "C"
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,6 +25,38 @@ import (
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tsnet"
 )
+
+func init() {
+	// Bypass Clash/Surge/Shadowrocket Fake-IP DNS (198.18.0.0/15) and UDP/53 hijacking on iOS/macOS
+	// by resolving Tailscale controlplane/DERP via DNS-over-TLS (port 853) to raw public resolvers.
+	type dotUpstream struct {
+		addr string
+		sni  string
+	}
+	upstreams := []dotUpstream{
+		{addr: "223.5.5.5:853", sni: "dns.alidns.com"},
+		{addr: "1.1.1.1:853", sni: "cloudflare-dns.com"},
+		{addr: "8.8.8.8:853", sni: "dns.google"},
+	}
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var lastErr error
+			for _, u := range upstreams {
+				d := &tls.Dialer{
+					NetDialer: &net.Dialer{Timeout: 2500 * time.Millisecond},
+					Config:    &tls.Config{ServerName: u.sni},
+				}
+				conn, err := d.DialContext(ctx, "tcp", u.addr)
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			return nil, lastErr
+		},
+	}
+}
 
 type peerInfo struct {
 	ID       string `json:"id"`
@@ -187,9 +220,9 @@ func syncInitialStatus(ctx context.Context, srv *tsnet.Server, lc interface {
 	Status(context.Context) (*ipnstate.Status, error)
 	StartLoginInteractive(context.Context) error
 }) {
-	// Poll Status passively; only call StartLoginInteractive once if backend stays in NeedsLogin with no URL after 3s.
-	kickedOnce := false
-	for i := 0; i < 15; i++ {
+	// Passively mirror Status in case BrowseToURL arrived before WatchIPNBus attached.
+	// tsnet.Start() already triggers StartLoginInteractive automatically; do NOT cancel it.
+	for i := 0; i < 20; i++ {
 		if ctx.Err() != nil {
 			return
 		}
@@ -213,14 +246,6 @@ func syncInitialStatus(ctx context.Context, srv *tsnet.Server, lc interface {
 				bridge.lastErr = ""
 				bridge.mu.Unlock()
 				return
-			}
-			if st.BackendState == "NeedsLogin" && i >= 3 && !kickedOnce {
-				kickedOnce = true
-				go func() {
-					lctx, lcancel := context.WithTimeout(ctx, 20*time.Second)
-					defer lcancel()
-					_ = lc.StartLoginInteractive(lctx)
-				}()
 			}
 		}
 		select {
