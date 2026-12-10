@@ -270,6 +270,11 @@ struct VideoDecoderView: NSViewRepresentable {
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            reportMetrics()
+        }
+
         override func layout() {
             super.layout()
             reportMetrics()

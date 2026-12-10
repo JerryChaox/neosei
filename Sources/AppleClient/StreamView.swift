@@ -9,6 +9,7 @@ struct StreamView: View {
     @State private var mode: PointerMode = .touch
     @State private var keyboardActive = false
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.displayScale) private var displayScale
 
     init(mac: MacEntry, onExit: @escaping () -> Void) {
         self.mac = mac
@@ -17,13 +18,25 @@ struct StreamView: View {
     }
 
     var body: some View {
-        ZStack {
-            VideoDecoderView(decoder: session.decoder) { session.updateViewport($0) }
-            #if os(iOS)
-            InputSurface(session: session, mode: mode, softKeyboard: keyboardActive)
-            #else
-            InputSurface(session: session)
-            #endif
+        GeometryReader { geo in
+            ZStack {
+                VideoDecoderView(decoder: session.decoder) { session.updateViewport($0) }
+                #if os(iOS)
+                InputSurface(session: session, mode: mode, softKeyboard: keyboardActive)
+                #else
+                InputSurface(session: session)
+                #endif
+            }
+            .onAppear {
+                if geo.size.width > 0, geo.size.height > 0 {
+                    session.updateViewport(ViewportMetrics(pointSize: geo.size, scale: displayScale, maximumFramesPerSecond: 60))
+                }
+            }
+            .onChange(of: geo.size) { _, newSize in
+                if newSize.width > 0, newSize.height > 0 {
+                    session.updateViewport(ViewportMetrics(pointSize: newSize, scale: displayScale, maximumFramesPerSecond: 60))
+                }
+            }
         }
         .ignoresSafeArea()
         .background(.black)
