@@ -135,11 +135,17 @@ struct DeviceListView: View {
 
     @State private var showAddSheet = false
     @State private var showTailscale = false
+    @State private var dismissedTailscalePrompt = false
+    @State private var showTailscaleConnectedToast = false
+    @State private var sawNeedsLogin = false
     @State private var focusedID: MacEntry.ID?
+    @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
     #endif
 
+    private var tailscale: EmbeddedTailscale { .shared }
     private var macs: [MacEntry] { directory.allEntries.filter { !previews.isSelf($0) } }
 
     private var focusedMac: MacEntry? {
@@ -151,6 +157,7 @@ struct DeviceListView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background { AmbientBackdrop(image: focusedMac.flatMap(previews.image(for:))) }
             .overlay(alignment: .top) { topChrome }
+            .overlay(alignment: .bottom) { tailscalePromptPill }
             .sheet(isPresented: $showTailscale) {
                 TailscaleSheet(onlineMacCount: directory.onlineTailnetMacCount)
             }
@@ -163,9 +170,34 @@ struct DeviceListView: View {
             .onAppear {
                 directory.startBrowsing()
                 previews.refresh(macs)
+                if case .needsLogin = tailscale.state { sawNeedsLogin = true }
             }
             .onDisappear(perform: directory.stopBrowsing)
             .onChange(of: macs.map(\.id)) { previews.refresh(macs) }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    Task { await tailscale.refreshNow() }
+                }
+            }
+            .onChange(of: tailscale.state) { _, newState in
+                switch newState {
+                case .needsLogin:
+                    sawNeedsLogin = true
+                    dismissedTailscalePrompt = false
+                case .running:
+                    guard sawNeedsLogin else { break }
+                    sawNeedsLogin = false
+                    withAnimation(.spring(duration: 0.35)) { showTailscaleConnectedToast = true }
+                    Task {
+                        try? await Task.sleep(for: .seconds(2))
+                        withAnimation(.spring(duration: 0.35)) { showTailscaleConnectedToast = false }
+                    }
+                default:
+                    break
+                }
+            }
+            .animation(.spring(duration: 0.4, bounce: 0.2), value: tailscale.state)
+            .animation(.spring(duration: 0.35, bounce: 0.15), value: dismissedTailscalePrompt)
             #if os(macOS)
             .toolbar(removing: .title)
             .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
@@ -283,6 +315,56 @@ struct DeviceListView: View {
         }
         .padding(.horizontal, 24)
         .padding(.top, 12)
+    }
+
+    @ViewBuilder
+    private var tailscalePromptPill: some View {
+        if case let .needsLogin(url) = tailscale.state, !dismissedTailscalePrompt {
+            HStack(spacing: 10) {
+                Image(systemName: "network")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.orange)
+                Text("Tailscale")
+                    .font(.subheadline.weight(.medium))
+                Button("Sign in") {
+                    openURL(url)
+                }
+                .buttonStyle(.glassProminent)
+                .controlSize(.small)
+                Button("Dismiss", systemImage: "xmark") {
+                    dismissedTailscalePrompt = true
+                }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.plain)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 24, height: 24)
+                .contentShape(.circle)
+            }
+            .padding(.leading, 16)
+            .padding(.trailing, 10)
+            .padding(.vertical, 8)
+            .fixedSize()
+            .glassEffect(.regular.interactive(), in: .capsule)
+            .shadow(color: .black.opacity(0.28), radius: 20, y: 10)
+            .padding(.bottom, 24)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if showTailscaleConnectedToast {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.green)
+                Text("Tailscale")
+                    .font(.subheadline.weight(.medium))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .fixedSize()
+            .glassEffect(.regular, in: .capsule)
+            .shadow(color: .black.opacity(0.25), radius: 18, y: 8)
+            .padding(.bottom, 24)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
     }
 }
 

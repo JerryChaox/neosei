@@ -99,7 +99,11 @@ public final class EmbeddedTailscale {
     private init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         stateDir = appSupport.appending(path: "Neosei/tsnet", directoryHint: .isDirectory)
-        isEnabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
+        if UserDefaults.standard.object(forKey: Self.enabledKey) == nil {
+            isEnabled = true
+        } else {
+            isEnabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
+        }
     }
 
     public func start(hostname: String, hostMode: Bool) {
