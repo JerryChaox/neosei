@@ -4,9 +4,12 @@ import Foundation
 /// Verifies whether an incoming Tailscale peer belongs to the exact same Tailscale user account
 /// as this Mac (Tier 3 zero-code auto-trust). Non-Tailscale LAN IPs return false immediately in 0ms.
 enum TailscaleTrust {
-    private static let lock = NSLock()
-    private static var cachedSelfUserID: Int64?
-    private static var cachedAt: Date = .distantPast
+    private final class Cache: @unchecked Sendable {
+        let lock = NSLock()
+        var selfUserID: Int64?
+        var cachedAt: Date = .distantPast
+    }
+    private static let cache = Cache()
     private static let cacheTTL: TimeInterval = 300
 
     /// Returns true if `ip` is in Tailscale's CGNAT IPv4 (100.64.0.0/10) or ULA IPv6 (fd7a:115c:a1e0::/48) range.
@@ -44,8 +47,8 @@ enum TailscaleTrust {
     }
 
     private static func resolveSelfUserID(binary: String) -> Int64? {
-        let cached: Int64? = lock.withLock {
-            Date().timeIntervalSince(cachedAt) < cacheTTL ? cachedSelfUserID : nil
+        let cached: Int64? = cache.lock.withLock {
+            Date().timeIntervalSince(cache.cachedAt) < cacheTTL ? cache.selfUserID : nil
         }
         if let cached { return cached }
 
@@ -56,9 +59,9 @@ enum TailscaleTrust {
               uid > 0 else {
             return nil
         }
-        lock.withLock {
-            cachedSelfUserID = uid
-            cachedAt = Date()
+        cache.lock.withLock {
+            cache.selfUserID = uid
+            cache.cachedAt = Date()
         }
         return uid
     }
