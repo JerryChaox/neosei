@@ -8,7 +8,7 @@ import TransportKit
 import VideoToolbox
 
 /// Captures one virtual display with ScreenCaptureKit and streams it as HEVC plus system audio, using the locked
-/// wire formats: a `.config` packet before every keyframe, then raw HVCC frames; audio as 48 kHz stereo Int16 LE PCM.
+/// wire formats: a `.config` packet before every keyframe, then raw HVCC frames; audio as 48 kHz stereo AAC-LC.
 final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     struct Stats { var frames = 0; var bytes = 0 }
 
@@ -22,6 +22,8 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private let audioQueue = DispatchQueue(label: "com.neosei.host.audio", qos: .userInteractive)
     /// Consecutive near-silent audio frames, confined to `audioQueue`.
     private var silentFrames = 0
+    /// Confined to `audioQueue`; nil falls back to the legacy raw PCM wire format.
+    private let aacEncoder = AACEncoder()
     private static let silencePeak = 12
     private static let silenceHoldFrames = 12_000 // 250 ms at 48 kHz
 
@@ -107,6 +109,7 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
         try? await stream?.stopCapture()
         VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: .invalid)
+        audioQueue.async { [aacEncoder] in aacEncoder?.reset() }
     }
 
     func requestKeyframe() {
@@ -224,11 +227,20 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     private func handleAudio(_ sampleBuffer: CMSampleBuffer) {
         guard !lock.withLock({ stopped }), let (pcm, frames, peak) = Self.interleavedStereoInt16(sampleBuffer) else { return }
-        // Skip sustained silence entirely; the first audible buffer is sent as-is, so resumption clips nothing.
+        // Skip sustained silence entirely; the first audible buffer goes out whole, so resumption clips nothing.
         silentFrames = peak < Self.silencePeak ? silentFrames + frames : 0
-        guard silentFrames <= Self.silenceHoldFrames else { return }
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        sender.sendFrame(payload: pcm, kind: .audio, flags: [], timestampUs: UInt64(max(0, CMTimeGetSeconds(pts)) * 1_000_000))
+        guard silentFrames <= Self.silenceHoldFrames else {
+            aacEncoder?.discardPending()
+            return
+        }
+        let timestampUs = UInt64(max(0, CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))) * 1_000_000)
+        guard let aacEncoder else {
+            sender.sendFrame(payload: pcm, kind: .audio, flags: [], timestampUs: timestampUs)
+            return
+        }
+        for packet in aacEncoder.encode(interleavedPCM: pcm, timestampUs: timestampUs) {
+            sender.sendFrame(payload: packet.data, kind: .audio, flags: [.audioAAC], timestampUs: packet.timestampUs)
+        }
     }
 
     /// Converts SCK's 48 kHz PCM (Float32 or Int16, interleaved or planar) to the wire's interleaved stereo Int16 LE,
