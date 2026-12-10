@@ -265,14 +265,17 @@ public final class MediaStreamServer: MediaFrameSink, @unchecked Sendable {
     private var frameSeq: UInt32 = 0
     private var inFlightNonKeyframes = 0
     private var onClientConnected: (@Sendable () -> Void)?
+    private var onFrameDropped: (@Sendable () -> Void)?
 
     public init() {}
 
     public func start(
         port: UInt16 = NeoseiProtocol.defaultMediaPort,
-        onClientConnected: (@Sendable () -> Void)? = nil
+        onClientConnected: (@Sendable () -> Void)? = nil,
+        onFrameDropped: (@Sendable () -> Void)? = nil
     ) throws {
         self.onClientConnected = onClientConnected
+        self.onFrameDropped = onFrameDropped
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         params.serviceClass = .interactiveVideo
@@ -310,7 +313,8 @@ public final class MediaStreamServer: MediaFrameSink, @unchecked Sendable {
             guard let self, let conn = self.activeConnection else { return }
             let isCritical = flags.contains(.config) || flags.contains(.keyframe)
             // Drop stale inter-frames if network backs up so latency never accumulates.
-            if !isCritical && self.inFlightNonKeyframes >= 2 {
+            if !isCritical && kind == .video && self.inFlightNonKeyframes >= 2 {
+                self.onFrameDropped?()
                 return
             }
             self.frameSeq &+= 1

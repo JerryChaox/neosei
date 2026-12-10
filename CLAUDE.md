@@ -40,6 +40,8 @@ neosei/
    - **Wire Video Format (LOCKED)**:
      - Before every keyframe, Host sends a `kind: .video, flags: [.config]` packet containing `HEVCParameterSetCodec.encode([vps, sps, pps])`.
      - Video frames (`kind: .video`, with `.keyframe` on sync frames) contain raw **HVCC 4-byte big-endian length-prefixed NALUs** copied directly from VideoToolbox `CMBlockBuffer`, so Client feeds them straight into `CMVideoFormatDescriptionCreateFromHEVCParameterSets` + `AVSampleBufferDisplayLayer` with zero Annex-B conversion.
+   - **Wire Audio Format (LOCKED — M2)**:
+     - `kind: .audio`, `flags: []`: raw **48000 Hz, 2-channel interleaved signed 16-bit little-endian PCM** (`Int16`, 4 bytes per stereo frame), captured via `ScreenCaptureKit` audio output (`capturesAudio = true`) and played via `AVAudioEngine` + `AVAudioPlayerNode`. Keep jitter buffer <= 60ms.
 
 ## UI Design Rules (STRICT — Apple Liquid Glass, Zero AI Slop)
 
@@ -64,8 +66,9 @@ Every view in `MacHost` and `AppleClient` MUST follow these rules:
    - Subtle ambient backdrop derived from the active preview (ultra-low opacity blur, Apple-grade restraint).
    - One floating circular Liquid Glass `+` button top-right. Context menu for Refresh / Remove.
    - Tapping the preview card transitions seamlessly into full-screen edge-to-edge `StreamView`.
-5. **Mac Menu Bar (`MacHost`)**:
-   - Compact glass popover: status dot + connected client name + 2 permission rows (`Screen Recording`, `Accessibility` with an `Allow` button only if missing) + Hosting toggle + Quit.
+5. **Mac Menu Bar & Permissions Onboarding (`MacHost`)**:
+   - Compact glass popover: status dot + connected client name + Hosting toggle + live FPS/Mbps + 2 permission rows (`Screen`, `Control` with `Allow` button only if missing) + Quit.
+   - **Onboarding Checklist Window**: Auto-opens on launch ONLY when Screen Recording or Accessibility is missing. Compact Liquid Glass checklist with clickable `Allow` buttons (calling system API + opening exact `x-apple.systempreferences` Privacy pane), live 1s polling that animates rows to green checkmarks, a `Relaunch` button if Screen Recording was just granted, and auto-dismiss when all granted. Zero filler paragraphs.
 
 ## Hardware Test Rig
 - **Host test machine**: `macmini` (`ssh://macmini`, Apple M6, macOS 27.0, Tailscale Direct `100.75.204.89`).
