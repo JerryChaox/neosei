@@ -91,7 +91,15 @@ public struct DeviceIdentity: Sendable {
         return diff == 0
     }
 
-    // MARK: - Keychain Helpers
+    // MARK: - Keychain / Local 0600 Storage Helpers (Zero Login-Keychain Password Prompts on macOS)
+
+    private static func localKeyURL(service: String, account: String) -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appending(path: "Neosei", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        let safe = "\(service).\(account)".map { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" ? $0 : "_" }
+        return base.appending(path: String(safe) + ".key")
+    }
 
     private static func loadKeychainData(service: String, account: String, synchronizable: Bool) -> Data? {
         var query: [CFString: Any] = [
@@ -101,13 +109,24 @@ public struct DeviceIdentity: Sendable {
             kSecReturnData: true,
             kSecMatchLimit: kSecMatchLimitOne
         ]
+        #if os(macOS)
+        // Always use the modern Data Protection Keychain on macOS so legacy Login Keychain NEVER pops password prompts.
+        query[kSecUseDataProtectionKeychain] = kCFBooleanTrue!
+        #endif
         if synchronizable {
             query[kSecAttrSynchronizable] = kSecAttrSynchronizableAny
         }
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else { return nil }
-        return data
+        if status == errSecSuccess, let data = result as? Data {
+            return data
+        }
+        #if os(macOS)
+        if !synchronizable, let data = try? Data(contentsOf: localKeyURL(service: service, account: account)), !data.isEmpty {
+            return data
+        }
+        #endif
+        return nil
     }
 
     private static func saveKeychainData(_ data: Data, service: String, account: String, synchronizable: Bool) {
@@ -116,6 +135,9 @@ public struct DeviceIdentity: Sendable {
             kSecAttrService: service,
             kSecAttrAccount: account
         ]
+        #if os(macOS)
+        base[kSecUseDataProtectionKeychain] = kCFBooleanTrue!
+        #endif
         if synchronizable {
             base[kSecAttrSynchronizable] = kCFBooleanTrue!
         }
@@ -123,7 +145,14 @@ public struct DeviceIdentity: Sendable {
         var add = base
         add[kSecValueData] = data
         add[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
-        SecItemAdd(add as CFDictionary, nil)
+        let status = SecItemAdd(add as CFDictionary, nil)
+        #if os(macOS)
+        if status != errSecSuccess && !synchronizable {
+            let url = localKeyURL(service: service, account: account)
+            try? data.write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
+        #endif
     }
 }
 
