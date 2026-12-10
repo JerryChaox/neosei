@@ -70,7 +70,12 @@ final class HostServer {
                         DispatchQueue.main.async { MainActor.assumeIsolated { self?.pipeline?.notifyCongestion() } }
                     }
                 )
-                try server.start(port: NeoseiProtocol.defaultControlPort, serviceName: hostName, hostID: trust.identity.deviceID) { [weak self] session in
+                try server.start(
+                    port: NeoseiProtocol.defaultControlPort,
+                    serviceName: hostName,
+                    hostID: trust.identity.deviceID,
+                    lanIPv4: Self.primaryLANIPv4()
+                ) { [weak self] session in
                     DispatchQueue.main.async { MainActor.assumeIsolated { self?.accept(session) } }
                 }
             } catch {
@@ -91,6 +96,34 @@ final class HostServer {
             server = nil
         }
         isHosting = on
+    }
+
+    /// Returns this Mac's primary physical Wi-Fi/Ethernet IPv4 (e.g. `en0` = `192.168.5.19`),
+    /// explicitly skipping VPN `utun*`, VM `bridge*`, loopback, and Tailscale CGNAT interfaces.
+    private static func primaryLANIPv4() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+        var candidates: [(iface: String, ip: String)] = []
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0 && (flags & IFF_LOOPBACK) == 0
+            if isUp, let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
+                let name = String(cString: current.pointee.ifa_name)
+                if name.hasPrefix("en") {
+                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let ip = String(cString: host)
+                        if !ip.hasPrefix("169.254.") && !EmbeddedTailscale.isTailscaleAddress(ip) {
+                            candidates.append((name, ip))
+                        }
+                    }
+                }
+            }
+            ptr = current.pointee.ifa_next
+        }
+        return candidates.sorted { $0.iface < $1.iface }.first?.ip
     }
 
     // MARK: - Session

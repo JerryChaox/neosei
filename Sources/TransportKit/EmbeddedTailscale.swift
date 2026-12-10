@@ -62,6 +62,8 @@ public final class EmbeddedTailscale {
     }
 
     @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var startingSince: Date?
+    @ObservationIgnored private var kickedLoginForCurrentStart = false
     @ObservationIgnored private let stateDir: URL
     @ObservationIgnored private static let enabledKey = "neosei.embeddedTailscale.enabled"
 
@@ -125,6 +127,8 @@ public final class EmbeddedTailscale {
         let sanitized = Self.sanitizeHostname(hostname)
         isEnabled = true
         state = .starting
+        startingSince = Date()
+        kickedLoginForCurrentStart = false
         let dirPath = stateDir.path
         dirPath.withCString { dirPtr in
             sanitized.withCString { hostPtr in
@@ -137,6 +141,37 @@ public final class EmbeddedTailscale {
                 )
             }
         }
+        startPolling()
+    }
+
+    public func requestLogin() {
+        Task.detached { neosei_ts_login() }
+        Task { await refreshNow() }
+    }
+
+    public func restart(hostname: String, hostMode: Bool) {
+        pollTask?.cancel()
+        pollTask = nil
+        state = .starting
+        startingSince = Date()
+        kickedLoginForCurrentStart = false
+        let sanitized = Self.sanitizeHostname(hostname)
+        let dirPath = stateDir.path
+        Task.detached {
+            neosei_ts_stop()
+            dirPath.withCString { dirPtr in
+                sanitized.withCString { hostPtr in
+                    _ = neosei_ts_start(
+                        UnsafeMutablePointer(mutating: dirPtr),
+                        UnsafeMutablePointer(mutating: hostPtr),
+                        hostMode ? 1 : 0,
+                        NeoseiProtocol.defaultControlPort,
+                        NeoseiProtocol.defaultMediaPort
+                    )
+                }
+            }
+        }
+        isEnabled = true
         startPolling()
     }
 
@@ -202,19 +237,36 @@ public final class EmbeddedTailscale {
 
         switch raw.state {
         case "Running":
+            startingSince = nil
             state = .running(ip: raw.selfIP ?? "", loginName: raw.loginName ?? "")
         case "NeedsLogin":
             if let urlStr = raw.authURL, let url = URL(string: urlStr) {
+                startingSince = nil
                 state = .needsLogin(url)
             } else {
-                state = .starting
+                handleStalledStart(rawError: raw.error)
             }
         case "Starting":
-            state = .starting
+            handleStalledStart(rawError: raw.error)
         case "Error":
+            startingSince = nil
             state = .error(raw.error ?? "Tailscale error")
         default:
+            startingSince = nil
             state = .stopped
+        }
+    }
+
+    private func handleStalledStart(rawError: String?) {
+        let elapsed = startingSince.map { Date().timeIntervalSince($0) } ?? 0
+        if elapsed > 4, !kickedLoginForCurrentStart {
+            kickedLoginForCurrentStart = true
+            Task.detached { neosei_ts_login() }
+        }
+        if elapsed > 18 {
+            state = .error(rawError?.isEmpty == false ? rawError! : "Unable to reach Tailscale")
+        } else {
+            state = .starting
         }
     }
 

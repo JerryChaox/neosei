@@ -68,6 +68,38 @@ public final class BonjourHostBrowser: @unchecked Sendable {
     }
 }
 
+/// Watches OS network path / VPN / Wi-Fi transitions so clients can re-browse Bonjour & re-probe LAN/Tailscale.
+public final class NetworkPathWatcher: @unchecked Sendable {
+    private var monitor: NWPathMonitor?
+    private let queue = DispatchQueue(label: "com.neosei.netpath")
+    private var lastSignature: String?
+
+    public init() {}
+
+    public func start(onChange: @escaping @Sendable () -> Void) {
+        stop()
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let ifaces = path.availableInterfaces.map { "\($0.name):\($0.type)" }.sorted().joined(separator: ",")
+            let sig = "\(path.status)|\(path.isExpensive)|\(ifaces)"
+            guard let self else { return }
+            let previous = self.lastSignature
+            self.lastSignature = sig
+            if previous != nil && previous != sig {
+                onChange()
+            }
+        }
+        monitor.start(queue: queue)
+        self.monitor = monitor
+    }
+
+    public func stop() {
+        monitor?.cancel()
+        monitor = nil
+        lastSignature = nil
+    }
+}
+
 // MARK: - Bidirectional Length-Prefixed Control Connection
 
 public final class ControlSession: @unchecked Sendable {
@@ -229,6 +261,7 @@ public final class ControlServer: @unchecked Sendable {
         port: UInt16 = NeoseiProtocol.defaultControlPort,
         serviceName: String? = nil,
         hostID: String? = nil,
+        lanIPv4: String? = nil,
         onReady: (@Sendable (UInt16) -> Void)? = nil,
         onAccept: @escaping @Sendable (ControlSession) -> Void
     ) throws {
@@ -244,6 +277,9 @@ public final class ControlServer: @unchecked Sendable {
             var txt = NWTXTRecord()
             if let hostID, !hostID.isEmpty {
                 txt["id"] = hostID
+            }
+            if let lanIPv4, !lanIPv4.isEmpty {
+                txt["ip4"] = lanIPv4
             }
             listener.service = NWListener.Service(name: serviceName, type: NeoseiProtocol.bonjourServiceType, txtRecord: txt)
         }

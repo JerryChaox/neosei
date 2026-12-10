@@ -23,6 +23,7 @@ struct MacEntry: Identifiable, Hashable {
 private struct BonjourMac: Hashable {
     let name: String
     let hostID: String?
+    let lanIPv4: String?
     let endpoint: NWEndpoint
 }
 
@@ -37,12 +38,16 @@ private struct SavedMac: Codable, Identifiable {
 @Observable
 final class MacDirectory {
     private(set) var discovered: [MacEntry] = []
+    /// Incremented whenever the OS network path / VPN state changes, so views re-probe all Macs.
+    private(set) var networkGeneration = 0
     private var bonjourMacs: [BonjourMac] = []
     private var saved: [SavedMac]
     private var hostIDByAddress: [String: String]
     private var hostNameByID: [String: String]
 
     @ObservationIgnored private let browser = BonjourHostBrowser()
+    @ObservationIgnored private let pathWatcher = NetworkPathWatcher()
+    @ObservationIgnored private var pathDebounceTask: Task<Void, Never>?
     @ObservationIgnored private static let defaultsKey = "savedMacs"
     @ObservationIgnored private static let hostIDMapKey = "neosei.hostIDByAddress"
     @ObservationIgnored private static let hostNameMapKey = "neosei.hostNameByID"
@@ -64,21 +69,49 @@ final class MacDirectory {
     }
 
     func startBrowsing() {
+        startBonjour()
+        pathWatcher.start { [weak self] in
+            Task { @MainActor in self?.handleNetworkPathChanged() }
+        }
+    }
+
+    func restartBrowsing() {
+        browser.stop()
+        startBonjour()
+    }
+
+    func stopBrowsing() {
+        pathDebounceTask?.cancel()
+        pathDebounceTask = nil
+        pathWatcher.stop()
+        browser.stop()
+    }
+
+    private func startBonjour() {
         browser.start { [weak self] results in
             let parsed: [BonjourMac] = results.compactMap { result in
                 guard case let .service(name, _, _, _) = result.endpoint else { return nil }
                 var hostID: String?
-                if case let .bonjour(txt) = result.metadata, let id = txt["id"], !id.isEmpty {
-                    hostID = id
+                var lanIPv4: String?
+                if case let .bonjour(txt) = result.metadata {
+                    if let id = txt["id"], !id.isEmpty { hostID = id }
+                    if let ip4 = txt["ip4"], !ip4.isEmpty { lanIPv4 = ip4 }
                 }
-                return BonjourMac(name: name, hostID: hostID, endpoint: result.endpoint)
+                return BonjourMac(name: name, hostID: hostID, lanIPv4: lanIPv4, endpoint: result.endpoint)
             }
             Task { @MainActor in self?.updateDiscovered(parsed) }
         }
     }
 
-    func stopBrowsing() {
-        browser.stop()
+    private func handleNetworkPathChanged() {
+        pathDebounceTask?.cancel()
+        pathDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard let self, !Task.isCancelled else { return }
+            self.restartBrowsing()
+            self.networkGeneration &+= 1
+            await EmbeddedTailscale.shared.refreshNow()
+        }
     }
 
     func add(name: String, host: String) {
@@ -159,8 +192,19 @@ final class MacDirectory {
             }
         }
 
-        // 1. LAN (Bonjour) — highest priority
+        // 1. LAN (Bonjour) — highest priority: direct physical IPv4 first (immune to VM bridges & IPv6 VPN TUN),
+        // then Bonjour NWEndpoint for Apple AWDL peer-to-peer Wi-Fi fallback.
         for mac in bonjourMacs {
+            if let lanIPv4 = mac.lanIPv4 {
+                merge(
+                    hostID: mac.hostID,
+                    name: mac.name,
+                    candidate: MacRouteCandidate(
+                        route: .lan,
+                        target: .address(host: lanIPv4, port: NeoseiProtocol.defaultControlPort)
+                    )
+                )
+            }
             merge(
                 hostID: mac.hostID,
                 name: mac.name,
@@ -168,12 +212,22 @@ final class MacDirectory {
             )
         }
 
-        // 2. Built-in Tailscale (`neosei-*` peers first, then other online macOS peers)
+        // 2. Built-in Tailscale: always include `neosei-*` hosts; only include generic macOS Tailscale peers
+        // once a silent probe confirmed they actually run Neosei (prevents Rex / Clash / non-Neosei ghost cards).
         let tailscale = EmbeddedTailscale.shared
         if tailscale.isRunning {
-            for peer in tailscale.neoseiMacPeers + tailscale.onlineMacPeers {
+            for peer in tailscale.neoseiMacPeers {
                 let ip = peer.ip
                 let knownID = hostIDByAddress[ip.lowercased()]
+                merge(
+                    hostID: knownID,
+                    name: peer.displayName,
+                    candidate: MacRouteCandidate(route: .tailscale, target: .address(host: ip, port: NeoseiProtocol.defaultControlPort))
+                )
+            }
+            for peer in tailscale.onlineMacPeers where !peer.isNeoseiHost {
+                let ip = peer.ip
+                guard let knownID = hostIDByAddress[ip.lowercased()] else { continue }
                 merge(
                     hostID: knownID,
                     name: peer.displayName,
@@ -301,9 +355,41 @@ final class MacDirectory {
         }
     }
 
+    /// Generic online macOS Tailscale peers (not `neosei-*` and not yet confirmed) to probe silently in the
+    /// background; only peers that respond with a Neosei handshake (and aren't self) ever enter `allEntries`.
+    var unverifiedTailnetPeers: [MacEntry] {
+        let tailscale = EmbeddedTailscale.shared
+        guard tailscale.isRunning else { return [] }
+        let savedHosts = Set(saved.map { $0.host.lowercased() })
+        return tailscale.onlineMacPeers.compactMap { peer in
+            guard !peer.isNeoseiHost else { return nil }
+            let ipKey = peer.ip.lowercased()
+            guard hostIDByAddress[ipKey] == nil, !savedHosts.contains(ipKey) else { return nil }
+            let lowerName = peer.hostName.lowercased()
+            // Skip known non-host helper tsnet nodes (Clash / Rex).
+            if lowerName.hasSuffix("-clash") || lowerName.hasSuffix("-rex") || lowerName.contains("clash-") {
+                return nil
+            }
+            return MacEntry(
+                id: "probe:\(peer.ip)",
+                hostID: nil,
+                name: peer.displayName,
+                route: .tailscale,
+                candidates: [MacRouteCandidate(route: .tailscale, target: .address(host: peer.ip, port: NeoseiProtocol.defaultControlPort))]
+            )
+        }
+    }
+
     var onlineTailnetMacCount: Int {
         let tailscale = EmbeddedTailscale.shared
-        return Set((tailscale.neoseiMacPeers + tailscale.onlineMacPeers).map(\.id)).count
+        let neoseiIDs = tailscale.neoseiMacPeers.map(\.id)
+        let confirmedIDs = tailscale.onlineMacPeers.filter {
+            if let id = hostIDByAddress[$0.ip.lowercased()] {
+                return id != ClientAuth.localHostID
+            }
+            return false
+        }.map(\.id)
+        return Set(neoseiIDs + confirmedIDs).count
     }
 
     private func persist() {
@@ -358,13 +444,35 @@ struct DeviceListView: View {
                 }
                 directory.startBrowsing()
                 previews.refresh(macs)
+                previews.refresh(directory.unverifiedTailnetPeers)
                 if case .needsLogin = tailscale.state { sawNeedsLogin = true }
             }
             .onDisappear(perform: directory.stopBrowsing)
             .onChange(of: macs.map(\.id)) { previews.refresh(macs) }
+            .onChange(of: directory.unverifiedTailnetPeers.map(\.id)) {
+                previews.refresh(directory.unverifiedTailnetPeers)
+            }
+            .onChange(of: directory.networkGeneration) {
+                previews.refresh(macs)
+                previews.refresh(directory.unverifiedTailnetPeers)
+            }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
+                    directory.restartBrowsing()
+                    previews.refresh(macs)
+                    previews.refresh(directory.unverifiedTailnetPeers)
                     Task { await tailscale.refreshNow() }
+                }
+            }
+            .task {
+                // Self-healing probe: gently re-check offline Macs so recovering from VPN/Wi-Fi switches is automatic.
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(10))
+                    guard !Task.isCancelled else { break }
+                    let offline = macs.filter { !previews.isOnline($0) }
+                    if !offline.isEmpty {
+                        previews.refresh(offline)
+                    }
                 }
             }
             .onChange(of: tailscale.state) { _, newState in
@@ -421,6 +529,11 @@ struct DeviceListView: View {
         }
         .contentMargins(.horizontal, 20, for: .scrollContent)
         .scrollIndicators(.hidden)
+        .refreshable {
+            directory.restartBrowsing()
+            previews.refresh(macs)
+            await tailscale.refreshNow()
+        }
     }
 
     private var gallery: some View {
@@ -438,6 +551,11 @@ struct DeviceListView: View {
         }
         .contentMargins(.horizontal, 32, for: .scrollContent)
         .scrollIndicators(.hidden)
+        .refreshable {
+            directory.restartBrowsing()
+            previews.refresh(macs)
+            await tailscale.refreshNow()
+        }
     }
 
     private func card(_ mac: MacEntry) -> some View {
@@ -571,8 +689,22 @@ private struct PreviewCard: View {
 
     var body: some View {
         Button(action: action) {
-            screen
+            Color(white: 0.1)
+                .frame(maxWidth: .infinity)
                 .aspectRatio(16 / 10, contentMode: .fit)
+                .overlay {
+                    if let image {
+                        Image(platformImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .opacity(isOnline ? 1 : 0.55)
+                            .saturation(isOnline ? 1 : 0.6)
+                    } else {
+                        Image(systemName: deviceSymbol)
+                            .font(.system(size: 44, weight: .light))
+                            .foregroundStyle(.white.opacity(0.25))
+                    }
+                }
                 .overlay {
                     if needsPairing {
                         trustScrim
@@ -603,25 +735,6 @@ private struct PreviewCard: View {
             .fixedSize()
             .glassEffect(.regular.interactive(), in: .capsule)
             .shadow(color: .black.opacity(0.25), radius: 14, y: 6)
-        }
-    }
-
-    @ViewBuilder
-    private var screen: some View {
-        if let image {
-            Color.clear.overlay {
-                Image(platformImage: image)
-                    .resizable()
-                    .scaledToFill()
-            }
-            .opacity(isOnline ? 1 : 0.55)
-            .saturation(isOnline ? 1 : 0.6)
-        } else {
-            Color(white: 0.1).overlay {
-                Image(systemName: deviceSymbol)
-                    .font(.system(size: 44, weight: .light))
-                    .foregroundStyle(.white.opacity(0.25))
-            }
         }
     }
 
@@ -805,6 +918,10 @@ private struct TailscaleSheet: View {
                     HStack(spacing: 10) {
                         ProgressView().controlSize(.small)
                         Text("Starting")
+                        Spacer()
+                        Button("Retry") { restartTailscale() }
+                            .buttonStyle(.borderless)
+                            .font(.subheadline)
                     }
                 case let .needsLogin(url):
                     Button("Sign in", systemImage: "person.crop.circle") { openURL(url) }
@@ -825,6 +942,12 @@ private struct TailscaleSheet: View {
                     Label(message, systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
+                    Button("Retry", systemImage: "arrow.clockwise") { restartTailscale() }
+                }
+            }
+            .onAppear {
+                if case .starting = tailscale.state {
+                    tailscale.requestLogin()
                 }
             }
             .formStyle(.grouped)
@@ -856,6 +979,14 @@ private struct TailscaleSheet: View {
                 }
             }
         )
+    }
+
+    private func restartTailscale() {
+        #if os(macOS)
+        tailscale.restart(hostname: Host.current().localizedName ?? "mac", hostMode: true)
+        #else
+        tailscale.restart(hostname: UIDevice.current.name, hostMode: false)
+        #endif
     }
 
     private func copy(_ text: String) {
