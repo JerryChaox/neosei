@@ -1,6 +1,7 @@
 import Darwin
 import ServiceManagement
 import SwiftUI
+import TransportKit
 
 struct HostPopover: View {
     let host: HostServer
@@ -10,6 +11,8 @@ struct HostPopover: View {
     @State private var address = HostAddress.preferred()
     @State private var copied = false
     @State private var codeCopied = false
+    @State private var tailnetIPCopied = false
+    private let tailscale = EmbeddedTailscale.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -50,6 +53,16 @@ struct HostPopover: View {
             permissionRow("Screen", systemImage: "rectangle.dashed", granted: permissions.screen, action: permissions.requestScreen)
             permissionRow("Control", systemImage: "cursorarrow", granted: permissions.accessibility, action: permissions.requestAccessibility)
 
+            Divider()
+
+            Toggle("Tailscale", isOn: Binding(
+                get: { tailscale.isEnabled },
+                set: { $0 ? host.startEmbeddedTailscale() : tailscale.stop() }
+            ))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+            tailscaleStatus
+
             Toggle("Trust Tailscale", isOn: Binding(
                 get: { host.trust.trustSameTailscaleAccount },
                 set: { host.trust.trustSameTailscaleAccount = $0 }
@@ -86,6 +99,63 @@ struct HostPopover: View {
             launchAtLogin = SMAppService.mainApp.status == .enabled
             address = HostAddress.preferred()
         }
+    }
+
+    @ViewBuilder
+    private var tailscaleStatus: some View {
+        switch tailscale.state {
+        case .stopped:
+            EmptyView()
+        case .starting:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("Starting")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        case let .needsLogin(url):
+            HStack(spacing: 6) {
+                statusDot(.orange)
+                Spacer()
+                Button("Sign In") { NSWorkspace.shared.open(url) }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+            }
+        case let .running(ip, login):
+            HStack(spacing: 6) {
+                statusDot(.green)
+                Button {
+                    copy(ip, flag: $tailnetIPCopied)
+                } label: {
+                    Label(ip, systemImage: tailnetIPCopied ? "checkmark" : "doc.on.doc")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .contentTransition(.symbolEffect(.replace))
+                }
+                .buttonStyle(.plain)
+                .help(login)
+                Spacer()
+                Button("Sign Out", systemImage: "rectangle.portrait.and.arrow.right") { tailscale.logout() }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+            }
+        case let .error(message):
+            HStack(spacing: 6) {
+                statusDot(.red)
+                Text(message)
+                    .lineLimit(1)
+                    .help(message)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private func statusDot(_ color: Color) -> some View {
+        Circle()
+            .fill(color)
+            .frame(width: 6, height: 6)
     }
 
     private var pairingRow: some View {

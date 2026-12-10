@@ -40,6 +40,15 @@ final class HostServer {
     /// Display/pipeline reconfiguration awaits across suspension points; chaining keeps hello → resize → resize ordered.
     @ObservationIgnored private var reconfiguration: Task<Void, Never>?
 
+    init() {
+        if EmbeddedTailscale.shared.isEnabled { startEmbeddedTailscale() }
+    }
+
+    /// Runs the built-in tsnet node in host mode, which forwards tailnet traffic to the control and media ports.
+    func startEmbeddedTailscale() {
+        EmbeddedTailscale.shared.start(hostname: hostName, hostMode: true)
+    }
+
     func setHosting(_ on: Bool) {
         guard on != isHosting else { return }
         if on {
@@ -240,14 +249,15 @@ final class HostServer {
             trust.trust(client)
             hostLog.info("Paired client \(clientName, privacy: .public) with code")
             completeAuthentication(pending, clientID: clientID, sharedSecret: sharedSecret)
-        } else if trust.trustSameTailscaleAccount, let remoteHost = source.remoteHostString, TailscaleTrust.isTailscaleIP(remoteHost) {
+        } else if trust.trustSameTailscaleAccount, let remoteHost = source.remoteHostString {
+            let endpoint = source.remoteEndpointString
             let connID = ObjectIdentifier(source)
             Task { [weak self] in
-                let sameAccount = await TailscaleTrust.isSameAccountPeer(remoteHost)
+                let sameAccount = await Self.isSameTailscaleAccount(remoteHost: remoteHost, endpoint: endpoint)
                 guard let self, self.pendingConnections[connID] === pending, !pending.authenticated else { return }
                 if sameAccount {
                     self.trust.trust(client)
-                    hostLog.info("Auto-trusted same-account Tailscale client \(clientName, privacy: .public) (\(remoteHost, privacy: .public))")
+                    hostLog.info("Auto-trusted same-account Tailscale client \(clientName, privacy: .public) (\(endpoint ?? remoteHost, privacy: .public))")
                     self.completeAuthentication(pending, clientID: clientID, sharedSecret: sharedSecret)
                 } else {
                     self.reject(pending, reason: "pairing_required")
@@ -256,6 +266,15 @@ final class HostServer {
         } else {
             reject(pending, reason: "pairing_required")
         }
+    }
+
+    /// Same Tailscale user, seen either through the system Tailscale (a tailnet source IP) or through the embedded
+    /// tsnet node, whose forwarded connections arrive from loopback and are vouched for by the node itself.
+    private nonisolated static func isSameTailscaleAccount(remoteHost: String, endpoint: String?) async -> Bool {
+        if let endpoint, await Task.detached(operation: { EmbeddedTailscale.isTrustedLocalEndpoint(endpoint) }).value {
+            return true
+        }
+        return await TailscaleTrust.isSameAccountPeer(remoteHost)
     }
 
     private func completeAuthentication(_ pending: PendingConnection, clientID: String, sharedSecret: SharedSecret) {
