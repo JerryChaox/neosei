@@ -627,6 +627,7 @@ struct DeviceListView: View {
             route: previews.activeRoute[mac.id] ?? mac.route,
             isOnline: previews.isOnline(mac),
             needsPairing: previews.needsPairing[mac.id] == true,
+            activeClientName: previews.activeClients[mac.id],
             image: previews.image(for: mac)
         ) {
             onConnect(mac)
@@ -784,6 +785,7 @@ private struct PreviewCard: View {
     let route: ConnectionRoute
     let isOnline: Bool
     let needsPairing: Bool
+    let activeClientName: String?
     let image: PlatformImage?
     let action: () -> Void
 
@@ -813,6 +815,23 @@ private struct PreviewCard: View {
                     }
                 }
                 .clipShape(Self.screenShape)
+                .overlay(alignment: .topTrailing) {
+                    if let activeClientName, !needsPairing, isOnline {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(.orange)
+                                .frame(width: 7, height: 7)
+                            Text(activeClientName)
+                                .lineLimit(1)
+                        }
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .fixedSize()
+                        .glassEffect(.regular, in: .capsule)
+                        .padding(12)
+                    }
+                }
                 .overlay(alignment: .bottomLeading) { caption.padding(12) }
                 .padding(6)
                 .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 34, style: .continuous))

@@ -256,7 +256,7 @@ final class HostServer {
             return
         }
         switch message {
-        case let .hello(version, clientName, spec, mediaPort):
+        case let .hello(version, clientName, spec, mediaPort, _):
             guard version == NeoseiProtocol.version, let clientHost = source.remoteHostString else {
                 source.send(.bye(reason: "Unsupported protocol"))
                 endSession()
@@ -283,8 +283,8 @@ final class HostServer {
         case .bye:
             endSession()
         case .requestPreview:
-            servePreview(maxWidth: Self.previewDefaultWidth, to: source, closeAfter: false)
-        case .welcome, .pong, .previewFrame, .authChallenge, .authResponse, .authResult:
+            servePreview(maxWidth: Self.previewDefaultWidth, requesterClientID: activeClientID, to: source, closeAfter: false)
+        case .welcome, .pong, .previewFrame, .sessionBusy, .authChallenge, .authResponse, .authResult:
             break
         }
     }
@@ -305,9 +305,15 @@ final class HostServer {
             return
         }
         switch message {
-        case .hello:
+        case let .hello(_, clientName, _, _, forceTakeOver):
+            if session != nil, let currentID = activeClientID, currentID != pending.clientID, forceTakeOver != true {
+                hostLog.info("Session busy with \(self.connectedClientName ?? "another device", privacy: .public); asking \(clientName, privacy: .public) before takeover")
+                source.send(.sessionBusy(hostName: hostName, activeClientName: connectedClientName ?? "Another device"))
+                return
+            }
             pendingConnections[id] = nil
-            endSession()
+            let displacedBy = (session != nil && activeClientID != pending.clientID) ? clientName : nil
+            endSession(displacedBy: displacedBy)
             // Set before the pipeline exists so no media frame ever leaves unencrypted.
             mediaServer?.setCipher(pending.mediaCipher)
             session = source
@@ -315,7 +321,7 @@ final class HostServer {
             handle(message, from: source)
         case let .requestPreview(maxWidth):
             pendingConnections[id] = nil
-            servePreview(maxWidth: maxWidth, to: source, closeAfter: true)
+            servePreview(maxWidth: maxWidth, requesterClientID: pending.clientID, to: source, closeAfter: true)
         case .requestIDR, .ping:
             break
         default:
@@ -438,13 +444,14 @@ final class HostServer {
         }
     }
 
-    private func endSession() {
+    private func endSession(displacedBy: String? = nil) {
         clipboardTask?.cancel()
         clipboardTask = nil
         displaySleepAssertion = nil
         // Invalidating the display under a live SCStream makes it fail with "no displays to capture".
         let stopping = stopPipeline()
         let oldDisplay = display
+        let oldSession = session
         display = nil
         Task {
             await stopping?.value
@@ -452,10 +459,20 @@ final class HostServer {
         }
         mediaServer?.closeClient()
         input = nil
-        session?.close()
         session = nil
         activeClientID = nil
         connectedClientName = nil
+        if let oldSession {
+            if let displacedBy {
+                oldSession.send(.bye(reason: "Taken over by \(displacedBy)"))
+                Task {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    oldSession.close()
+                }
+            } else {
+                oldSession.close()
+            }
+        }
     }
 
     // MARK: - Clipboard
@@ -483,9 +500,10 @@ final class HostServer {
 
     private static let previewDefaultWidth = 640
 
-    private func servePreview(maxWidth: Int, to source: ControlSession, closeAfter: Bool) {
+    private func servePreview(maxWidth: Int, requesterClientID: String?, to source: ControlSession, closeAfter: Bool) {
         let maxWidth = min(max(maxWidth, 64), 3840)
         let cached = pipeline?.latestPixelBuffer
+        let activeName: String? = (session != nil && activeClientID != requesterClientID) ? connectedClientName : nil
         Task { [hostName] in
             let thumbnail: PreviewCapture.Thumbnail?
             if let cached {
@@ -499,7 +517,13 @@ final class HostServer {
                 }
             }
             if let thumbnail {
-                source.send(.previewFrame(hostName: hostName, width: thumbnail.width, height: thumbnail.height, jpegData: thumbnail.jpeg))
+                source.send(.previewFrame(
+                    hostName: hostName,
+                    width: thumbnail.width,
+                    height: thumbnail.height,
+                    jpegData: thumbnail.jpeg,
+                    activeClientName: activeName
+                ))
             }
             guard closeAfter else { return }
             // close() cancels the connection outright; give the frame time to flush unless the client hangs up first.

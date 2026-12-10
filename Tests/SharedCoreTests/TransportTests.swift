@@ -14,7 +14,7 @@ import TransportKit
                 cont.resume(returning: port)
             }, onAccept: { session in
                 session.start(onMessage: { msg in
-                    if case .hello(_, let name, let spec, let udpPort) = msg {
+                    if case .hello(_, let name, let spec, let udpPort, _) = msg {
                         session.send(.welcome(protocolVersion: 1, hostName: "Echo-\(name)", activeDisplay: spec, mediaUDPPort: udpPort, tailscaleHosts: ["100.64.0.1"]))
                     }
                 }, onClose: { _ in })

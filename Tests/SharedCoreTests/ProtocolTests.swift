@@ -4,10 +4,16 @@ import Foundation
 
 @Test func controlMessageRoundTrip() throws {
     let spec = DisplaySpec(pixelWidth: 1179, pixelHeight: 2556, scale: 3.0, refreshRate: 120, codec: .hevc)
-    let msg = ControlMessage.hello(protocolVersion: 1, clientName: "iPhone", display: spec, mediaUDPPort: 47911)
-    let encoded = try JSONEncoder().encode(msg)
-    let decoded = try JSONDecoder().decode(ControlMessage.self, from: encoded)
-    #expect(decoded == msg)
+    let messages: [ControlMessage] = [
+        .hello(protocolVersion: 1, clientName: "iPhone", display: spec, mediaUDPPort: 47911, forceTakeOver: true),
+        .sessionBusy(hostName: "Mac mini", activeClientName: "Jiawei's iPhone"),
+        .previewFrame(hostName: "Mac mini", width: 960, height: 600, jpegData: Data([1, 2, 3]), activeClientName: "Jiawei's iPhone")
+    ]
+    for msg in messages {
+        let encoded = try JSONEncoder().encode(msg)
+        let decoded = try JSONDecoder().decode(ControlMessage.self, from: encoded)
+        #expect(decoded == msg)
+    }
 }
 
 @Test func mediaPacketFragmentAndReassemble() throws {

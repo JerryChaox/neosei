@@ -25,6 +25,8 @@ final class ClientSession {
         case awaitingApproval(hostName: String)
         /// The host doesn't trust this device yet and wants its 6-digit code.
         case pairingRequired(hostName: String, invalidCode: Bool)
+        /// Another user is actively streaming this Mac; ask before taking over.
+        case sessionBusy(hostName: String, activeClientName: String)
         /// A live stream dropped; retrying with backoff.
         case reconnecting
         case failed(String)
@@ -95,11 +97,30 @@ final class ClientSession {
 
     func connect() {
         switch connectionState {
-        case .idle, .closed, .failed, .pairingRequired, .awaitingApproval: break
+        case .idle, .closed, .failed, .pairingRequired, .awaitingApproval, .sessionBusy: break
         case .connecting, .streaming, .reconnecting: return
         }
         reconnectTask?.cancel()
         startAttempt(.connecting)
+    }
+
+    /// Confirms taking over an occupied Mac session over the already-authenticated control channel.
+    func confirmTakeOver() {
+        guard case .sessionBusy = connectionState else { return }
+        guard control != nil, mediaCipher != nil, let spec = requestedSpec else {
+            connect()
+            return
+        }
+        connectionState = .connecting
+        helloSent = true
+        control?.send(.hello(
+            protocolVersion: NeoseiProtocol.version,
+            clientName: Self.clientName,
+            display: spec,
+            mediaUDPPort: NeoseiProtocol.defaultMediaPort,
+            forceTakeOver: true
+        ))
+        startTelemetry()
     }
 
     /// Reconnects presenting the code shown on the host; the host then remembers this device.
@@ -327,7 +348,7 @@ final class ClientSession {
         probeTask?.cancel()
         probeTask = nil
         switch connectionState {
-        case .closed, .failed, .pairingRequired:
+        case .closed, .failed, .pairingRequired, .sessionBusy:
             return
         case .streaming, .reconnecting:
             teardown()
@@ -415,6 +436,12 @@ final class ClientSession {
             autoReconnect = false
             teardown()
             connectionState = reason.isEmpty ? .closed : .failed(reason)
+        case let .sessionBusy(hostName, activeClientName):
+            autoReconnect = false
+            helloSent = false
+            telemetryTask?.cancel()
+            telemetryTask = nil
+            connectionState = .sessionBusy(hostName: hostName, activeClientName: activeClientName)
         case let .ping(nonce, sentAtUs):
             control?.send(.pong(nonce: nonce, clientSentAtUs: sentAtUs, serverReceivedAtUs: Self.nowUs))
         case .hello, .input, .requestIDR, .requestPreview, .previewFrame, .setCursorVisible, .authChallenge, .authResponse, .authResult:

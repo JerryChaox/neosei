@@ -117,22 +117,32 @@ struct StreamView: View {
                 .controlSize(.large)
                 .tint(.white)
         case .failed, .closed:
-            HStack(spacing: 16) {
+            HStack(spacing: 12) {
                 Image(systemName: "exclamationmark.triangle")
                     .foregroundStyle(.secondary)
+                if let reason = failureReason, !reason.isEmpty {
+                    Text(reason)
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                }
                 Button("Retry", systemImage: "arrow.clockwise") { session.connect() }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
                 Button("Close", systemImage: "xmark", action: exit)
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
             }
-            .labelStyle(.iconOnly)
             .font(.title3)
-            .padding(.horizontal, 20)
+            .padding(.horizontal, 18)
             .padding(.vertical, 12)
+            .fixedSize()
             .glassEffect(.regular.interactive(), in: .capsule)
-            .help(failureReason ?? "")
         case let .awaitingApproval(hostName):
             PairingCard(hostName: hostName, invalidCode: false, awaitingHostTrust: true, onSubmit: session.submitPairingCode, onCancel: exit)
         case let .pairingRequired(hostName, invalidCode):
             PairingCard(hostName: hostName, invalidCode: invalidCode, awaitingHostTrust: false, onSubmit: session.submitPairingCode, onCancel: exit)
+        case let .sessionBusy(hostName, activeClientName):
+            BusyCard(hostName: hostName, activeClientName: activeClientName, onTakeOver: session.confirmTakeOver, onCancel: exit)
         case .reconnecting:
             HStack(spacing: 10) {
                 ProgressView()
@@ -155,7 +165,7 @@ struct StreamView: View {
 
     private var isPairing: Bool {
         switch session.connectionState {
-        case .pairingRequired, .awaitingApproval: true
+        case .pairingRequired, .awaitingApproval, .sessionBusy: true
         default: false
         }
     }
@@ -190,6 +200,52 @@ struct StreamView: View {
 }
 
 // MARK: - Pairing
+
+/// Confirmation card when another user is actively streaming this Mac; prevents accidental takeover.
+private struct BusyCard: View {
+    let hostName: String
+    let activeClientName: String
+    let onTakeOver: () -> Void
+    let onCancel: () -> Void
+
+    private var deviceSymbol: String {
+        let lower = hostName.lowercased()
+        if lower.contains("macbook") || lower.contains("laptop") { return "laptopcomputer" }
+        if lower.contains("mini") { return "macmini" }
+        if lower.contains("studio") { return "macstudio" }
+        return "desktopcomputer"
+    }
+
+    var body: some View {
+        VStack(spacing: 18) {
+            Label(hostName, systemImage: deviceSymbol)
+                .font(.headline)
+                .lineLimit(1)
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(.orange)
+                    .frame(width: 7, height: 7)
+                Text(activeClientName)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            HStack(spacing: 12) {
+                Button("Cancel", action: onCancel)
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
+                Button("Take Over", action: onTakeOver)
+                    .buttonStyle(.glassProminent)
+                    .buttonBorderShape(.capsule)
+            }
+            .controlSize(.regular)
+        }
+        .padding(26)
+        .frame(width: 300)
+        .glassEffect(.regular, in: .rect(cornerRadius: 28, style: .continuous))
+        .shadow(color: .black.opacity(0.28), radius: 24, y: 12)
+    }
+}
 
 /// Six-digit code entry for a host that doesn't trust this device yet; submits on the sixth digit.
 private struct PairingCard: View {

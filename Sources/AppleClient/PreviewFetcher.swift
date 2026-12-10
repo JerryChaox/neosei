@@ -30,6 +30,8 @@ final class PreviewFetcher {
     private(set) var online: [MacEntry.ID: Bool] = [:]
     private(set) var hostNames: [MacEntry.ID: String] = [:]
     private(set) var activeRoute: [MacEntry.ID: ConnectionRoute] = [:]
+    /// Name of the other client currently streaming this Mac, if any.
+    private(set) var activeClients: [MacEntry.ID: String] = [:]
     /// Reachable, but the host doesn't trust this device yet.
     private(set) var needsPairing: [MacEntry.ID: Bool] = [:]
     /// Entries whose authChallenge hostID matches this exact Mac (hidden to prevent mirror loop).
@@ -78,7 +80,7 @@ final class PreviewFetcher {
                 activeRoute[mac.id] = route
                 if let hostName, !hostName.isEmpty { hostNames[mac.id] = hostName }
                 if let hostID { onResolvedIdentity?(hostID, hostName ?? mac.name, target) }
-            case let .frame(route, target, hostID, hostName, jpegData):
+            case let .frame(route, target, hostID, hostName, jpegData, activeClientName):
                 if let hostID { onResolvedIdentity?(hostID, hostName, target) }
                 guard let image = PlatformImage(data: jpegData) else {
                     online[mac.id] = false
@@ -89,10 +91,12 @@ final class PreviewFetcher {
                 needsPairing[mac.id] = false
                 activeRoute[mac.id] = route
                 hostNames[mac.id] = hostName
+                activeClients[mac.id] = activeClientName
                 let url = cacheURL(for: mac.id)
                 Task.detached(priority: .utility) { try? jpegData.write(to: url, options: .atomic) }
             case .unreachable:
                 online[mac.id] = false
+                activeClients[mac.id] = nil
             }
         }
     }
@@ -102,6 +106,7 @@ final class PreviewFetcher {
         online[id] = nil
         hostNames[id] = nil
         activeRoute[id] = nil
+        activeClients[id] = nil
         needsPairing[id] = nil
         try? FileManager.default.removeItem(at: cacheURL(for: id))
     }
@@ -112,7 +117,7 @@ final class PreviewFetcher {
     }
 
     private enum PreviewResult: Sendable {
-        case frame(route: ConnectionRoute, target: MacTarget, hostID: String?, hostName: String, jpeg: Data)
+        case frame(route: ConnectionRoute, target: MacTarget, hostID: String?, hostName: String, jpeg: Data, activeClientName: String?)
         case pairingRequired(route: ConnectionRoute, target: MacTarget, hostID: String?, hostName: String?)
         case selfHost
         case unreachable
@@ -195,13 +200,14 @@ final class PreviewFetcher {
                             ))
                         case .selfHost:
                             result.resolve(.selfHost)
-                        case let .passthrough(.previewFrame(hostName, _, _, jpeg)):
+                        case let .passthrough(.previewFrame(hostName, _, _, jpeg, activeClientName)):
                             result.resolve(.frame(
                                 route: candidate.route,
                                 target: candidate.target,
                                 hostID: auth.resolvedHostID,
                                 hostName: hostName,
-                                jpeg: jpeg
+                                jpeg: jpeg,
+                                activeClientName: activeClientName
                             ))
                         case .passthrough, .consumed:
                             break
