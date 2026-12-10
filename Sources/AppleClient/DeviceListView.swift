@@ -330,6 +330,7 @@ struct DeviceListView: View {
                     openURL(url)
                 }
                 .buttonStyle(.glassProminent)
+                .buttonBorderShape(.capsule)
                 .controlSize(.small)
                 Button("Dismiss", systemImage: "xmark") {
                     dismissedTailscalePrompt = true
