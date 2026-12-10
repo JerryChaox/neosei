@@ -17,9 +17,16 @@ final class ClientAuth: @unchecked Sendable {
         /// Control channel is now encrypted; use this cipher for the media stream.
         case accepted(mediaCipher: SessionCipher)
         case rejected(hostName: String, invalidCode: Bool)
+        /// Connected to this exact Mac's own host service — abort to prevent infinite mirror loop.
+        case selfHost
     }
 
     static let identity = DeviceIdentity(service: "com.jerrychaox.neosei.client")
+    #if os(macOS)
+    static let localHostID = DeviceIdentity(service: "com.jerrychaox.neosei.host").deviceID
+    #else
+    static let localHostID: String? = nil
+    #endif
 
     private let session: ControlSession
     private let clientName: String
@@ -37,6 +44,10 @@ final class ClientAuth: @unchecked Sendable {
     func handle(_ message: ControlMessage) -> Step {
         switch message {
         case let .authChallenge(hostID, hostName, nonce, hostEphemeral):
+            if let local = Self.localHostID, hostID == local {
+                session.close()
+                return .selfHost
+            }
             respond(hostID: hostID, hostName: hostName, nonce: nonce, hostEphemeral: hostEphemeral)
             return .consumed
         case let .authResult(accepted, reason):

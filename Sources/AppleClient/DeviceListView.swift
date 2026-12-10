@@ -38,7 +38,12 @@ final class MacDirectory {
            let decoded = try? JSONDecoder().decode([SavedMac].self, from: data) {
             saved = decoded
         } else {
+            #if os(macOS)
+            let isMacMini = (Host.current().localizedName ?? "").lowercased().contains("mac mini")
+            saved = isMacMini ? [] : [SavedMac(name: "Mac mini", host: "100.75.204.89")]
+            #else
             saved = [SavedMac(name: "Mac mini", host: "100.75.204.89")]
+            #endif
         }
     }
 
@@ -100,7 +105,7 @@ struct DeviceListView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     #endif
 
-    private var macs: [MacEntry] { directory.allEntries }
+    private var macs: [MacEntry] { directory.allEntries.filter { !previews.isSelf($0) } }
 
     private var focusedMac: MacEntry? {
         macs.first { $0.id == focusedID } ?? macs.first

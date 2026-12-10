@@ -236,6 +236,10 @@ final class ClientSession {
             reconnectTask?.cancel()
             teardown()
             connectionState = .pairingRequired(hostName: hostName, invalidCode: invalidCode)
+        case .selfHost:
+            autoReconnect = false
+            reconnectTask?.cancel()
+            fail("This Mac")
         }
     }
 

@@ -31,6 +31,8 @@ final class PreviewFetcher {
     private(set) var hostNames: [MacEntry.ID: String] = [:]
     /// Reachable, but the host doesn't trust this device yet.
     private(set) var needsPairing: [MacEntry.ID: Bool] = [:]
+    /// Entries whose authChallenge hostID matches this exact Mac (hidden to prevent mirror loop).
+    private(set) var selfHostIDs: Set<MacEntry.ID> = []
 
     @ObservationIgnored private var inFlight: Set<MacEntry.ID> = []
     @ObservationIgnored private let cacheDirectory: URL
@@ -45,6 +47,8 @@ final class PreviewFetcher {
     }
 
     func isOnline(_ mac: MacEntry) -> Bool { online[mac.id] == true }
+
+    func isSelf(_ mac: MacEntry) -> Bool { selfHostIDs.contains(mac.id) }
 
     func image(for mac: MacEntry) -> PlatformImage? { images[mac.id] }
 
@@ -61,6 +65,10 @@ final class PreviewFetcher {
         Task {
             defer { inFlight.remove(mac.id) }
             let result = await Self.requestPreview(from: mac.target)
+            if case .selfHost = result {
+                selfHostIDs.insert(mac.id)
+                return
+            }
             if case .pairingRequired = result {
                 online[mac.id] = true
                 needsPairing[mac.id] = true
@@ -95,6 +103,7 @@ final class PreviewFetcher {
     private enum PreviewResult: Sendable {
         case frame(hostName: String, jpeg: Data)
         case pairingRequired
+        case selfHost
         case unreachable
     }
 
@@ -119,6 +128,8 @@ final class PreviewFetcher {
                         session.send(.requestPreview(maxWidth: maxWidth))
                     case .rejected:
                         result.resolve(.pairingRequired)
+                    case .selfHost:
+                        result.resolve(.selfHost)
                     case let .passthrough(.previewFrame(hostName, _, _, jpeg)):
                         result.resolve(.frame(hostName: hostName, jpeg: jpeg))
                     case .passthrough, .consumed:
