@@ -35,9 +35,11 @@ neosei/
    - `clipboard`: bidirectional UTF-8 text sync.
    - `requestIDR`: client requests immediate keyframe on packet loss / foreground resume.
    - `ping` / `pong`: RTT & clock telemetry.
-2. **Media Channel** (low-latency framed HEVC Annex-B / AVCC NALUs with `MediaPacketHeader`):
-   - `magic` (2B `0x4E53`), `kind` (1B: video=1, audio=2), `flags` (1B: keyframe=1, config=2), `seq` (4B), `timestampUs` (8B), `payloadLen` (4B).
-   - Prefer UDP / QUIC datagrams (with small fragment header if > MTU) to avoid TCP head-of-line blocking; keep TCP framed fallback for debugging.
+2. **Media Channel** (low-latency framed HEVC over `MediaUDPSender` / `MediaUDPReceiver` in `TransportKit`):
+   - `MediaPacketHeader` (24B) handles UDP fragmentation safely under WireGuard/Tailscale MTU (1180B chunks).
+   - **Wire Video Format (LOCKED)**:
+     - Before every keyframe, Host sends a `kind: .video, flags: [.config]` packet containing `HEVCParameterSetCodec.encode([vps, sps, pps])`.
+     - Video frames (`kind: .video`, with `.keyframe` on sync frames) contain raw **HVCC 4-byte big-endian length-prefixed NALUs** copied directly from VideoToolbox `CMBlockBuffer`, so Client feeds them straight into `CMVideoFormatDescriptionCreateFromHEVCParameterSets` + `AVSampleBufferDisplayLayer` with zero Annex-B conversion.
 
 ## UI Design Rules (STRICT — Apple Liquid Glass, Zero AI Slop)
 

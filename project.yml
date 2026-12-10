@@ -16,6 +16,7 @@ settings:
     SWIFT_VERSION: "6.0"
     DEVELOPMENT_TEAM: USU5UKX65A
     CODE_SIGN_STYLE: Automatic
+    GENERATE_INFOPLIST_FILE: YES
 
 targets:
   NeoseiHost:

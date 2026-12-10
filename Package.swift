@@ -42,7 +42,7 @@ let package = Package(
         ),
         .testTarget(
             name: "SharedCoreTests",
-            dependencies: ["SharedCore"],
+            dependencies: ["SharedCore", "TransportKit"],
             path: "Tests/SharedCoreTests"
         )
     ]

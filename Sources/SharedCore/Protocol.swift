@@ -311,6 +311,37 @@ public final class MediaReassembler: @unchecked Sendable {
     }
 }
 
+/// Serializes/deserializes HEVC parameter sets (VPS, SPS, PPS) for `.config` media packets.
+/// Video frame payloads use raw HVCC 4-byte big-endian length-prefixed NALUs directly from VideoToolbox.
+public enum HEVCParameterSetCodec {
+    public static func encode(_ parameterSets: [Data]) -> Data {
+        var out = Data()
+        out.append(UInt8(min(parameterSets.count, 255)))
+        for ps in parameterSets.prefix(255) {
+            out.appendBigEndian(UInt16(ps.count))
+            out.append(ps)
+        }
+        return out
+    }
+
+    public static func decode(_ data: Data) -> [Data]? {
+        guard !data.isEmpty else { return nil }
+        let count = Int(data[data.startIndex])
+        var offset = data.startIndex + 1
+        var sets: [Data] = []
+        sets.reserveCapacity(count)
+        for _ in 0..<count {
+            guard offset + 2 <= data.endIndex else { return nil }
+            let len = (Int(data[offset]) << 8) | Int(data[offset + 1])
+            offset += 2
+            guard offset + len <= data.endIndex else { return nil }
+            sets.append(data.subdata(in: offset..<(offset + len)))
+            offset += len
+        }
+        return sets
+    }
+}
+
 private extension Data {
     mutating func appendBigEndian<T: FixedWidthInteger>(_ value: T) {
         var big = value.bigEndian

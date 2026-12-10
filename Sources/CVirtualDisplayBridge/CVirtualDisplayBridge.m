@@ -137,25 +137,27 @@
     CGVirtualDisplaySettings *settings = [[settingsCls alloc] init];
     settings.hiDPI = hiDPI ? 1 : 0;
 
-    // In HiDPI mode, CGVirtualDisplayMode expects the logical point size when hiDPI=1
-    // (macOS creates a 2x backing store automatically). We include both logical & native modes.
+    // Align pixel dimensions to even numbers so HiDPI 2x scaling never truncates odd widths/heights
+    NSUInteger alignedW = (pixelWidth % 2 == 0) ? pixelWidth : (pixelWidth + 1);
+    NSUInteger alignedH = (pixelHeight % 2 == 0) ? pixelHeight : (pixelHeight + 1);
+
     NSMutableArray<CGVirtualDisplayMode *> *modes = [NSMutableArray array];
-    if (hiDPI && pixelWidth >= 2 && pixelHeight >= 2) {
-        CGVirtualDisplayMode *logicalMode = [[modeCls alloc] initWithWidth:(pixelWidth / 2)
-                                                                    height:(pixelHeight / 2)
+    if (hiDPI && alignedW >= 2 && alignedH >= 2) {
+        CGVirtualDisplayMode *logicalMode = [[modeCls alloc] initWithWidth:(alignedW / 2)
+                                                                    height:(alignedH / 2)
                                                                refreshRate:refreshRate];
         [modes addObject:logicalMode];
     }
-    CGVirtualDisplayMode *nativeMode = [[modeCls alloc] initWithWidth:pixelWidth
-                                                               height:pixelHeight
+    CGVirtualDisplayMode *nativeMode = [[modeCls alloc] initWithWidth:alignedW
+                                                               height:alignedH
                                                           refreshRate:refreshRate];
     [modes addObject:nativeMode];
     settings.modes = modes;
 
     BOOL ok = [self.display applySettings:settings];
     if (ok) {
-        self.pixelWidth = pixelWidth;
-        self.pixelHeight = pixelHeight;
+        self.pixelWidth = alignedW;
+        self.pixelHeight = alignedH;
         self.refreshRate = refreshRate;
         self.hiDPI = hiDPI;
     }
