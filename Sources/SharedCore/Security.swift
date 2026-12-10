@@ -134,6 +134,7 @@ public final class SessionCipher: @unchecked Sendable {
     private let rxKey: SymmetricKey
     private let lock = NSLock()
     private var txCounter: UInt64 = 0
+    private var highestRxCounter: UInt64 = 0
 
     public init(sharedSecret: SharedSecret, salt: Data, isHost: Bool) {
         let hostToClient = sharedSecret.hkdfDerivedSymmetricKey(
@@ -176,7 +177,19 @@ public final class SessionCipher: @unchecked Sendable {
 
     public func open(_ combined: Data) throws -> Data {
         let box = try ChaChaPoly.SealedBox(combined: combined)
-        return try ChaChaPoly.open(box, using: rxKey)
+        let nonceData = Data(box.nonce)
+        guard nonceData.count == 12 else {
+            throw CryptoKitError.authenticationFailure
+        }
+        let counter = nonceData.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt64.self).bigEndian }
+        let plain = try ChaChaPoly.open(box, using: rxKey)
+        let accepted: Bool = lock.withLock {
+            guard counter > highestRxCounter else { return false }
+            highestRxCounter = counter
+            return true
+        }
+        guard accepted else { throw CryptoKitError.authenticationFailure }
+        return plain
     }
 }
 
