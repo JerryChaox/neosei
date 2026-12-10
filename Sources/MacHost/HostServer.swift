@@ -152,6 +152,8 @@ final class HostServer {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
             lastLocalPasteboardChangeCount = NSPasteboard.general.changeCount
+        case let .setCursorVisible(visible):
+            pipeline?.setCursorVisible(visible)
         case .requestIDR:
             pipeline?.requestKeyframe()
         case let .ping(nonce, sentAtUs):

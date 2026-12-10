@@ -89,6 +89,7 @@ public enum ControlMessage: Codable, Sendable, Equatable {
     case displayResize(DisplaySpec)
     case input(InputEvent)
     case clipboard(text: String)
+    case setCursorVisible(Bool)
     case requestIDR
     case ping(nonce: UInt64, sentAtUs: UInt64)
     case pong(nonce: UInt64, clientSentAtUs: UInt64, serverReceivedAtUs: UInt64)

@@ -420,14 +420,17 @@ final class PointerSurfaceView: NSView {
     var hideLocalCursor = true {
         didSet {
             guard hideLocalCursor != oldValue else { return }
-            window?.invalidateCursorRects(for: self)
-            currentCursor.set()
+            syncCursorState()
         }
     }
+    private var mouseInsideView = false
+    private var inLocalEdgeZone = false
+    private var lastSentRemoteCursorVisible: Bool?
     private static let lineScrollPoints = 10.0
+    private static let edgeInset: CGFloat = 6.0
     /// Transparent 1x1 cursor hides the local pointer inside the stream canvas so only the remote Mac's
     /// real cursor (with native I-beam / hand / resize shapes) is visible; AppKit restores the system cursor
-    /// automatically when leaving the canvas or hovering over floating glass controls.
+    /// automatically when leaving the canvas or hovering over floating glass controls / window edges.
     private static let invisibleCursor: NSCursor = {
         let image = NSImage(size: NSSize(width: 1, height: 1))
         return NSCursor(image: image, hotSpot: .zero)
@@ -437,12 +440,45 @@ final class PointerSurfaceView: NSView {
     override var acceptsFirstResponder: Bool { capturesKeyboard }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        addCursorRect(bounds, cursor: currentCursor)
+    private var shouldHideLocalCursor: Bool {
+        hideLocalCursor && mouseInsideView && !inLocalEdgeZone
     }
 
-    private var currentCursor: NSCursor { hideLocalCursor ? Self.invisibleCursor : .arrow }
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if shouldHideLocalCursor {
+            let safeRect = bounds.insetBy(dx: Self.edgeInset, dy: Self.edgeInset)
+            if safeRect.width > 0, safeRect.height > 0 {
+                addCursorRect(safeRect, cursor: Self.invisibleCursor)
+            }
+            if window?.styleMask.contains(.fullScreen) != true {
+                addCursorRect(NSRect(x: 0, y: 0, width: 84, height: 34), cursor: .arrow)
+            }
+        } else {
+            addCursorRect(bounds, cursor: .arrow)
+        }
+    }
+
+    private func isLocalExclusionZone(_ pt: CGPoint) -> Bool {
+        if pt.x < Self.edgeInset || pt.x > bounds.width - Self.edgeInset
+            || pt.y < Self.edgeInset || pt.y > bounds.height - Self.edgeInset {
+            return true
+        }
+        if window?.styleMask.contains(.fullScreen) != true && pt.x < 84 && pt.y < 34 {
+            return true
+        }
+        return false
+    }
+
+    private func syncCursorState() {
+        let hideLocal = shouldHideLocalCursor
+        window?.invalidateCursorRects(for: self)
+        (hideLocal ? Self.invisibleCursor : NSCursor.arrow).set()
+        if lastSentRemoteCursorVisible != hideLocal {
+            lastSentRemoteCursorVisible = hideLocal
+            session?.setRemoteCursorVisible(hideLocal)
+        }
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -454,7 +490,18 @@ final class PointerSurfaceView: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self))
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        mouseInsideView = true
+        inLocalEdgeZone = isLocalExclusionZone(convert(event.locationInWindow, from: nil))
+        syncCursorState()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        mouseInsideView = false
+        syncCursorState()
     }
 
     private func absolute(_ action: PointerAction, _ event: NSEvent, dx: Double = 0, dy: Double = 0) {
@@ -462,7 +509,17 @@ final class PointerSurfaceView: NSView {
         session?.sendInput(.absolutePointer(action: action, x: p.x, y: p.y, deltaX: dx, deltaY: dy))
     }
 
-    override func mouseMoved(with event: NSEvent) { absolute(.move, event) }
+    override func mouseMoved(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        mouseInsideView = true
+        let excluded = isLocalExclusionZone(pt)
+        if excluded != inLocalEdgeZone {
+            inLocalEdgeZone = excluded
+            syncCursorState()
+        }
+        guard shouldHideLocalCursor else { return }
+        absolute(.move, event)
+    }
     override func mouseDragged(with event: NSEvent) { absolute(.move, event) }
     override func rightMouseDragged(with event: NSEvent) { absolute(.move, event) }
     override func mouseDown(with event: NSEvent) {

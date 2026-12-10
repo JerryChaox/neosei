@@ -27,6 +27,7 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     private let lock = NSLock()
     private var stream: SCStream?
+    private var streamConfig: SCStreamConfiguration?
     private var stopped = false
     private var forceKeyframe = true
     private var stats = Stats()
@@ -79,7 +80,10 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
 
         let alreadyStopped = lock.withLock {
-            if !stopped { self.stream = stream }
+            if !stopped {
+                self.stream = stream
+                self.streamConfig = config
+            }
             return stopped
         }
         guard !alreadyStopped else { return }
@@ -108,6 +112,20 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     func requestKeyframe() {
         lock.withLock { forceKeyframe = true }
         captureQueue.async { [weak self] in self?.resendLatestAsKeyframe() }
+    }
+
+    /// Dynamically toggles remote cursor capture without restarting SCStream so macOS clients
+    /// never show double cursors when hovering over local window edges, traffic lights, or floating chrome.
+    func setCursorVisible(_ visible: Bool) {
+        let pair: (SCStream, SCStreamConfiguration)? = lock.withLock {
+            guard !stopped, let stream, let config = streamConfig, config.showsCursor != visible else { return nil }
+            config.showsCursor = visible
+            return (stream, config)
+        }
+        guard let (stream, config) = pair else { return }
+        Task {
+            try? await stream.updateConfiguration(config)
+        }
     }
 
     /// The transport dropped a stale frame: step the bitrate down the ladder, at most once per 1.5s.

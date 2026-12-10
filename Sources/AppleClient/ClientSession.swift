@@ -100,6 +100,11 @@ final class ClientSession {
         control?.send(.requestIDR)
     }
 
+    func setRemoteCursorVisible(_ visible: Bool) {
+        guard helloSent else { return }
+        control?.send(.setCursorVisible(visible))
+    }
+
     func resumeFromBackground() {
         decoder.resync()
         syncLocalClipboardToHost()
@@ -273,7 +278,7 @@ final class ClientSession {
             connectionState = reason.isEmpty ? .closed : .failed(reason)
         case let .ping(nonce, sentAtUs):
             control?.send(.pong(nonce: nonce, clientSentAtUs: sentAtUs, serverReceivedAtUs: Self.nowUs))
-        case .hello, .input, .requestIDR, .requestPreview, .previewFrame, .authChallenge, .authResponse, .authResult:
+        case .hello, .input, .requestIDR, .requestPreview, .previewFrame, .setCursorVisible, .authChallenge, .authResponse, .authResult:
             break
         }
     }
