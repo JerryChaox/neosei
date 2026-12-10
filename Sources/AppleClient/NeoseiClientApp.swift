@@ -36,7 +36,7 @@ struct NeoseiApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
-        .defaultLaunchBehavior(permissions.allGranted ? .suppressed : .presented)
+        .defaultLaunchBehavior(.suppressed)
         #endif
     }
 }
