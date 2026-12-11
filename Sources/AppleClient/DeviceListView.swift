@@ -847,8 +847,8 @@ private struct PreviewCard: View {
                 .fill(.ultraThinMaterial)
                 .opacity(0.65)
             HStack(spacing: 6) {
-                Image(systemName: "lock.fill")
-                Text("Trust")
+                Image(systemName: "hand.raised.fill")
+                Text("Connect")
             }
             .font(.subheadline.weight(.semibold))
             .padding(.horizontal, 18)

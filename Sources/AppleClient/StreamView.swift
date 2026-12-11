@@ -285,9 +285,11 @@ private struct PairingCard: View {
             if awaitingHostTrust && !showCodeEntry {
                 HStack(spacing: 10) {
                     ProgressView().controlSize(.small)
-                    Text("Slide to Trust on Mac")
+                    Text("Trust on \(hostName)")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
                 }
                 .padding(.vertical, 6)
                 HStack(spacing: 16) {
