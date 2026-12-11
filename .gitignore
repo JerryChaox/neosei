@@ -19,3 +19,4 @@ xcuserdata/
 *.provisionprofile
 Vendor/NeoseiTailscale.xcframework/
 Vendor/neosei-tsnet/.out/
+dist/
