@@ -206,13 +206,27 @@ final class MacDirectory {
             if let localHostID, let hostID, hostID == localHostID { return }
             let nKey = Self.nameKey(name)
             let resolvedName = hostID.flatMap { hostNameByID[$0] } ?? name
+            let resolvedKey = Self.nameKey(resolvedName)
+            let candidateHost: String? = {
+                if case let .address(host, _) = candidate.target { return host.lowercased() }
+                return nil
+            }()
 
             if let idx = buckets.firstIndex(where: { bucket in
                 if let h1 = bucket.hostID, let h2 = hostID {
                     return h1 == h2
                 }
-                if !nKey.isEmpty, bucket.nameKeys.contains(nKey) {
+                if let candidateHost, bucket.candidates.contains(where: { existing in
+                    if case let .address(h, _) = existing.target { return h.lowercased() == candidateHost }
+                    return false
+                }) {
                     return true
+                }
+                // Only merge by name when neither bucket has a conflicting known hostID.
+                let hasConflictingID = bucket.hostID != nil && hostID != nil && bucket.hostID != hostID
+                if !hasConflictingID {
+                    if !nKey.isEmpty, bucket.nameKeys.contains(nKey) { return true }
+                    if !resolvedKey.isEmpty, bucket.nameKeys.contains(resolvedKey) { return true }
                 }
                 return false
             }) {
@@ -223,13 +237,13 @@ final class MacDirectory {
                     }
                 }
                 if !nKey.isEmpty { buckets[idx].nameKeys.insert(nKey) }
+                if !resolvedKey.isEmpty { buckets[idx].nameKeys.insert(resolvedKey) }
                 if !buckets[idx].candidates.contains(candidate) {
                     buckets[idx].candidates.append(candidate)
                 }
             } else {
                 var keys: Set<String> = []
                 if !nKey.isEmpty { keys.insert(nKey) }
-                let resolvedKey = Self.nameKey(resolvedName)
                 if !resolvedKey.isEmpty { keys.insert(resolvedKey) }
                 buckets.append(Bucket(
                     hostID: hostID,
@@ -243,9 +257,12 @@ final class MacDirectory {
         // 1. LAN (Bonjour) — highest priority: direct physical IPv4 first (immune to VM bridges & IPv6 VPN TUN),
         // then Bonjour NWEndpoint for Apple AWDL peer-to-peer Wi-Fi fallback.
         for mac in bonjourMacs {
+            let resolvedID = mac.hostID
+                ?? mac.lanIPv4.flatMap { hostIDByAddress[$0.lowercased()] }
+                ?? mac.tailscaleHosts.compactMap { hostIDByAddress[$0.lowercased()] }.first
             if let lanIPv4 = mac.lanIPv4 {
                 merge(
-                    hostID: mac.hostID,
+                    hostID: resolvedID,
                     name: mac.name,
                     candidate: MacRouteCandidate(
                         route: .lan,
@@ -253,8 +270,18 @@ final class MacDirectory {
                     )
                 )
             }
+            for tsHost in mac.tailscaleHosts {
+                merge(
+                    hostID: resolvedID,
+                    name: mac.name,
+                    candidate: MacRouteCandidate(
+                        route: .tailscale,
+                        target: .address(host: tsHost, port: NeoseiProtocol.defaultControlPort)
+                    )
+                )
+            }
             merge(
-                hostID: mac.hostID,
+                hostID: resolvedID,
                 name: mac.name,
                 candidate: MacRouteCandidate(route: .lan, target: .service(mac.endpoint))
             )
