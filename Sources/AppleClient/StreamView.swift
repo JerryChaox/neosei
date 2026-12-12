@@ -4,11 +4,15 @@ import SwiftUI
 struct StreamView: View {
     let mac: MacEntry
     let directory: MacDirectory
+    /// Returns the Mac's login password once the user passes Face ID / Touch ID.
+    let onRequestBiometricUnlock: (() async -> String?)?
     let onExit: () -> Void
 
     @State private var session: ClientSession
     @State private var mode: PointerMode = .touch
     @State private var keyboardActive = false
+    @State private var accessoryExpanded = false
+    @State private var isSplit = false
     @State private var hoveringChrome = false
     @State private var chromeHidden = false
     @State private var isZoomed = false
@@ -16,10 +20,21 @@ struct StreamView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
 
-    init(mac: MacEntry, directory: MacDirectory, onExit: @escaping () -> Void) {
+    init(
+        mac: MacEntry,
+        directory: MacDirectory,
+        onRequestBiometricUnlock: (() async -> String?)? = nil,
+        onLearnedMacAddress: ((String, String) -> Void)? = nil,
+        onExit: @escaping () -> Void
+    ) {
         self.mac = mac
         self.directory = directory
+        self.onRequestBiometricUnlock = onRequestBiometricUnlock
         self.onExit = onExit
+        var learnedMacAddress: (@MainActor (String, String) -> Void)?
+        if let onLearnedMacAddress {
+            learnedMacAddress = { hostID, macAddress in onLearnedMacAddress(hostID, macAddress) }
+        }
         _session = State(initialValue: ClientSession(
             target: mac.target,
             initialRoute: mac.route,
@@ -29,14 +44,27 @@ struct StreamView: View {
             },
             onUpdatedTailscaleHosts: { hostID, hostName, hosts in
                 directory.recordTailscaleHosts(hosts, forHostID: hostID, hostName: hostName)
-            }
+            },
+            onLearnedMacAddress: learnedMacAddress
         ))
     }
 
     var body: some View {
         GeometryReader { geo in
-            ZStack {
+            let layout = StreamLayout(geo, keyboardActive: keyboardActive)
+            ZStack(alignment: .top) {
                 #if os(iOS)
+                if layout.isSplit {
+                    IOSTrackpadSurface(session: session, onToggleChrome: toggleChrome)
+                        .overlay(alignment: .top) {
+                            Rectangle()
+                                .fill(.white.opacity(0.1))
+                                .frame(height: 1 / displayScale)
+                        }
+                        .frame(height: layout.trackpadHeight)
+                        .offset(y: layout.trackpadTop)
+                        .transition(.opacity)
+                }
                 IOSStreamCanvas(
                     session: session,
                     mode: mode,
@@ -48,6 +76,7 @@ struct StreamView: View {
                     },
                     onToggleChrome: toggleChrome
                 )
+                .frame(width: layout.canvas.width, height: layout.canvas.height)
                 #else
                 VideoDecoderView(decoder: session.decoder) { session.updateViewport($0) }
                 InputSurface(
@@ -57,22 +86,35 @@ struct StreamView: View {
                     onToggleChrome: toggleChrome
                 )
                 #endif
+                unlockHUD
+                    .frame(width: layout.canvas.width, height: layout.canvas.height)
             }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
+            #if os(macOS)
             .clipped()
+            #endif
+            .animation(.spring(duration: 0.3), value: keyboardActive)
             .onAppear {
-                if geo.size.width > 0, geo.size.height > 0 {
-                    session.updateViewport(ViewportMetrics(pointSize: geo.size, scale: displayScale, maximumFramesPerSecond: 60))
+                if layout.canvas.width > 0, layout.canvas.height > 0 {
+                    session.updateViewport(ViewportMetrics(pointSize: layout.canvas, scale: displayScale, maximumFramesPerSecond: 60))
                 }
             }
-            .onChange(of: geo.size) { _, newSize in
+            .onChange(of: layout.canvas) { _, newSize in
                 isZoomed = false
                 if newSize.width > 0, newSize.height > 0 {
                     session.updateViewport(ViewportMetrics(pointSize: newSize, scale: displayScale, maximumFramesPerSecond: 60))
                 }
             }
+            .onChange(of: layout.isSplit, initial: true) { _, split in
+                isSplit = split
+                if split { accessoryExpanded = true }
+            }
         }
         .ignoresSafeArea(edges: Self.fullBleedEdges)
         .background(.black)
+        #if os(iOS)
+        .overlay { accessoryBar }
+        #endif
         .overlay { status }
         .overlay {
             if !chromeHidden {
@@ -82,6 +124,7 @@ struct StreamView: View {
                     keyboardActive: $keyboardActive,
                     hovering: $hoveringChrome,
                     isZoomed: isZoomed,
+                    isSplit: isSplit,
                     onResetZoom: { resetZoomToken &+= 1 },
                     onDisconnect: exit
                 )
@@ -93,11 +136,14 @@ struct StreamView: View {
         .persistentSystemOverlays(.hidden)
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
-            OrientationController.shared.set(.landscape, preferred: .landscapeRight)
+            OrientationController.shared.set(.allButUpsideDown, preferred: .landscapeRight)
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
             OrientationController.shared.set(.portrait)
+        }
+        .onChange(of: keyboardActive) { _, active in
+            if active { withAnimation(.spring(duration: 0.3)) { accessoryExpanded = true } }
         }
         #else
         .toolbar(removing: .title)
@@ -105,7 +151,43 @@ struct StreamView: View {
         #endif
         .task { session.connect() }
         .onChange(of: scenePhase) { _, phase in
+            session.setAppActive(phase == .active)
             if phase == .active { session.resumeFromBackground() }
+        }
+    }
+
+    #if os(iOS)
+    /// Portrait Split docks the bar between the Mac screen and the trackpad; with the keyboard
+    /// up, or in landscape, it rides the bottom edge.
+    private var accessoryBar: some View {
+        GeometryReader { geo in
+            let layout = StreamLayout(geo, keyboardActive: keyboardActive)
+            let docked = layout.isSplit && !keyboardActive
+            if layout.isSplit || keyboardActive || (accessoryExpanded && !chromeHidden) {
+                KeyboardAccessoryBar(
+                    session: session,
+                    mode: $mode,
+                    keyboardActive: $keyboardActive,
+                    expanded: $accessoryExpanded
+                )
+                .padding(.horizontal, 8)
+                .frame(height: StreamLayout.barZone)
+                .padding(.top, docked ? layout.canvas.height : 0)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: docked ? .top : .bottom)
+                .transition(.opacity)
+            }
+        }
+        .animation(.spring(duration: 0.3), value: keyboardActive)
+    }
+    #endif
+
+    @ViewBuilder
+    private var unlockHUD: some View {
+        if isStreaming, session.hostIsLocked {
+            UnlockPill(authenticate: onRequestBiometricUnlock) { session.sendUnlock(password: $0) }
+                .onHover { hoveringChrome = $0 }
+                .onDisappear { hoveringChrome = false }
+                .transition(.scale(scale: 0.9).combined(with: .opacity))
         }
     }
 
@@ -383,6 +465,95 @@ private struct Shake: GeometryEffect {
     }
 }
 
+// MARK: - Layout
+
+/// Full-screen canvas everywhere, except an iPhone held upright: there the Mac screen sits on top
+/// at a desktop aspect ratio, above the accessory bar and a dedicated trackpad.
+@MainActor
+private struct StreamLayout {
+    static let barZone: CGFloat = 60
+
+    let isSplit: Bool
+    let canvas: CGSize
+    let trackpadTop: CGFloat
+    let trackpadHeight: CGFloat
+
+    init(_ geo: GeometryProxy, keyboardActive: Bool) {
+        let size = geo.size
+        #if os(iOS)
+        // The keyboard shrinks `size`; the window height does not change with it, so the split
+        // (and the remote display's resolution) stays put while typing.
+        let windowHeight = size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom
+        if UIDevice.current.userInterfaceIdiom == .phone, windowHeight > size.width {
+            isSplit = true
+            canvas = CGSize(width: size.width, height: min(size.width / 1.6, windowHeight * 0.44).rounded())
+            // The bar takes the slot under the Mac screen, or the one above the keyboard.
+            trackpadTop = canvas.height + (keyboardActive ? 0 : Self.barZone)
+            let bleed = keyboardActive ? 0 : geo.safeAreaInsets.bottom
+            trackpadHeight = max(size.height - canvas.height - Self.barZone + bleed, 0)
+            return
+        }
+        #endif
+        isSplit = false
+        canvas = size
+        trackpadTop = 0
+        trackpadHeight = 0
+    }
+}
+
+// MARK: - Unlock
+
+/// Shown over a locked Mac: one tap authenticates locally and sends the saved password.
+private struct UnlockPill: View {
+    let authenticate: (() async -> String?)?
+    let onPassword: (String) -> Void
+
+    @State private var authenticating = false
+
+    #if os(iOS)
+    private static let symbol = "faceid"
+    private static let title = "Unlock with Face ID"
+    #else
+    private static let symbol = "touchid"
+    private static let title = "Unlock"
+    #endif
+
+    var body: some View {
+        if let authenticate {
+            Button {
+                guard !authenticating else { return }
+                authenticating = true
+                Task {
+                    let password = await authenticate()
+                    authenticating = false
+                    if let password, !password.isEmpty { onPassword(password) }
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    if authenticating {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: Self.symbol)
+                    }
+                    Text(Self.title)
+                }
+                .font(.subheadline.weight(.medium))
+                .padding(.horizontal, 18)
+                .padding(.vertical, 11)
+                .contentShape(.capsule)
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: .capsule)
+        } else {
+            Label("Locked", systemImage: "lock.fill")
+                .font(.subheadline.weight(.medium))
+                .padding(.horizontal, 18)
+                .padding(.vertical, 11)
+                .glassEffect(.regular, in: .capsule)
+        }
+    }
+}
+
 // MARK: - Floating Liquid Glass chrome
 
 private enum ChromeDock: Equatable {
@@ -409,6 +580,8 @@ private struct StreamChrome: View {
     @Binding var keyboardActive: Bool
     @Binding var hovering: Bool
     let isZoomed: Bool
+    /// iPhone Portrait Split: the accessory bar already carries the pointer and keyboard toggles.
+    let isSplit: Bool
     let onResetZoom: () -> Void
     let onDisconnect: () -> Void
 
@@ -434,13 +607,6 @@ private struct StreamChrome: View {
                             .glassEffect(.regular.interactive(), in: .capsule)
                             .glassEffectID("chrome", in: glass)
                             .onHover { hovering = $0 }
-                        #if os(iOS)
-                        if keyboardActive {
-                            modifierRow
-                                .glassEffect(.regular.interactive(), in: .capsule)
-                                .glassEffectID("modifiers", in: glass)
-                        }
-                        #endif
                     } else {
                         handle(in: geo.size)
                             .glassEffect(.regular.interactive(), in: .capsule)
@@ -523,15 +689,17 @@ private struct StreamChrome: View {
             Button("Controls", systemImage: "ellipsis", action: toggleExpanded)
                 .rotationEffect(dock.isSide ? .degrees(90) : .zero)
             #if os(iOS)
-            Button(
-                mode == .touch ? "Touch" : "Trackpad",
-                systemImage: mode == .touch ? "hand.tap" : "rectangle.and.hand.point.up.left"
-            ) {
-                mode = mode == .touch ? .trackpad : .touch
-            }
-            .foregroundStyle(mode == .trackpad ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
-            Button("Keyboard", systemImage: keyboardActive ? "keyboard.chevron.compact.down" : "keyboard") {
-                withAnimation(.spring(duration: 0.3)) { keyboardActive.toggle() }
+            if !isSplit {
+                Button(
+                    mode == .touch ? "Touch" : "Trackpad",
+                    systemImage: mode == .touch ? "hand.point.up.left" : "rectangle.and.hand.point.up.left"
+                ) {
+                    mode = mode == .touch ? .trackpad : .touch
+                }
+                .foregroundStyle(mode == .trackpad ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+                Button("Keyboard", systemImage: keyboardActive ? "keyboard.chevron.compact.down" : "keyboard") {
+                    withAnimation(.spring(duration: 0.3)) { keyboardActive.toggle() }
+                }
             }
             #endif
             Button(
@@ -543,8 +711,15 @@ private struct StreamChrome: View {
             .contentTransition(.symbolEffect(.replace))
             #if os(iOS)
             if UIDevice.current.userInterfaceIdiom == .phone {
-                Button("Rotate", systemImage: "rotate.right") {
-                    OrientationController.shared.toggleStreamOrientation()
+                Button(
+                    isSplit ? "Landscape" : "Split",
+                    systemImage: isSplit ? "rectangle.landscape.rotate" : "rectangle.split.1x2"
+                ) {
+                    if isSplit {
+                        OrientationController.shared.set(.allButUpsideDown, preferred: .landscapeRight)
+                    } else {
+                        OrientationController.shared.set(.portrait)
+                    }
                 }
             }
             Button("Display Scale", systemImage: "textformat.size", action: session.cycleDisplayScale)
@@ -554,8 +729,11 @@ private struct StreamChrome: View {
             }
             #endif
             Button("Refresh", systemImage: "arrow.triangle.2.circlepath") { session.requestIDR() }
-            telemetry
-                .padding(dock.isSide ? .vertical : .horizontal, 4)
+            powerMenu
+            if !isSplit {
+                telemetry
+                    .padding(dock.isSide ? .vertical : .horizontal, 4)
+            }
             Button("Disconnect", systemImage: "xmark", action: onDisconnect)
         }
         .labelStyle(.iconOnly)
@@ -593,35 +771,31 @@ private struct StreamChrome: View {
         .fixedSize()
     }
 
-    #if os(iOS)
-    private var modifierRow: some View {
-        axisStack(spacing: 6) {
-            modifierToggle(.command, "command")
-            modifierToggle(.option, "option")
-            modifierToggle(.control, "control")
-            modifierToggle(.shift, "shift")
-            Button("Escape", systemImage: "escape") { session.sendKey(MacKeyCode.escape) }
-            Button("Tab", systemImage: "arrow.right.to.line") { session.sendKey(MacKeyCode.tab) }
+    private var powerMenu: some View {
+        Menu {
+            Button("Lock Screen", systemImage: "lock") { session.sendPowerAction(.lock) }
+            Button("Display Sleep", systemImage: "moon.stars") { session.sendPowerAction(.displaySleep) }
+            Button("Sleep Mac", systemImage: "moon") { session.sendPowerAction(.sleep) }
+            Divider()
+            Toggle(
+                "Keep Awake",
+                systemImage: session.hostKeepAwake ? "bolt.fill" : "bolt",
+                isOn: Binding(
+                    get: { session.hostKeepAwake },
+                    set: { session.sendPowerAction($0 ? .setKeepAwakeOn : .setKeepAwakeOff) }
+                )
+            )
+        } label: {
+            Image(systemName: "power")
+                .frame(width: 30, height: 30)
+                .contentShape(.circle)
         }
-        .labelStyle(.iconOnly)
-        .buttonStyle(ChromeIconButtonStyle())
-        .font(.body.weight(.medium))
-        .padding(dock.isSide ? .vertical : .horizontal, 10)
-        .padding(dock.isSide ? .horizontal : .vertical, 6)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("Power")
     }
-
-    private func modifierToggle(_ modifier: KeyModifiers, _ symbol: String) -> some View {
-        let latched = session.latchedModifiers.contains(modifier)
-        return Button(symbol.capitalized, systemImage: symbol) {
-            if latched {
-                session.latchedModifiers.remove(modifier)
-            } else {
-                session.latchedModifiers.insert(modifier)
-            }
-        }
-        .foregroundStyle(latched ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
-    }
-    #endif
 }
 
 /// 30pt circular hit target with a subtle hover highlight on macOS.

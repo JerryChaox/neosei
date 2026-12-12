@@ -45,6 +45,10 @@ final class ClientSession {
     var isMuted = false {
         didSet { audioPlayer.isMuted = isMuted }
     }
+    private(set) var hostIsLocked = false
+    private(set) var hostKeepAwake = false
+    private(set) var hostMacAddress: String?
+    private(set) var resolvedHostID: String?
 
     @ObservationIgnored let decoder = VideoStreamDecoder()
     @ObservationIgnored private let audioPlayer = AudioStreamPlayer()
@@ -52,7 +56,13 @@ final class ClientSession {
     @ObservationIgnored private var lastSyncedClipboard: String?
     @ObservationIgnored private var lastPasteboardChangeCount: Int?
     @ObservationIgnored private var activeTarget: MacTarget
-    @ObservationIgnored private var resolvedHostID: String?
+    @ObservationIgnored var onLearnedMacAddress: (@MainActor (String, String) -> Void)?
+    @ObservationIgnored private var isAppActive = true
+    #if os(iOS)
+    @ObservationIgnored private var clipboardObserver: NSObjectProtocol?
+    #else
+    @ObservationIgnored private var clipboardTask: Task<Void, Never>?
+    #endif
     @ObservationIgnored private let candidatesProvider: @MainActor () -> [MacRouteCandidate]
     @ObservationIgnored private let onResolvedIdentity: (@MainActor (String, String, MacTarget) -> Void)?
     @ObservationIgnored private let onUpdatedTailscaleHosts: (@MainActor (String, String, [String]) -> Void)?
@@ -81,13 +91,15 @@ final class ClientSession {
         initialRoute: ConnectionRoute = .tailscale,
         candidatesProvider: (@MainActor () -> [MacRouteCandidate])? = nil,
         onResolvedIdentity: (@MainActor (String, String, MacTarget) -> Void)? = nil,
-        onUpdatedTailscaleHosts: (@MainActor (String, String, [String]) -> Void)? = nil
+        onUpdatedTailscaleHosts: (@MainActor (String, String, [String]) -> Void)? = nil,
+        onLearnedMacAddress: (@MainActor (String, String) -> Void)? = nil
     ) {
         self.activeTarget = target
         self.activeRoute = initialRoute
         self.candidatesProvider = candidatesProvider ?? { [MacRouteCandidate(route: initialRoute, target: target)] }
         self.onResolvedIdentity = onResolvedIdentity
         self.onUpdatedTailscaleHosts = onUpdatedTailscaleHosts
+        self.onLearnedMacAddress = onLearnedMacAddress
         decoder.onRequestIDR = { [weak self] in
             Task { @MainActor in self?.requestIDR() }
         }
@@ -152,6 +164,33 @@ final class ClientSession {
         syncLocalClipboardToHost()
     }
 
+    /// Clipboard monitoring only runs while the app is frontmost, so a backgrounded stream costs nothing.
+    func setAppActive(_ active: Bool) {
+        guard active != isAppActive else { return }
+        isAppActive = active
+        if active {
+            startClipboardMonitoring()
+        } else {
+            stopClipboardMonitoring()
+        }
+    }
+
+    func syncClipboardNow() {
+        syncLocalClipboardToHost()
+    }
+
+    // MARK: Power
+
+    func sendPowerAction(_ action: PowerAction) {
+        guard helloSent else { return }
+        control?.send(.powerAction(action))
+    }
+
+    func sendUnlock(password: String) {
+        guard helloSent, !password.isEmpty else { return }
+        control?.send(.unlockSession(password: password))
+    }
+
     // MARK: Viewport
 
     /// The first metrics are applied immediately; later changes are debounced (rotation, window resize).
@@ -206,6 +245,10 @@ final class ClientSession {
         latchedModifiers = []
         sendInput(.key(keyCode: keyCode, isDown: true, modifiers: mods))
         sendInput(.key(keyCode: keyCode, isDown: false, modifiers: mods))
+    }
+
+    func sendSystemGesture(_ action: SystemGestureAction) {
+        sendInput(.systemGesture(action))
     }
 
     /// Software-keyboard text; with latched modifiers a mappable character becomes a shortcut (⌘C).
@@ -277,7 +320,7 @@ final class ClientSession {
                             self.promoteWinningProbe(sessionID)
                         }
                         if let hostID, let hostName {
-                            self.resolvedHostID = hostID
+                            if self.resolvedHostID != hostID { self.resolvedHostID = hostID }
                             self.onResolvedIdentity?(hostID, hostName, candidate.target)
                         }
                         guard let control = self.control, ObjectIdentifier(control) == sessionID else { return }
@@ -407,7 +450,7 @@ final class ClientSession {
 
     private func handle(_ message: ControlMessage) {
         switch message {
-        case let .welcome(version, hostName, display, hostMediaPort, tailscaleHosts, _):
+        case let .welcome(version, hostName, display, hostMediaPort, tailscaleHosts, macAddress):
             guard version == NeoseiProtocol.version else {
                 fail("Protocol v\(version)")
                 return
@@ -425,6 +468,13 @@ final class ClientSession {
             if let requestedSpec, requestedSpec != display {
                 control?.send(.displayResize(requestedSpec))
             }
+            learn(macAddress: macAddress)
+            syncLocalClipboardToHost()
+            startClipboardMonitoring()
+        case let .hostState(isLocked, keepAwake, macAddress):
+            hostIsLocked = isLocked
+            hostKeepAwake = keepAwake
+            learn(macAddress: macAddress)
         case let .displayResize(display):
             activeDisplay = display
         case let .pong(_, clientSentAtUs, _):
@@ -439,14 +489,21 @@ final class ClientSession {
         case let .sessionBusy(hostName, activeClientName):
             autoReconnect = false
             helloSent = false
+            stopClipboardMonitoring()
             telemetryTask?.cancel()
             telemetryTask = nil
             connectionState = .sessionBusy(hostName: hostName, activeClientName: activeClientName)
         case let .ping(nonce, sentAtUs):
             control?.send(.pong(nonce: nonce, clientSentAtUs: sentAtUs, serverReceivedAtUs: Self.nowUs))
-        case .hello, .input, .requestIDR, .requestPreview, .previewFrame, .setCursorVisible, .authChallenge, .authResponse, .authResult, .powerAction, .unlockSession, .hostState:
+        case .hello, .input, .requestIDR, .requestPreview, .previewFrame, .setCursorVisible, .authChallenge, .authResponse, .authResult, .powerAction, .unlockSession:
             break
         }
+    }
+
+    private func learn(macAddress: String?) {
+        guard let macAddress, !macAddress.isEmpty else { return }
+        if hostMacAddress != macAddress { hostMacAddress = macAddress }
+        if let hostID = resolvedHostID { onLearnedMacAddress?(hostID, macAddress) }
     }
 
     private func controlClosed(_ sessionID: ObjectIdentifier, reason: String?) {
@@ -516,6 +573,9 @@ final class ClientSession {
     }
 
     private func teardown() {
+        stopClipboardMonitoring()
+        hostIsLocked = false
+        hostKeepAwake = false
         resizeTask?.cancel()
         telemetryTask?.cancel()
         probeTask?.cancel()
@@ -575,6 +635,38 @@ final class ClientSession {
         guard let text = Self.readClipboard(), !text.isEmpty, text != lastSyncedClipboard else { return }
         lastSyncedClipboard = text
         control.send(.clipboard(text: text))
+    }
+
+    /// iOS is notified of pasteboard changes; macOS has no notification, so it polls the change
+    /// count (never the contents) twice a second. Both run only while streaming in the foreground.
+    private func startClipboardMonitoring() {
+        stopClipboardMonitoring()
+        guard helloSent, isAppActive else { return }
+        #if os(iOS)
+        clipboardObserver = NotificationCenter.default.addObserver(
+            forName: UIPasteboard.changedNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncLocalClipboardToHost() }
+        }
+        #else
+        clipboardTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard let self, !Task.isCancelled else { return }
+                self.syncLocalClipboardToHost()
+            }
+        }
+        #endif
+    }
+
+    private func stopClipboardMonitoring() {
+        #if os(iOS)
+        if let clipboardObserver { NotificationCenter.default.removeObserver(clipboardObserver) }
+        clipboardObserver = nil
+        #else
+        clipboardTask?.cancel()
+        clipboardTask = nil
+        #endif
     }
 
     /// Returns the pasteboard change count after writing.
