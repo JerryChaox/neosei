@@ -625,14 +625,12 @@ final class TrackpadSurfaceView: UIView {
     var onToggleChrome: (() -> Void)?
 
     private let trackpad = TrackpadGestures()
-    private let surface = CAGradientLayer()
 
     init() {
         super.init(frame: .zero)
-        backgroundColor = .black
+        backgroundColor = .clear
+        isOpaque = false
         isMultipleTouchEnabled = true
-        surface.colors = [UIColor(white: 0.11, alpha: 1).cgColor, UIColor(white: 0.04, alpha: 1).cgColor]
-        layer.addSublayer(surface)
 
         trackpad.session = { [weak self] in self?.session }
         trackpad.install(on: self)
@@ -647,14 +645,6 @@ final class TrackpadSurfaceView: UIView {
     override var canBecomeFirstResponder: Bool { true }
 
     override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        surface.frame = bounds
-        CATransaction.commit()
-    }
 
     @objc private func handleChromeTap() {
         onToggleChrome?()

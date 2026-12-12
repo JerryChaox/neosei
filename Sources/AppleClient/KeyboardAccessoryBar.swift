@@ -39,28 +39,12 @@ struct KeyboardAccessoryBar: View {
     private var bar: some View {
         HStack(spacing: 2) {
             Button("Hide", systemImage: "chevron.compact.down", action: toggleExpanded)
-            // Hugs the keys when they fit (landscape, iPad); scrolls them on a narrow portrait iPhone.
+            // Hugs the keys when they fit (landscape, iPad); scrolls them on a narrow iPhone.
             ViewThatFits(in: .horizontal) {
-                keys
-                ScrollView(.horizontal) { keys.padding(.horizontal, 4) }
-                    .scrollIndicators(.hidden)
-                    .mask {
-                        LinearGradient(
-                            stops: [
-                                .init(color: .clear, location: 0),
-                                .init(color: .black, location: 0.03),
-                                .init(color: .black, location: 0.97),
-                                .init(color: .clear, location: 1),
-                            ],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    }
+                AccessoryKeys(session: session)
+                ScrollingAccessoryKeys(session: session)
             }
-            Button("Keyboard", systemImage: keyboardActive ? "keyboard.chevron.compact.down" : "keyboard") {
-                withAnimation(.spring(duration: 0.3)) { keyboardActive.toggle() }
-            }
-            .foregroundStyle(keyboardActive ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+            KeyboardToggle(isActive: $keyboardActive)
             Button(
                 mode == .touch ? "Touch" : "Trackpad",
                 systemImage: mode == .touch ? "hand.point.up.left" : "rectangle.and.hand.point.up.left"
@@ -71,13 +55,98 @@ struct KeyboardAccessoryBar: View {
             .contentTransition(.symbolEffect(.replace))
         }
         .labelStyle(.iconOnly)
-        .buttonStyle(AccessoryKeyStyle())
+        .buttonStyle(AccessoryKeyStyle(size: 36))
         .font(.body.weight(.medium))
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
     }
+}
 
-    private var keys: some View {
+/// iPhone Portrait Split's one bar, docked between the Mac screen and the trackpad: session
+/// controls pinned left, keys scrolling in the middle, keyboard and menus pinned right.
+struct PortraitSplitBar: View {
+    let session: ClientSession
+    @Binding var mode: PointerMode
+    @Binding var keyboardActive: Bool
+    let isZoomed: Bool
+    let onResetZoom: () -> Void
+    let onRotateToLandscape: () -> Void
+    let onDisconnect: () -> Void
+
+    private static let buttonSize: CGFloat = 34
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Button("Disconnect", systemImage: "xmark", action: onDisconnect)
+            Button("Landscape", systemImage: "rectangle.portrait.rotate", action: onRotateToLandscape)
+            divider
+            ScrollingAccessoryKeys(session: session)
+            divider
+            KeyboardToggle(isActive: $keyboardActive)
+            menu("Power", systemImage: "power") { PowerMenuItems(session: session) }
+            menu("More", systemImage: "ellipsis") { moreItems }
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(AccessoryKeyStyle(size: Self.buttonSize))
+        .font(.body.weight(.medium))
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .glassEffect(.regular.interactive(), in: .capsule)
+    }
+
+    private var divider: some View {
+        Rectangle()
+            .fill(.white.opacity(0.14))
+            .frame(width: 1, height: 18)
+    }
+
+    @ViewBuilder
+    private var moreItems: some View {
+        Button(
+            session.isMuted ? "Unmute" : "Mute",
+            systemImage: session.isMuted ? "speaker.wave.2" : "speaker.slash"
+        ) {
+            session.isMuted.toggle()
+        }
+        Button("Display Scale (\(displayScale)×)", systemImage: "textformat.size", action: session.cycleDisplayScale)
+        Picker("Top Screen", selection: $mode) {
+            Label("Touch", systemImage: "hand.point.up.left").tag(PointerMode.touch)
+            Label("Trackpad", systemImage: "rectangle.and.hand.point.up.left").tag(PointerMode.trackpad)
+        }
+        .pickerStyle(.inline)
+        if isZoomed {
+            Button("Reset Zoom", systemImage: "arrow.down.right.and.arrow.up.left", action: onResetZoom)
+        }
+        Button("Refresh Stream", systemImage: "arrow.triangle.2.circlepath") { session.requestIDR() }
+    }
+
+    private var displayScale: String {
+        session.displayScaleFactor.formatted(.number.precision(.fractionLength(0...2)))
+    }
+
+    private func menu(
+        _ title: String,
+        systemImage: String,
+        @ViewBuilder items: () -> some View
+    ) -> some View {
+        Menu(content: items) {
+            Image(systemName: systemImage)
+                .frame(width: Self.buttonSize, height: Self.buttonSize)
+                .contentShape(.circle)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel(title)
+    }
+}
+
+/// Sticky modifiers and the keys a phone keyboard lacks.
+private struct AccessoryKeys: View {
+    let session: ClientSession
+
+    var body: some View {
         HStack(spacing: 2) {
             modifier(.command, "command")
             modifier(.option, "option")
@@ -112,10 +181,45 @@ struct KeyboardAccessoryBar: View {
     }
 }
 
+/// The key row scrolling under faded edges, for where it does not fit.
+private struct ScrollingAccessoryKeys: View {
+    let session: ClientSession
+
+    var body: some View {
+        ScrollView(.horizontal) { AccessoryKeys(session: session).padding(.horizontal, 4) }
+            .scrollIndicators(.hidden)
+            .mask {
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: .black, location: 0.03),
+                        .init(color: .black, location: 0.97),
+                        .init(color: .clear, location: 1),
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+            }
+    }
+}
+
+private struct KeyboardToggle: View {
+    @Binding var isActive: Bool
+
+    var body: some View {
+        Button("Keyboard", systemImage: isActive ? "keyboard.chevron.compact.down" : "keyboard") {
+            withAnimation(.spring(duration: 0.3)) { isActive.toggle() }
+        }
+        .foregroundStyle(isActive ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+    }
+}
+
 private struct AccessoryKeyStyle: ButtonStyle {
+    let size: CGFloat
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .frame(width: 36, height: 36)
+            .frame(width: size, height: size)
             .background(.primary.opacity(configuration.isPressed ? 0.16 : 0), in: .circle)
             .contentShape(.circle)
     }

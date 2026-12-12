@@ -54,13 +54,16 @@ struct StreamView: View {
             let layout = StreamLayout(geo, keyboardActive: keyboardActive)
             ZStack(alignment: .top) {
                 #if os(iOS)
-                if layout.isSplit {
+                // Dropped while the software keyboard leaves it no room.
+                if layout.isSplit, layout.trackpadHeight > 44 {
+                    let pad = RoundedRectangle(cornerRadius: 28, style: .continuous)
                     IOSTrackpadSurface(session: session, onToggleChrome: toggleChrome)
-                        .overlay(alignment: .top) {
-                            Rectangle()
-                                .fill(.white.opacity(0.1))
-                                .frame(height: 1 / displayScale)
-                        }
+                        .background(.white.opacity(0.08))
+                        .clipShape(pad)
+                        .overlay { pad.stroke(.white.opacity(0.12), lineWidth: 1) }
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 10)
+                        .padding(.top, 2)
                         .frame(height: layout.trackpadHeight)
                         .offset(y: layout.trackpadTop)
                         .transition(.opacity)
@@ -107,7 +110,7 @@ struct StreamView: View {
             }
             .onChange(of: layout.isSplit, initial: true) { _, split in
                 isSplit = split
-                accessoryExpanded = split || keyboardActive
+                accessoryExpanded = keyboardActive
             }
         }
         .ignoresSafeArea(edges: Self.fullBleedEdges)
@@ -117,7 +120,7 @@ struct StreamView: View {
         #endif
         .overlay { status }
         .overlay {
-            if !chromeHidden {
+            if !chromeHidden, !(isSplit && isStreaming) {
                 StreamChrome(
                     session: session,
                     mode: $mode,
@@ -158,13 +161,29 @@ struct StreamView: View {
     }
 
     #if os(iOS)
-    /// Portrait Split docks the bar between the Mac screen and the trackpad; with the keyboard
-    /// up, or in landscape, it rides the bottom edge.
+    /// Portrait Split docks one unified bar between the Mac screen and the trackpad; landscape
+    /// keeps the collapsible key row at the bottom. Either rides the keyboard while it is up.
     private var accessoryBar: some View {
         GeometryReader { geo in
             let layout = StreamLayout(geo, keyboardActive: keyboardActive)
-            let docked = layout.isSplit && !keyboardActive
-            if isStreaming, layout.isSplit || keyboardActive || (accessoryExpanded && !chromeHidden) {
+            if isStreaming, layout.isSplit {
+                PortraitSplitBar(
+                    session: session,
+                    mode: $mode,
+                    keyboardActive: $keyboardActive,
+                    isZoomed: isZoomed,
+                    onResetZoom: { resetZoomToken &+= 1 },
+                    onRotateToLandscape: {
+                        OrientationController.shared.set(.allButUpsideDown, preferred: .landscapeRight)
+                    },
+                    onDisconnect: exit
+                )
+                .padding(.horizontal, 10)
+                .frame(height: StreamLayout.barZone)
+                .padding(.top, keyboardActive ? 0 : layout.canvas.height)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: keyboardActive ? .bottom : .top)
+                .transition(.opacity)
+            } else if isStreaming, keyboardActive || (accessoryExpanded && !chromeHidden) {
                 KeyboardAccessoryBar(
                     session: session,
                     mode: $mode,
@@ -172,9 +191,8 @@ struct StreamView: View {
                     expanded: $accessoryExpanded
                 )
                 .padding(.horizontal, 8)
-                .frame(height: StreamLayout.barZone)
-                .padding(.top, docked ? layout.canvas.height : 0)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: docked ? .top : .bottom)
+                .frame(height: 60)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 .transition(.opacity)
             }
         }
@@ -476,11 +494,11 @@ private struct Shake: GeometryEffect {
 
 // MARK: - Layout
 
-/// Full-screen canvas everywhere, except an iPhone held upright: there the Mac screen sits on top
-/// at a desktop aspect ratio, above the accessory bar and a dedicated trackpad.
+/// Full-screen canvas everywhere, except an iPhone held upright: there the Mac screen takes the
+/// top 58%, above one slim bar and a dedicated trackpad.
 @MainActor
 private struct StreamLayout {
-    static let barZone: CGFloat = 60
+    static let barZone: CGFloat = 48
 
     let isSplit: Bool
     let canvas: CGSize
@@ -495,11 +513,12 @@ private struct StreamLayout {
         let windowHeight = size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom
         if UIDevice.current.userInterfaceIdiom == .phone, windowHeight > size.width {
             isSplit = true
-            canvas = CGSize(width: size.width, height: min(size.width / 1.6, windowHeight * 0.44).rounded())
+            let usableHeight = windowHeight - geo.safeAreaInsets.top
+            canvas = CGSize(width: size.width, height: (usableHeight * 0.58).rounded())
             // The bar takes the slot under the Mac screen, or the one above the keyboard.
             trackpadTop = canvas.height + (keyboardActive ? 0 : Self.barZone)
-            let bleed = keyboardActive ? 0 : geo.safeAreaInsets.bottom
-            trackpadHeight = max(size.height - canvas.height - Self.barZone + bleed, 0)
+            let bottom = size.height + (keyboardActive ? 0 : geo.safeAreaInsets.bottom)
+            trackpadHeight = max(bottom - canvas.height - Self.barZone, 0)
             return
         }
         #endif
@@ -587,7 +606,7 @@ private struct StreamChrome: View {
     @Binding var keyboardActive: Bool
     @Binding var hovering: Bool
     let isZoomed: Bool
-    /// iPhone Portrait Split: the accessory bar already carries the pointer and keyboard toggles.
+    /// iPhone Portrait Split, where this chrome only shows until the stream (and its own bar) is up.
     let isSplit: Bool
     let onResetZoom: () -> Void
     let onDisconnect: () -> Void
@@ -780,18 +799,7 @@ private struct StreamChrome: View {
 
     private var powerMenu: some View {
         Menu {
-            Button("Lock Screen", systemImage: "lock") { session.sendPowerAction(.lock) }
-            Button("Display Sleep", systemImage: "moon.stars") { session.sendPowerAction(.displaySleep) }
-            Button("Sleep Mac", systemImage: "moon") { session.sendPowerAction(.sleep) }
-            Divider()
-            Toggle(
-                "Keep Awake",
-                systemImage: session.hostKeepAwake ? "bolt.fill" : "bolt",
-                isOn: Binding(
-                    get: { session.hostKeepAwake },
-                    set: { session.sendPowerAction($0 ? .setKeepAwakeOn : .setKeepAwakeOff) }
-                )
-            )
+            PowerMenuItems(session: session)
         } label: {
             Image(systemName: "power")
                 .frame(width: 30, height: 30)
@@ -802,6 +810,26 @@ private struct StreamChrome: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .accessibilityLabel("Power")
+    }
+}
+
+/// Power actions, shared by the floating chrome and the Portrait Split bar.
+struct PowerMenuItems: View {
+    let session: ClientSession
+
+    var body: some View {
+        Button("Lock Screen", systemImage: "lock") { session.sendPowerAction(.lock) }
+        Button("Display Sleep", systemImage: "moon.stars") { session.sendPowerAction(.displaySleep) }
+        Button("Sleep Mac", systemImage: "moon") { session.sendPowerAction(.sleep) }
+        Divider()
+        Toggle(
+            "Keep Awake",
+            systemImage: session.hostKeepAwake ? "bolt.fill" : "bolt",
+            isOn: Binding(
+                get: { session.hostKeepAwake },
+                set: { session.sendPowerAction($0 ? .setKeepAwakeOn : .setKeepAwakeOff) }
+            )
+        )
     }
 }
 
