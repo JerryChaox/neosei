@@ -1,7 +1,6 @@
 import AppKit
 import CryptoKit
 import CVirtualDisplayBridge
-import IOKit.pwr_mgt
 import Observation
 import OSLog
 import SharedCore
@@ -21,7 +20,10 @@ final class HostServer {
     private(set) var currentMbps = 0.0
 
     let trust = TrustStore()
+    let power = PowerManager()
+    let updates = UpdateChecker()
 
+    @ObservationIgnored private let clipboard = ClipboardSync()
     @ObservationIgnored private let hostName = Host.current().localizedName ?? "Mac"
     @ObservationIgnored private var server: ControlServer?
     @ObservationIgnored private var mediaServer: MediaStreamServer?
@@ -34,17 +36,17 @@ final class HostServer {
     @ObservationIgnored private var pipeline: StreamPipeline?
     @ObservationIgnored private var input: InputInjector?
     @ObservationIgnored private var statsTask: Task<Void, Never>?
-    @ObservationIgnored private var clipboardTask: Task<Void, Never>?
     @ObservationIgnored private let pathWatcher = NetworkPathWatcher()
     @ObservationIgnored private var lastPublishedTXTKey = ""
-    @ObservationIgnored private var displaySleepAssertion: DisplaySleepAssertion?
-    /// Includes our own writes of client text, so they are never echoed back.
-    @ObservationIgnored private var lastLocalPasteboardChangeCount = NSPasteboard.general.changeCount
     /// Display/pipeline reconfiguration awaits across suspension points; chaining keeps hello → resize → resize ordered.
     @ObservationIgnored private var reconfiguration: Task<Void, Never>?
 
     init() {
         if EmbeddedTailscale.shared.isEnabled { startEmbeddedTailscale() }
+        power.onStateChanged = { [weak self] in
+            guard let self else { return }
+            self.session?.send(self.hostState)
+        }
     }
 
     /// Runs the built-in tsnet node in host mode, which forwards tailnet traffic to the control and media ports.
@@ -74,13 +76,15 @@ final class HostServer {
                 )
                 let lanIPv4 = Self.primaryLANIPv4()
                 let tsHosts = currentTailscaleHosts()
-                lastPublishedTXTKey = "\(lanIPv4 ?? "")|\(tsHosts.joined(separator: ","))"
+                let macAddress = power.primaryMACAddress
+                lastPublishedTXTKey = "\(lanIPv4 ?? "")|\(tsHosts.joined(separator: ","))|\(macAddress ?? "")"
                 try server.start(
                     port: NeoseiProtocol.defaultControlPort,
                     serviceName: hostName,
                     hostID: trust.identity.deviceID,
                     lanIPv4: lanIPv4,
-                    tailscaleHosts: tsHosts
+                    tailscaleHosts: tsHosts,
+                    macAddress: macAddress
                 ) { [weak self] session in
                     DispatchQueue.main.async { MainActor.assumeIsolated { self?.accept(session) } }
                 }
@@ -128,14 +132,16 @@ final class HostServer {
         guard let server else { return }
         let lanIPv4 = Self.primaryLANIPv4()
         let tsHosts = currentTailscaleHosts()
-        let key = "\(lanIPv4 ?? "")|\(tsHosts.joined(separator: ","))"
+        let macAddress = power.primaryMACAddress
+        let key = "\(lanIPv4 ?? "")|\(tsHosts.joined(separator: ","))|\(macAddress ?? "")"
         guard key != lastPublishedTXTKey else { return }
         lastPublishedTXTKey = key
         server.updateBonjourTXT(
             serviceName: hostName,
             hostID: trust.identity.deviceID,
             lanIPv4: lanIPv4,
-            tailscaleHosts: tsHosts
+            tailscaleHosts: tsHosts,
+            macAddress: macAddress
         )
         hostLog.info("Updated Bonjour TXT ip4=\(lanIPv4 ?? "-", privacy: .public) ts=\(tsHosts.joined(separator: ","), privacy: .public)")
     }
@@ -263,16 +269,18 @@ final class HostServer {
                 return
             }
             connectedClientName = clientName
-            startClipboardSync(to: source)
+            clipboard.start { [weak self] text in self?.session?.send(.clipboard(text: text)) }
             reconfigure { await $0.beginStreaming(spec: spec, clientHost: clientHost, mediaPort: mediaPort, for: source) }
         case let .displayResize(spec):
             reconfigure { await $0.resize(to: spec) }
         case let .input(event):
             input?.inject(event)
         case let .clipboard(text):
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
-            lastLocalPasteboardChangeCount = NSPasteboard.general.changeCount
+            clipboard.applyRemote(text)
+        case let .powerAction(action):
+            power.perform(action)
+        case let .unlockSession(password):
+            power.unlockSession(password: password)
         case let .setCursorVisible(visible):
             pipeline?.setCursorVisible(visible)
         case .requestIDR:
@@ -284,8 +292,22 @@ final class HostServer {
             endSession()
         case .requestPreview:
             servePreview(maxWidth: Self.previewDefaultWidth, requesterClientID: activeClientID, to: source, closeAfter: false)
-        case .welcome, .pong, .previewFrame, .sessionBusy, .authChallenge, .authResponse, .authResult, .powerAction, .unlockSession, .hostState:
+        case .welcome, .pong, .previewFrame, .sessionBusy, .authChallenge, .authResponse, .authResult, .hostState:
             break
+        }
+    }
+
+    private var hostState: ControlMessage {
+        .hostState(isLocked: power.isScreenLocked, keepAwake: power.keepAwakeEnabled, macAddress: power.primaryMACAddress)
+    }
+
+    /// Answers a one-shot power request (no stream) with the host's state, then closes once that has flushed.
+    private func finishPowerRequest(from source: ControlSession) {
+        pendingConnections[ObjectIdentifier(source)] = nil
+        source.send(hostState)
+        Task {
+            try? await Task.sleep(for: .milliseconds(250))
+            source.close()
         }
     }
 
@@ -322,6 +344,12 @@ final class HostServer {
         case let .requestPreview(maxWidth):
             pendingConnections[id] = nil
             servePreview(maxWidth: maxWidth, requesterClientID: pending.clientID, to: source, closeAfter: true)
+        case let .powerAction(action):
+            power.perform(action)
+            finishPowerRequest(from: source)
+        case let .unlockSession(password):
+            power.unlockSession(password: password)
+            finishPowerRequest(from: source)
         case .requestIDR, .ping:
             break
         default:
@@ -445,9 +473,8 @@ final class HostServer {
     }
 
     private func endSession(displacedBy: String? = nil) {
-        clipboardTask?.cancel()
-        clipboardTask = nil
-        displaySleepAssertion = nil
+        clipboard.stop()
+        power.setStreamingActive(false)
         // Invalidating the display under a live SCStream makes it fail with "no displays to capture".
         let stopping = stopPipeline()
         let oldDisplay = display
@@ -471,27 +498,6 @@ final class HostServer {
                 }
             } else {
                 oldSession.close()
-            }
-        }
-    }
-
-    // MARK: - Clipboard
-
-    private static let maxClipboardBytes = 1_000_000
-
-    private func startClipboardSync(to source: ControlSession) {
-        clipboardTask?.cancel()
-        lastLocalPasteboardChangeCount = NSPasteboard.general.changeCount
-        clipboardTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(500))
-                guard let self, self.session === source else { return }
-                let pasteboard = NSPasteboard.general
-                guard pasteboard.changeCount != self.lastLocalPasteboardChangeCount else { continue }
-                self.lastLocalPasteboardChangeCount = pasteboard.changeCount
-                if let text = pasteboard.string(forType: .string), text.utf8.count <= Self.maxClipboardBytes {
-                    source.send(.clipboard(text: text))
-                }
             }
         }
     }
@@ -581,8 +587,10 @@ final class HostServer {
             hostName: hostName,
             activeDisplay: active,
             mediaUDPPort: NeoseiProtocol.defaultMediaPort,
-            tailscaleHosts: tsHosts.isEmpty ? nil : tsHosts
+            tailscaleHosts: tsHosts.isEmpty ? nil : tsHosts,
+            macAddress: power.primaryMACAddress
         ))
+        source.send(hostState)
         hostLog.info("Streaming \(active.pixelWidth)x\(active.pixelHeight)@\(active.refreshRate)Hz (media port \(NeoseiProtocol.defaultMediaPort))")
         await startPipeline()
     }
@@ -632,7 +640,7 @@ final class HostServer {
         }
         guard self.pipeline === pipeline else { return }
         isStreaming = true
-        if displaySleepAssertion == nil { displaySleepAssertion = DisplaySleepAssertion() }
+        power.setStreamingActive(true)
         statsTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
@@ -653,27 +661,6 @@ final class HostServer {
         currentFPS = 0
         currentMbps = 0
         return stopping
-    }
-}
-
-/// Keeps the host's displays awake while a client streams; released on deinit.
-private final class DisplaySleepAssertion {
-    private var id = IOPMAssertionID(0)
-
-    init?() {
-        guard IOPMAssertionCreateWithName(
-            kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
-            IOPMAssertionLevel(kIOPMAssertionLevelOn),
-            "Neosei streaming" as CFString,
-            &id
-        ) == kIOReturnSuccess else {
-            hostLog.error("Failed to create display sleep assertion")
-            return nil
-        }
-    }
-
-    deinit {
-        IOPMAssertionRelease(id)
     }
 }
 

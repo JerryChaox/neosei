@@ -11,6 +11,8 @@ final class InputInjector {
     private var leftDown = false
     private var rightDown = false
     private var lastClick = (time: TimeInterval(0), point: CGPoint.zero, count: Int64(0))
+    /// CGEvent deltas are integral; the fraction rides along to the next move so slow trackpad motion isn't rounded away.
+    private var deltaCarry = CGVector.zero
 
     init(displayID: CGDirectDisplayID) {
         self.displayID = displayID
@@ -28,29 +30,45 @@ final class InputInjector {
             if action == .scroll {
                 pointer(action, scroll: CGVector(dx: dx, dy: dy))
             } else {
-                if action == .move { cursor = clamped(CGPoint(x: cursor.x + dx, y: cursor.y + dy)) }
-                pointer(action, scroll: .zero)
+                if dx != 0 || dy != 0 { cursor = clamped(CGPoint(x: cursor.x + dx, y: cursor.y + dy)) }
+                pointer(action, delta: CGVector(dx: dx, dy: dy))
             }
         case let .key(keyCode, isDown, modifiers):
             let event = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: isDown)
             event?.flags = Self.flags(modifiers)
             event?.post(tap: .cghidEventTap)
         case let .text(text):
-            type(text)
-        case .systemGesture:
-            break
+            Self.typeText(text, source: source)
+        case let .systemGesture(gesture):
+            // Real arrow keys carry Fn, and the Mission Control hotkeys only match with it set.
+            Self.tap(Self.arrowKey(for: gesture), flags: [.maskControl, .maskSecondaryFn], source: source)
         }
     }
 
-    private func pointer(_ action: PointerAction, scroll: CGVector) {
+    /// Types the password and submits it. Static so the lock screen can be answered before any virtual display exists.
+    static func unlockWithPassword(_ password: String) {
+        let source = CGEventSource(stateID: .hidSystemState)
+        typeText(password, source: source)
+        tap(returnKey, source: source)
+    }
+
+    static func tap(_ key: CGKeyCode, flags: CGEventFlags = [], source: CGEventSource? = CGEventSource(stateID: .hidSystemState)) {
+        for isDown in [true, false] {
+            let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: isDown)
+            event?.flags = flags
+            event?.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func pointer(_ action: PointerAction, scroll: CGVector = .zero, delta: CGVector = .zero) {
         switch action {
         case .move:
             if leftDown {
-                postMouse(.leftMouseDragged, button: .left)
+                postMouse(.leftMouseDragged, button: .left, delta: delta)
             } else if rightDown {
-                postMouse(.rightMouseDragged, button: .right)
+                postMouse(.rightMouseDragged, button: .right, delta: delta)
             } else {
-                postMouse(.mouseMoved, button: .left)
+                postMouse(.mouseMoved, button: .left, delta: delta)
             }
         case .down:
             leftDown = true
@@ -76,9 +94,16 @@ final class InputInjector {
         }
     }
 
-    private func postMouse(_ type: CGEventType, button: CGMouseButton, clickCount: Int64 = 1) {
+    private func postMouse(_ type: CGEventType, button: CGMouseButton, clickCount: Int64 = 1, delta: CGVector = .zero) {
         let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: cursor, mouseButton: button)
         event?.setIntegerValueField(.mouseEventClickState, value: clickCount)
+        if delta != .zero {
+            let total = CGVector(dx: deltaCarry.dx + delta.dx, dy: deltaCarry.dy + delta.dy)
+            let whole = CGVector(dx: total.dx.rounded(.towardZero), dy: total.dy.rounded(.towardZero))
+            deltaCarry = CGVector(dx: total.dx - whole.dx, dy: total.dy - whole.dy)
+            event?.setIntegerValueField(.mouseEventDeltaX, value: Int64(whole.dx))
+            event?.setIntegerValueField(.mouseEventDeltaY, value: Int64(whole.dy))
+        }
         event?.post(tap: .cghidEventTap)
     }
 
@@ -90,16 +115,48 @@ final class InputInjector {
         return lastClick.count
     }
 
-    private func type(_ text: String) {
-        let units = Array(text.utf16)
-        // CGEvent carries at most 20 UTF-16 units per keyboard event.
-        for start in stride(from: 0, to: units.count, by: 20) {
-            let chunk = Array(units[start..<min(start + 20, units.count)])
+    private static let returnKey: CGKeyCode = 0x24
+    private static let tabKey: CGKeyCode = 0x30
+    /// CGEvent carries at most 20 UTF-16 units per keyboard event.
+    private static let maxUnitsPerEvent = 20
+
+    /// Line breaks and tabs go out as real key presses; everything else as Unicode payloads, split between scalars
+    /// so a surrogate pair never straddles two events.
+    private static func typeText(_ text: String, source: CGEventSource?) {
+        var chunk: [UInt16] = []
+        func flush() {
+            guard !chunk.isEmpty else { return }
             for isDown in [true, false] {
                 let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: isDown)
+                // Otherwise a modifier still held on the host turns the text into shortcuts.
+                event?.flags = []
                 event?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
                 event?.post(tap: .cghidEventTap)
             }
+            chunk.removeAll(keepingCapacity: true)
+        }
+        for scalar in text.replacingOccurrences(of: "\r\n", with: "\n").unicodeScalars {
+            switch scalar {
+            case "\n", "\r":
+                flush()
+                tap(returnKey, source: source)
+            case "\t":
+                flush()
+                tap(tabKey, source: source)
+            default:
+                if chunk.count + scalar.utf16.count > maxUnitsPerEvent { flush() }
+                chunk.append(contentsOf: scalar.utf16)
+            }
+        }
+        flush()
+    }
+
+    private static func arrowKey(for gesture: SystemGestureAction) -> CGKeyCode {
+        switch gesture {
+        case .missionControl: 126
+        case .spaceLeft: 123
+        case .spaceRight: 124
+        case .appExpose: 125
         }
     }
 

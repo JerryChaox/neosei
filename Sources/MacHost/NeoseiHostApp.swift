@@ -70,9 +70,18 @@ struct HostPopover: View {
                 .toggleStyle(.switch)
                 .controlSize(.mini)
 
+            Toggle("Keep Awake", isOn: Binding(
+                get: { host.power.keepAwakeEnabled },
+                set: { host.power.keepAwakeEnabled = $0 }
+            ))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+
             Toggle("Launch at Login", isOn: Binding(get: { launchAtLogin }, set: setLaunchAtLogin))
                 .toggleStyle(.switch)
                 .controlSize(.mini)
+
+            updateButton
 
             Divider()
 
@@ -98,6 +107,26 @@ struct HostPopover: View {
             permissions.refresh()
             launchAtLogin = SMAppService.mainApp.status == .enabled
             address = HostAddress.preferred()
+            host.updates.checkIfDue()
+        }
+    }
+
+    @ViewBuilder
+    private var updateButton: some View {
+        switch host.updates.state {
+        case let .available(version):
+            Button("Update v\(version)", action: host.updates.openDownload)
+                .buttonStyle(.glass)
+                .controlSize(.small)
+        case .upToDate:
+            Text("Up to Date")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .idle, .checking:
+            Button("Check for Updates", action: host.updates.checkForUpdates)
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .disabled(host.updates.state == .checking)
         }
     }
 

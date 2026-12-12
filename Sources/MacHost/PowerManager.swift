@@ -1,0 +1,166 @@
+import AppKit
+import IOKit.pwr_mgt
+import Observation
+import SharedCore
+import TransportKit
+
+/// Keeps the Mac awake for hosting, carries out remote power actions, and tracks whether the screen is locked.
+@MainActor @Observable
+final class PowerManager {
+    var keepAwakeEnabled: Bool {
+        didSet {
+            guard keepAwakeEnabled != oldValue else { return }
+            UserDefaults.standard.set(keepAwakeEnabled, forKey: Self.keepAwakeKey)
+            updateAssertions()
+            onStateChanged?()
+        }
+    }
+    private(set) var isScreenLocked = PowerManager.queryScreenLocked() {
+        didSet { if isScreenLocked != oldValue { onStateChanged?() } }
+    }
+    /// Read live: the primary interface, and with a private Wi-Fi address its MAC, changes with the network.
+    var primaryMACAddress: String? { Self.primaryMACAddress() }
+
+    /// Fires when the lock state or Keep Awake changes.
+    @ObservationIgnored var onStateChanged: (@MainActor () -> Void)?
+
+    @ObservationIgnored private var isStreamingActive = false
+    @ObservationIgnored private var systemSleepAssertion: IOPMAssertionID?
+    @ObservationIgnored private var displaySleepAssertion: IOPMAssertionID?
+    /// Reused across calls, as IOPMAssertionDeclareUserActivity asks.
+    @ObservationIgnored private var userActivityAssertion = IOPMAssertionID(0)
+    @ObservationIgnored private var lockObservers: [NSObjectProtocol] = []
+
+    private static let keepAwakeKey = "keepAwakeEnabled"
+
+    init() {
+        keepAwakeEnabled = UserDefaults.standard.bool(forKey: Self.keepAwakeKey)
+        updateAssertions()
+        lockObservers = [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)].map { name, locked in
+            DistributedNotificationCenter.default().addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.isScreenLocked = locked }
+            }
+        }
+    }
+
+    isolated deinit {
+        lockObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
+        [systemSleepAssertion, displaySleepAssertion].compactMap { $0 }.forEach { IOPMAssertionRelease($0) }
+    }
+
+    func setStreamingActive(_ active: Bool) {
+        guard active != isStreamingActive else { return }
+        isStreamingActive = active
+        updateAssertions()
+    }
+
+    // MARK: - Remote Actions
+
+    func perform(_ action: PowerAction) {
+        switch action {
+        case .lock: lockScreen()
+        case .displaySleep: Self.pmset("displaysleepnow")
+        case .sleep: Self.pmset("sleepnow")
+        case .wake: wakeDisplay()
+        case .setKeepAwakeOn: keepAwakeEnabled = true
+        case .setKeepAwakeOff: keepAwakeEnabled = false
+        }
+    }
+
+    /// The password is only ever handed to the event stream — never logged or stored.
+    func unlockSession(password: String) {
+        wakeDisplay()
+        Task {
+            // The lock screen's password field takes focus a moment after the display wakes.
+            try? await Task.sleep(for: .milliseconds(400))
+            // Typed into an unlocked session, the password would land in whatever app is frontmost.
+            guard Self.queryScreenLocked() else { return }
+            InputInjector.unlockWithPassword(password)
+        }
+    }
+
+    private func lockScreen() {
+        // What the Apple menu's Lock Screen calls; private, so resolved at runtime with the ⌃⌘Q shortcut as fallback.
+        if let login = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/A/login", RTLD_LAZY),
+           let symbol = dlsym(login, "SACLockScreenImmediate") {
+            unsafeBitCast(symbol, to: (@convention(c) () -> Void).self)()
+        } else {
+            InputInjector.tap(12, flags: [.maskControl, .maskCommand])
+        }
+    }
+
+    private func wakeDisplay() {
+        IOPMAssertionDeclareUserActivity("Neosei remote wake" as CFString, kIOPMUserActiveLocal, &userActivityAssertion)
+    }
+
+    private static func pmset(_ verb: String) {
+        let process = Process()
+        process.executableURL = URL(filePath: "/usr/bin/pmset")
+        process.arguments = [verb]
+        do {
+            try process.run()
+        } catch {
+            hostLog.error("pmset \(verb, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    // MARK: - Sleep Assertions
+
+    private func updateAssertions() {
+        Self.hold(kIOPMAssertionTypePreventUserIdleSystemSleep, if: keepAwakeEnabled || isStreamingActive, in: &systemSleepAssertion)
+        Self.hold(kIOPMAssertionTypePreventUserIdleDisplaySleep, if: isStreamingActive, in: &displaySleepAssertion)
+    }
+
+    private static func hold(_ type: String, if wanted: Bool, in assertion: inout IOPMAssertionID?) {
+        if wanted, assertion == nil {
+            var id = IOPMAssertionID(0)
+            if IOPMAssertionCreateWithName(type as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "Neosei" as CFString, &id) == kIOReturnSuccess {
+                assertion = id
+            } else {
+                hostLog.error("Failed to create \(type, privacy: .public) assertion")
+            }
+        } else if !wanted, let id = assertion {
+            IOPMAssertionRelease(id)
+            assertion = nil
+        }
+    }
+
+    // MARK: - System State
+
+    private static func queryScreenLocked() -> Bool {
+        (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
+    }
+
+    /// The MAC (`aa:bb:cc:dd:ee:ff`) of the `en*` interface carrying the LAN IPv4, else of the lowest active `en*`.
+    static func primaryMACAddress() -> String? {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let head else { return nil }
+        defer { freeifaddrs(head) }
+
+        var macs: [String: String] = [:]
+        var lanInterfaces: Set<String> = []
+        for entry in sequence(first: head, next: { $0.pointee.ifa_next }) {
+            let flags = Int32(entry.pointee.ifa_flags)
+            let name = String(cString: entry.pointee.ifa_name)
+            guard name.hasPrefix("en"), flags & IFF_UP != 0, flags & IFF_RUNNING != 0, let addr = entry.pointee.ifa_addr else { continue }
+            switch Int32(addr.pointee.sa_family) {
+            case AF_LINK:
+                macs[name] = addr.withMemoryRebound(to: sockaddr_dl.self, capacity: 1) { link -> String? in
+                    guard link.pointee.sdl_alen == 6 else { return nil }
+                    // LLADDR(): the address follows the interface name inside sdl_data.
+                    let offset = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data)! + Int(link.pointee.sdl_nlen)
+                    let bytes = UnsafeRawBufferPointer(start: UnsafeRawPointer(link) + offset, count: 6)
+                    guard bytes.contains(where: { $0 != 0 }) else { return nil }
+                    return bytes.map { String(format: "%02x", $0) }.joined(separator: ":")
+                }
+            case AF_INET:
+                let ip = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { String(cString: inet_ntoa($0.pointee.sin_addr)) }
+                if !ip.hasPrefix("169.254."), !EmbeddedTailscale.isTailscaleAddress(ip) { lanInterfaces.insert(name) }
+            default:
+                break
+            }
+        }
+        let candidates = macs.keys.sorted()
+        return (candidates.first(where: lanInterfaces.contains) ?? candidates.first).flatMap { macs[$0] }
+    }
+}
