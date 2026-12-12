@@ -407,7 +407,7 @@ final class ClientSession {
 
     private func handle(_ message: ControlMessage) {
         switch message {
-        case let .welcome(version, hostName, display, hostMediaPort, tailscaleHosts):
+        case let .welcome(version, hostName, display, hostMediaPort, tailscaleHosts, _):
             guard version == NeoseiProtocol.version else {
                 fail("Protocol v\(version)")
                 return
@@ -444,7 +444,7 @@ final class ClientSession {
             connectionState = .sessionBusy(hostName: hostName, activeClientName: activeClientName)
         case let .ping(nonce, sentAtUs):
             control?.send(.pong(nonce: nonce, clientSentAtUs: sentAtUs, serverReceivedAtUs: Self.nowUs))
-        case .hello, .input, .requestIDR, .requestPreview, .previewFrame, .setCursorVisible, .authChallenge, .authResponse, .authResult:
+        case .hello, .input, .requestIDR, .requestPreview, .previewFrame, .setCursorVisible, .authChallenge, .authResponse, .authResult, .powerAction, .unlockSession, .hostState:
             break
         }
     }

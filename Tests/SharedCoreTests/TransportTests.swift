@@ -36,7 +36,7 @@ import TransportKit
         }, onClose: { _ in })
     }
 
-    if case let .welcome(ver, hostName, activeDisplay, _, tsHosts) = welcome {
+    if case let .welcome(ver, hostName, activeDisplay, _, tsHosts, _) = welcome {
         #expect(ver == 1)
         #expect(hostName == "Echo-iPhone")
         #expect(activeDisplay == spec)
@@ -78,6 +78,38 @@ import TransportKit
     #expect(received.payload == expectedPayload)
     #expect(received.flags.contains(.keyframe))
     #expect(received.timestampUs == 999_001)
+}
+
+@Test func v11ControlMessagesRoundTrip() throws {
+    let spec = DisplaySpec(pixelWidth: 1180, pixelHeight: 2556, scale: 3.0, refreshRate: 60)
+    let messages: [ControlMessage] = [
+        .input(.systemGesture(.missionControl)),
+        .input(.systemGesture(.spaceLeft)),
+        .input(.systemGesture(.spaceRight)),
+        .input(.systemGesture(.appExpose)),
+        .powerAction(.lock),
+        .powerAction(.setKeepAwakeOff),
+        .unlockSession(password: "hunter2"),
+        .hostState(isLocked: true, keepAwake: false, macAddress: "aa:bb:cc:dd:ee:ff"),
+        .hostState(isLocked: false, keepAwake: true, macAddress: nil),
+        .welcome(protocolVersion: 1, hostName: "Mac mini", activeDisplay: spec, mediaUDPPort: 47911, tailscaleHosts: ["100.64.0.1"], macAddress: "aa:bb:cc:dd:ee:ff"),
+        .welcome(protocolVersion: 1, hostName: "Mac mini", activeDisplay: spec, mediaUDPPort: 47911)
+    ]
+    for msg in messages {
+        let decoded = try ControlFraming.decodePayload(try JSONEncoder().encode(msg))
+        #expect(decoded == msg)
+    }
+}
+
+/// A v1.0 host's `.welcome` has no `macAddress` key; a v1.1 client must still decode it.
+@Test func welcomeFromV10HostDecodesWithoutMacAddress() throws {
+    let spec = DisplaySpec(pixelWidth: 1180, pixelHeight: 2556, scale: 3.0, refreshRate: 60)
+    let v11 = ControlMessage.welcome(protocolVersion: 1, hostName: "Mac mini", activeDisplay: spec, mediaUDPPort: 47911, tailscaleHosts: ["100.64.0.1"], macAddress: "aa:bb:cc:dd:ee:ff")
+    var json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(v11)) as? [String: [String: Any]])
+    #expect(json["welcome"]?.removeValue(forKey: "macAddress") != nil)
+
+    let decoded = try ControlFraming.decodePayload(JSONSerialization.data(withJSONObject: json))
+    #expect(decoded == .welcome(protocolVersion: 1, hostName: "Mac mini", activeDisplay: spec, mediaUDPPort: 47911, tailscaleHosts: ["100.64.0.1"]))
 }
 
 private final class LockedBox<T: Sendable>: @unchecked Sendable {

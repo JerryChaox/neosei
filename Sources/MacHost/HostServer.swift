@@ -284,7 +284,7 @@ final class HostServer {
             endSession()
         case .requestPreview:
             servePreview(maxWidth: Self.previewDefaultWidth, requesterClientID: activeClientID, to: source, closeAfter: false)
-        case .welcome, .pong, .previewFrame, .sessionBusy, .authChallenge, .authResponse, .authResult:
+        case .welcome, .pong, .previewFrame, .sessionBusy, .authChallenge, .authResponse, .authResult, .powerAction, .unlockSession, .hostState:
             break
         }
     }

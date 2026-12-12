@@ -65,6 +65,10 @@ public struct KeyModifiers: OptionSet, Codable, Sendable, Equatable {
     public static let command = KeyModifiers(rawValue: 1 << 3)
 }
 
+public enum SystemGestureAction: String, Codable, Sendable {
+    case missionControl, spaceLeft, spaceRight, appExpose
+}
+
 public enum InputEvent: Codable, Sendable, Equatable {
     /// Absolute normalized coordinates [0.0, 1.0] in virtual display space (Direct Touch mode).
     case absolutePointer(action: PointerAction, x: Double, y: Double, deltaX: Double = 0, deltaY: Double = 0)
@@ -74,16 +78,21 @@ public enum InputEvent: Codable, Sendable, Equatable {
     case key(keyCode: UInt16, isDown: Bool, modifiers: KeyModifiers)
     /// Direct Unicode text input (for iOS software keyboard / IME).
     case text(String)
+    case systemGesture(SystemGestureAction)
 }
 
 // MARK: - Control Channel Messages
+
+public enum PowerAction: String, Codable, Sendable {
+    case lock, displaySleep, sleep, wake, setKeepAwakeOn, setKeepAwakeOff
+}
 
 public enum ControlMessage: Codable, Sendable, Equatable {
     case authChallenge(hostID: String, hostName: String, nonce: Data, ephemeralPublicKey: Data)
     case authResponse(clientID: String, clientName: String, publicKey: Data, ephemeralPublicKey: Data, signature: Data, autoTrustProof: Data?, pairingCode: String?, requestApproval: Bool? = nil)
     case authResult(accepted: Bool, reason: String?)
     case hello(protocolVersion: UInt16, clientName: String, display: DisplaySpec, mediaUDPPort: UInt16, forceTakeOver: Bool? = nil)
-    case welcome(protocolVersion: UInt16, hostName: String, activeDisplay: DisplaySpec, mediaUDPPort: UInt16, tailscaleHosts: [String]? = nil)
+    case welcome(protocolVersion: UInt16, hostName: String, activeDisplay: DisplaySpec, mediaUDPPort: UInt16, tailscaleHosts: [String]? = nil, macAddress: String? = nil)
     case sessionBusy(hostName: String, activeClientName: String)
     case requestPreview(maxWidth: Int)
     case previewFrame(hostName: String, width: Int, height: Int, jpegData: Data, activeClientName: String? = nil)
@@ -95,6 +104,9 @@ public enum ControlMessage: Codable, Sendable, Equatable {
     case ping(nonce: UInt64, sentAtUs: UInt64)
     case pong(nonce: UInt64, clientSentAtUs: UInt64, serverReceivedAtUs: UInt64)
     case bye(reason: String)
+    case powerAction(PowerAction)
+    case unlockSession(password: String)
+    case hostState(isLocked: Bool, keepAwake: Bool, macAddress: String?)
 }
 
 // MARK: - Media Packet Header (20 bytes, big-endian)

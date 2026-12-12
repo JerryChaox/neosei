@@ -37,6 +37,8 @@ final class InputInjector {
             event?.post(tap: .cghidEventTap)
         case let .text(text):
             type(text)
+        case .systemGesture:
+            break
         }
     }
 

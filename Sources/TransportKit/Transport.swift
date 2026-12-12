@@ -33,13 +33,15 @@ public struct DiscoveredHost: Identifiable, Hashable, Sendable {
     public let host: String
     public let port: UInt16
     public let route: ConnectionRoute
+    public let macAddress: String?
 
-    public init(id: String, name: String, host: String, port: UInt16 = NeoseiProtocol.defaultControlPort, route: ConnectionRoute) {
+    public init(id: String, name: String, host: String, port: UInt16 = NeoseiProtocol.defaultControlPort, route: ConnectionRoute, macAddress: String? = nil) {
         self.id = id
         self.name = name
         self.host = host
         self.port = port
         self.route = route
+        self.macAddress = macAddress
     }
 }
 
@@ -263,6 +265,7 @@ public final class ControlServer: @unchecked Sendable {
         hostID: String? = nil,
         lanIPv4: String? = nil,
         tailscaleHosts: [String] = [],
+        macAddress: String? = nil,
         onReady: (@Sendable (UInt16) -> Void)? = nil,
         onAccept: @escaping @Sendable (ControlSession) -> Void
     ) throws {
@@ -279,7 +282,8 @@ public final class ControlServer: @unchecked Sendable {
                 serviceName: serviceName,
                 hostID: hostID,
                 lanIPv4: lanIPv4,
-                tailscaleHosts: tailscaleHosts
+                tailscaleHosts: tailscaleHosts,
+                macAddress: macAddress
             )
         }
         listener.stateUpdateHandler = { [weak listener] state in
@@ -299,13 +303,15 @@ public final class ControlServer: @unchecked Sendable {
         serviceName: String,
         hostID: String?,
         lanIPv4: String?,
-        tailscaleHosts: [String]
+        tailscaleHosts: [String],
+        macAddress: String? = nil
     ) {
         let service = Self.makeService(
             serviceName: serviceName,
             hostID: hostID,
             lanIPv4: lanIPv4,
-            tailscaleHosts: tailscaleHosts
+            tailscaleHosts: tailscaleHosts,
+            macAddress: macAddress
         )
         queue.async { [weak self] in
             self?.listener?.service = service
@@ -316,7 +322,8 @@ public final class ControlServer: @unchecked Sendable {
         serviceName: String,
         hostID: String?,
         lanIPv4: String?,
-        tailscaleHosts: [String]
+        tailscaleHosts: [String],
+        macAddress: String? = nil
     ) -> NWListener.Service {
         var txt = NWTXTRecord()
         if let hostID, !hostID.isEmpty {
@@ -328,6 +335,9 @@ public final class ControlServer: @unchecked Sendable {
         let cleanTS = tailscaleHosts.filter { !$0.isEmpty }
         if !cleanTS.isEmpty {
             txt["ts"] = cleanTS.joined(separator: ",")
+        }
+        if let macAddress, !macAddress.isEmpty {
+            txt["mac"] = macAddress
         }
         return NWListener.Service(name: serviceName, type: NeoseiProtocol.bonjourServiceType, txtRecord: txt)
     }
