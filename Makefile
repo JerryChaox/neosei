@@ -2,10 +2,13 @@ CONFIGURATION ?= Release
 DERIVED_DATA ?= DerivedData
 TEAM_ID ?=
 BUNDLE_ID ?=
+DEV_ID_SIGN ?= Developer ID Application: Jiawei Chen (ZYLPX62WWQ)
+NOTARY_PROFILE ?= neosei-notary
+BUILD_NUMBER ?=
 
-XCODE_OVERRIDES := $(if $(TEAM_ID),DEVELOPMENT_TEAM=$(TEAM_ID)) $(if $(BUNDLE_ID),PRODUCT_BUNDLE_IDENTIFIER=$(BUNDLE_ID))
+XCODE_OVERRIDES := $(if $(TEAM_ID),DEVELOPMENT_TEAM=$(TEAM_ID)) $(if $(BUNDLE_ID),PRODUCT_BUNDLE_IDENTIFIER=$(BUNDLE_ID)) $(if $(BUILD_NUMBER),CURRENT_PROJECT_VERSION=$(BUILD_NUMBER))
 
-.PHONY: help bootstrap tsnet tsnet-force xcodeproj open macos ios dmg install-macos test clean
+.PHONY: help bootstrap tsnet tsnet-force xcodeproj open macos ios dmg notarize-dmg testflight install-macos test clean
 
 help:
 	@echo "Neosei build targets:"
@@ -14,6 +17,8 @@ help:
 	@echo "  make macos         Build macOS Neosei.app (supports TEAM_ID=... BUNDLE_ID=...)"
 	@echo "  make ios           Build iOS Neosei.app   (supports TEAM_ID=... BUNDLE_ID=...)"
 	@echo "  make dmg           Build macOS Release app and package dist/Neosei.dmg"
+	@echo "  make notarize-dmg  Build, Developer ID sign, Apple-notarize, and staple dist/Neosei.dmg"
+	@echo "  make testflight    Archive iOS Release app and upload to TestFlight (optional BUILD_NUMBER=N)"
 	@echo "  make install-macos Build macOS Release app, install to /Applications, and launch"
 	@echo "  make test          Run Swift package tests (auto-builds tsnet if needed)"
 	@echo "  make tsnet-force   Force rebuild Vendor/NeoseiTailscale.xcframework"
@@ -59,6 +64,49 @@ dmg: macos
 	@hdiutil create -volname "Neosei" -srcfolder /tmp/neosei-dmg-stage -ov -format UDZO dist/Neosei.dmg
 	@rm -rf /tmp/neosei-dmg-stage
 	@ls -lh dist/Neosei.dmg
+
+notarize-dmg: macos
+	@mkdir -p dist /tmp/neosei-notarize-stage
+	@rm -rf /tmp/neosei-notarize-stage/* dist/Neosei.dmg
+	@ditto "$(DERIVED_DATA)/Build/Products/$(CONFIGURATION)/Neosei.app" /tmp/neosei-notarize-stage/Neosei.app
+	codesign --force --deep --options runtime --timestamp --sign "$(DEV_ID_SIGN)" /tmp/neosei-notarize-stage/Neosei.app
+	codesign --verify --deep --strict /tmp/neosei-notarize-stage/Neosei.app
+	@ln -s /Applications /tmp/neosei-notarize-stage/Applications
+	@hdiutil create -volname "Neosei" -srcfolder /tmp/neosei-notarize-stage -ov -format UDZO dist/Neosei.dmg
+	@rm -rf /tmp/neosei-notarize-stage
+	codesign --force --timestamp --sign "$(DEV_ID_SIGN)" dist/Neosei.dmg
+	xcrun notarytool submit dist/Neosei.dmg --keychain-profile "$(NOTARY_PROFILE)" --wait
+	xcrun stapler staple dist/Neosei.dmg
+	xcrun stapler validate dist/Neosei.dmg
+	@ls -lh dist/Neosei.dmg
+
+testflight: xcodeproj
+	@rm -rf dist/Neosei-iOS.xcarchive dist/tf-export
+	@mkdir -p dist
+	xcodebuild -project Neosei.xcodeproj \
+		-scheme Neosei_iOS \
+		-configuration Release \
+		-destination 'generic/platform=iOS' \
+		-derivedDataPath $(DERIVED_DATA) \
+		-archivePath dist/Neosei-iOS.xcarchive \
+		-allowProvisioningUpdates \
+		$(XCODE_OVERRIDES) \
+		archive
+	@printf '%s\n' \
+		'<?xml version="1.0" encoding="UTF-8"?>' \
+		'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+		'<plist version="1.0"><dict>' \
+		'<key>method</key><string>app-store-connect</string>' \
+		'<key>destination</key><string>upload</string>' \
+		'<key>signingStyle</key><string>automatic</string>' \
+		'<key>uploadSymbols</key><true/>' \
+		'<key>manageAppVersionAndBuildNumber</key><true/>' \
+		'</dict></plist>' > dist/ExportOptions-TestFlight.plist
+	xcodebuild -exportArchive \
+		-archivePath dist/Neosei-iOS.xcarchive \
+		-exportOptionsPlist dist/ExportOptions-TestFlight.plist \
+		-exportPath dist/tf-export \
+		-allowProvisioningUpdates
 
 install-macos: macos
 	@pkill -x Neosei 2>/dev/null || true
