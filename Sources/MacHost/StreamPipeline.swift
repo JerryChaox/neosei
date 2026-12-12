@@ -62,7 +62,8 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         VTCompressionSessionInvalidate(encoder)
     }
 
-    func start() async throws {
+    @discardableResult
+    func start() async throws -> CGDirectDisplayID {
         let display = try await locateDisplay()
         let config = SCStreamConfiguration()
         config.width = width
@@ -88,17 +89,18 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             }
             return stopped
         }
-        guard !alreadyStopped else { return }
+        guard !alreadyStopped else { return display.displayID }
         try await stream.startCapture()
         if lock.withLock({ stopped }) {
             try? await stream.stopCapture()
-            return
+            return display.displayID
         }
         // A static desktop yields a single frame; if its packets drop the client would stay black.
         captureQueue.asyncAfter(deadline: .now() + .milliseconds(400)) { [weak self] in
             guard let self, self.lock.withLock({ self.emittedFrames <= 1 }) else { return }
             self.resendLatestAsKeyframe()
         }
+        return display.displayID
     }
 
     func stop() async {
@@ -185,12 +187,24 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     // MARK: - Capture
 
     /// WindowServer registers a fresh virtual display asynchronously, so SCK may not list it yet.
+    /// When physical displays mirror onto the virtual display, SCK may expose either the virtual display ID
+    /// directly or the mirrored/primary display ID in the mirror set.
     private func locateDisplay() async throws -> SCDisplay {
         for attempt in 0..<10 {
             if attempt > 0 { try await Task.sleep(for: .milliseconds(150)) }
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             if let display = content.displays.first(where: { $0.displayID == displayID }) {
                 return display
+            }
+            if let mirrored = content.displays.first(where: { CGDisplayMirrorsDisplay($0.displayID) == displayID }) {
+                return mirrored
+            }
+            if CGDisplayIsInMirrorSet(displayID) != 0 {
+                let primary = CGDisplayPrimaryDisplay(displayID)
+                let main = CGMainDisplayID()
+                if let display = content.displays.first(where: { $0.displayID == primary || $0.displayID == main }) {
+                    return display
+                }
             }
         }
         throw NSError(domain: "StreamPipeline", code: 1, userInfo: [NSLocalizedDescriptionKey: "Virtual display \(displayID) not visible to ScreenCaptureKit"])
@@ -417,5 +431,191 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2))
         VTCompressionSessionPrepareToEncodeFrames(session)
         return session
+    }
+}
+
+/// Mirrors online physical displays onto Neosei's virtual display as master during an active stream so Macs with
+/// screens share their real desktop instead of a blank secondary space. Uses `.forSession` configuration so macOS
+/// restores native display geometry automatically even on crash, and explicitly restores on `stop()` / `deinit`.
+final class DisplayMirror: @unchecked Sendable {
+    private static let neoseiVendorID: UInt32 = 0x4E53        // "NS" (CVirtualDisplayBridge)
+    private static let unknownVendorID: UInt32 = 0x756E6B6E   // "unkn" (macOS headless framebuffer)
+    private static let virtualModelID: UInt32 = 0x76697274    // "virt" (macOS headless/virtual display)
+
+    private let lock = NSLock()
+    private var masterDisplayID: CGDirectDisplayID = kCGNullDirectDisplay
+    private var mirroredDisplayIDs: [CGDirectDisplayID] = []
+    private var originalModes: [CGDirectDisplayID: CGDisplayMode] = [:]
+
+    /// Online non-virtual displays present before creating a virtual display.
+    /// Returns an empty list on headless Macs (where only macOS's synthetic `unkn/virt` framebuffer or no display exists).
+    static func onlinePhysicalDisplays() -> [CGDirectDisplayID] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success else { return [] }
+        return ids.prefix(Int(count)).filter { id in
+            let vendor = CGDisplayVendorNumber(id)
+            let model = CGDisplayModelNumber(id)
+            if vendor == neoseiVendorID { return false }
+            if vendor == unknownVendorID && model == virtualModelID { return false }
+            return true
+        }
+    }
+
+    var isMirrored: Bool {
+        lock.withLock { !mirroredDisplayIDs.isEmpty }
+    }
+
+    /// Mirrors `physicalDisplayIDs` onto `masterDisplayID`. No-op when `physicalDisplayIDs` is empty (headless Mac).
+    @discardableResult
+    func activate(
+        masterDisplayID: CGDirectDisplayID,
+        physicalDisplayIDs: [CGDirectDisplayID],
+        pixelWidth: Int,
+        pixelHeight: Int,
+        hiDPI: Bool
+    ) async -> Bool {
+        let targets = physicalDisplayIDs.filter { $0 != masterDisplayID }
+        guard !targets.isEmpty else { return false }
+
+        // WindowServer registers a freshly created CGVirtualDisplay asynchronously.
+        for _ in 0..<20 {
+            if CGDisplayIsOnline(masterDisplayID) != 0 { break }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        guard CGDisplayIsOnline(masterDisplayID) != 0 else {
+            hostLog.warning("Virtual display \(masterDisplayID, privacy: .public) not online; skipping display mirror")
+            return false
+        }
+
+        // Snapshot each physical display's native mode before mirroring so `stop()` restores exact native bounds
+        // immediately while Neosei stays alive in the menu bar.
+        var savedModes: [CGDirectDisplayID: CGDisplayMode] = [:]
+        for physID in targets {
+            if let mode = CGDisplayCopyDisplayMode(physID) {
+                savedModes[physID] = mode
+            }
+        }
+
+        var preferredMode: CGDisplayMode?
+        for attempt in 0..<4 {
+            if attempt > 0 { try? await Task.sleep(for: .milliseconds(50)) }
+            if let mode = Self.matchingMode(for: masterDisplayID, pixelWidth: pixelWidth, pixelHeight: pixelHeight, hiDPI: hiDPI) {
+                preferredMode = mode
+                break
+            }
+        }
+        guard applyMirror(master: masterDisplayID, slaves: targets, masterMode: preferredMode) else { return false }
+        lock.withLock {
+            self.masterDisplayID = masterDisplayID
+            self.mirroredDisplayIDs = targets
+            self.originalModes = savedModes
+        }
+        // Brief settle so WindowServer finalizes mirror bounds and SCShareableContent sees the mirror set.
+        try? await Task.sleep(for: .milliseconds(150))
+        hostLog.info("Mirrored \(targets.count, privacy: .public) physical display(s) onto virtual display \(masterDisplayID, privacy: .public)")
+        return true
+    }
+
+    /// Re-applies the mirror set and selects the newly applied mode after a virtual display resize.
+    func ensureMirrored(pixelWidth: Int, pixelHeight: Int, hiDPI: Bool) async {
+        let (master, targets) = lock.withLock { (masterDisplayID, mirroredDisplayIDs) }
+        guard master != kCGNullDirectDisplay, !targets.isEmpty else { return }
+        // Give CGVirtualDisplay.applySettings a moment to publish the updated mode list.
+        var preferredMode: CGDisplayMode?
+        for attempt in 0..<8 {
+            if attempt > 0 { try? await Task.sleep(for: .milliseconds(50)) }
+            if let mode = Self.matchingMode(for: master, pixelWidth: pixelWidth, pixelHeight: pixelHeight, hiDPI: hiDPI) {
+                preferredMode = mode
+                break
+            }
+        }
+        let needsMirror = targets.contains(where: { CGDisplayMirrorsDisplay($0) != master })
+        let currentMode = CGDisplayCopyDisplayMode(master)
+        let needsMode = preferredMode.map {
+            currentMode?.pixelWidth != $0.pixelWidth || currentMode?.pixelHeight != $0.pixelHeight || currentMode?.width != $0.width
+        } ?? false
+        guard needsMirror || needsMode else { return }
+        if applyMirror(master: master, slaves: targets, masterMode: preferredMode) {
+            try? await Task.sleep(for: .milliseconds(100))
+            hostLog.info("Updated mirrored virtual display \(master, privacy: .public) to \(pixelWidth, privacy: .public)x\(pixelHeight, privacy: .public)")
+        }
+    }
+
+    /// Explicitly un-mirrors every physical display and restores its pre-mirror native display mode before releasing the virtual display.
+    func stop() {
+        let (targets, savedModes): ([CGDirectDisplayID], [CGDirectDisplayID: CGDisplayMode]) = lock.withLock {
+            let current = mirroredDisplayIDs
+            let modes = originalModes
+            mirroredDisplayIDs = []
+            originalModes = [:]
+            masterDisplayID = kCGNullDirectDisplay
+            return (current, modes)
+        }
+        guard !targets.isEmpty else { return }
+
+        var config: CGDisplayConfigRef?
+        let beginErr = CGBeginDisplayConfiguration(&config)
+        guard beginErr == .success, let config else {
+            hostLog.error("CGBeginDisplayConfiguration failed on un-mirror: \(beginErr.rawValue, privacy: .public)")
+            return
+        }
+        for physID in targets {
+            CGConfigureDisplayMirrorOfDisplay(config, physID, kCGNullDirectDisplay)
+            if let nativeMode = savedModes[physID] {
+                CGConfigureDisplayWithDisplayMode(config, physID, nativeMode, nil)
+            }
+        }
+        let completeErr = CGCompleteDisplayConfiguration(config, .forSession)
+        if completeErr != .success {
+            CGCancelDisplayConfiguration(config)
+            hostLog.error("CGCompleteDisplayConfiguration failed on un-mirror: \(completeErr.rawValue, privacy: .public)")
+        } else {
+            hostLog.info("Restored \(targets.count, privacy: .public) physical display(s) to native geometry")
+        }
+    }
+
+    deinit {
+        stop()
+    }
+
+    private func applyMirror(master: CGDirectDisplayID, slaves: [CGDirectDisplayID], masterMode: CGDisplayMode?) -> Bool {
+        var config: CGDisplayConfigRef?
+        let beginErr = CGBeginDisplayConfiguration(&config)
+        guard beginErr == .success, let config else {
+            hostLog.error("CGBeginDisplayConfiguration failed: \(beginErr.rawValue, privacy: .public)")
+            return false
+        }
+        if let masterMode {
+            CGConfigureDisplayWithDisplayMode(config, master, masterMode, nil)
+        }
+        for physID in slaves {
+            let err = CGConfigureDisplayMirrorOfDisplay(config, physID, master)
+            if err != .success {
+                hostLog.error("CGConfigureDisplayMirrorOfDisplay(\(physID, privacy: .public) -> \(master, privacy: .public)) failed: \(err.rawValue, privacy: .public)")
+                CGCancelDisplayConfiguration(config)
+                return false
+            }
+        }
+        let completeErr = CGCompleteDisplayConfiguration(config, .forSession)
+        if completeErr != .success {
+            CGCancelDisplayConfiguration(config)
+            hostLog.error("CGCompleteDisplayConfiguration(.forSession) failed: \(completeErr.rawValue, privacy: .public)")
+            return false
+        }
+        return true
+    }
+
+    private static func matchingMode(for displayID: CGDirectDisplayID, pixelWidth: Int, pixelHeight: Int, hiDPI: Bool) -> CGDisplayMode? {
+        let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+        guard let modes = CGDisplayCopyAllDisplayModes(displayID, options) as? [CGDisplayMode] else { return nil }
+        let alignedW = pixelWidth % 2 == 0 ? pixelWidth : pixelWidth + 1
+        let alignedH = pixelHeight % 2 == 0 ? pixelHeight : pixelHeight + 1
+        if hiDPI {
+            if let exactHiDPI = modes.first(where: { $0.pixelWidth == alignedW && $0.pixelHeight == alignedH && $0.width == alignedW / 2 && $0.height == alignedH / 2 }) {
+                return exactHiDPI
+            }
+        }
+        return modes.first(where: { $0.pixelWidth == alignedW && $0.pixelHeight == alignedH })
     }
 }

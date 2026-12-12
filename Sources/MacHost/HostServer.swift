@@ -33,6 +33,7 @@ final class HostServer {
     @ObservationIgnored private var pendingConnections: [ObjectIdentifier: PendingConnection] = [:]
     @ObservationIgnored private lazy var approvalHUD = TrustApprovalHUD()
     @ObservationIgnored private var display: NSVirtualDisplayHandle?
+    @ObservationIgnored private var displayMirror: DisplayMirror?
     @ObservationIgnored private var pipeline: StreamPipeline?
     @ObservationIgnored private var input: InputInjector?
     @ObservationIgnored private var statsTask: Task<Void, Never>?
@@ -478,10 +479,13 @@ final class HostServer {
         // Invalidating the display under a live SCStream makes it fail with "no displays to capture".
         let stopping = stopPipeline()
         let oldDisplay = display
+        let oldMirror = displayMirror
         let oldSession = session
         display = nil
+        displayMirror = nil
         Task {
             await stopping?.value
+            oldMirror?.stop()
             oldDisplay?.invalidate()
         }
         mediaServer?.closeClient()
@@ -552,9 +556,13 @@ final class HostServer {
     private func beginStreaming(spec: DisplaySpec, clientHost: String, mediaPort: UInt16, for source: ControlSession) async {
         guard source === session else { return }
         await stopPipeline()?.value
+        displayMirror?.stop()
+        displayMirror = nil
         display?.invalidate()
         display = nil
         guard source === session else { return }
+
+        let physicalDisplays = DisplayMirror.onlinePhysicalDisplays()
 
         let handle: NSVirtualDisplayHandle
         do {
@@ -572,6 +580,20 @@ final class HostServer {
             return
         }
         display = handle
+
+        let mirror = DisplayMirror()
+        displayMirror = mirror
+        await mirror.activate(
+            masterDisplayID: handle.displayID,
+            physicalDisplayIDs: physicalDisplays,
+            pixelWidth: Int(handle.pixelWidth),
+            pixelHeight: Int(handle.pixelHeight),
+            hiDPI: spec.scale >= 2.0
+        )
+        guard source === session, display === handle else {
+            mirror.stop()
+            return
+        }
         input = InputInjector(displayID: handle.displayID)
 
         let active = DisplaySpec(
@@ -606,6 +628,13 @@ final class HostServer {
             endSession()
             return
         }
+        await displayMirror?.ensureMirrored(
+            pixelWidth: Int(handle.pixelWidth),
+            pixelHeight: Int(handle.pixelHeight),
+            hiDPI: spec.scale >= 2.0
+        )
+        guard display === handle else { return }
+        input?.updateDisplay()
         await startPipeline()
     }
 
@@ -626,8 +655,9 @@ final class HostServer {
             return
         }
         self.pipeline = pipeline
+        let capturedDisplayID: CGDirectDisplayID
         do {
-            try await pipeline.start()
+            capturedDisplayID = try await pipeline.start()
         } catch {
             hostLog.error("Capture start failed: \(error.localizedDescription, privacy: .public)")
             if self.pipeline === pipeline {
@@ -639,6 +669,7 @@ final class HostServer {
             return
         }
         guard self.pipeline === pipeline else { return }
+        input?.updateDisplay(capturedDisplayID)
         isStreaming = true
         power.setStreamingActive(true)
         statsTask = Task { [weak self] in

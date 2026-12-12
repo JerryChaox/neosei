@@ -5,7 +5,7 @@ import SharedCore
 /// Posts remote input as CGEvents confined to the virtual display's global bounds.
 @MainActor
 final class InputInjector {
-    private let displayID: CGDirectDisplayID
+    private var displayID: CGDirectDisplayID
     private let source = CGEventSource(stateID: .hidSystemState)
     private var cursor: CGPoint
     private var leftDown = false
@@ -18,6 +18,21 @@ final class InputInjector {
         self.displayID = displayID
         let bounds = CGDisplayBounds(displayID)
         cursor = CGPoint(x: bounds.midX, y: bounds.midY)
+    }
+
+    /// Refreshes the target display ID and re-clamps the tracked cursor after mirroring or display resize.
+    func updateDisplay(_ newDisplayID: CGDirectDisplayID? = nil) {
+        if let newDisplayID {
+            displayID = newDisplayID
+        }
+        let bounds = CGDisplayBounds(displayID)
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        if !bounds.contains(cursor) {
+            cursor = CGPoint(x: bounds.midX, y: bounds.midY)
+        } else {
+            cursor = clamped(cursor)
+        }
+        deltaCarry = .zero
     }
 
     func inject(_ event: InputEvent) {
