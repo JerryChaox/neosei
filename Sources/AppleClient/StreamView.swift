@@ -31,9 +31,9 @@ struct StreamView: View {
         self.directory = directory
         self.onRequestBiometricUnlock = onRequestBiometricUnlock
         self.onExit = onExit
-        var learnedMacAddress: (@MainActor (String, String) -> Void)?
-        if let onLearnedMacAddress {
-            learnedMacAddress = { hostID, macAddress in onLearnedMacAddress(hostID, macAddress) }
+        let learnedMacAddress: @MainActor (String, String) -> Void = { hostID, macAddress in
+            directory.recordMacAddress(macAddress, for: hostID)
+            onLearnedMacAddress?(hostID, macAddress)
         }
         _session = State(initialValue: ClientSession(
             target: mac.target,
@@ -183,12 +183,20 @@ struct StreamView: View {
 
     @ViewBuilder
     private var unlockHUD: some View {
-        if isStreaming, session.hostIsLocked {
-            UnlockPill(authenticate: onRequestBiometricUnlock) { session.sendUnlock(password: $0) }
+        if case let .streaming(hostName) = session.connectionState, session.hostIsLocked {
+            UnlockPill(authenticate: biometricUnlockHandler(hostName: hostName)) { session.sendUnlock(password: $0) }
                 .onHover { hoveringChrome = $0 }
                 .onDisappear { hoveringChrome = false }
                 .transition(.scale(scale: 0.9).combined(with: .opacity))
         }
+    }
+
+    private func biometricUnlockHandler(hostName: String) -> (() async -> String?)? {
+        if let onRequestBiometricUnlock { return onRequestBiometricUnlock }
+        guard let hostID = session.resolvedHostID ?? mac.hostID,
+              MacPowerController.shared.hasSavedPassword(for: hostID) else { return nil }
+        let name = hostName.isEmpty ? mac.name : hostName
+        return { try? await MacPowerController.shared.authenticateAndFetchPassword(for: hostID, hostName: name) }
     }
 
     @ViewBuilder
@@ -510,13 +518,11 @@ private struct UnlockPill: View {
 
     @State private var authenticating = false
 
-    #if os(iOS)
-    private static let symbol = "faceid"
-    private static let title = "Unlock with Face ID"
-    #else
-    private static let symbol = "touchid"
-    private static let title = "Unlock"
-    #endif
+    private static var symbol: String { MacPowerController.biometry.symbol }
+    private static var title: String {
+        let name = MacPowerController.biometry.name
+        return name == "Password" ? "Unlock" : "Unlock with \(name)"
+    }
 
     var body: some View {
         if let authenticate {
