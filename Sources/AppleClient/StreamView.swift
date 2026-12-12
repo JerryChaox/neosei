@@ -203,7 +203,11 @@ struct StreamView: View {
     @ViewBuilder
     private var unlockHUD: some View {
         if case let .streaming(hostName) = session.connectionState, session.hostIsLocked {
-            UnlockPill(authenticate: biometricUnlockHandler(hostName: hostName)) { session.sendUnlock(password: $0) }
+            UnlockPill(
+                authenticate: biometricUnlockHandler(hostName: hostName),
+                onPassword: { session.sendUnlock(password: $0) },
+                onTypePassword: { withAnimation(.spring(duration: 0.3)) { keyboardActive = true } }
+            )
                 .onHover { hoveringChrome = $0 }
                 .onDisappear { hoveringChrome = false }
                 .transition(.scale(scale: 0.9).combined(with: .opacity))
@@ -531,10 +535,12 @@ private struct StreamLayout {
 
 // MARK: - Unlock
 
-/// Shown over a locked Mac: one tap authenticates locally and sends the saved password.
+/// Shown over a locked Mac: one tap authenticates locally and sends the saved password. With
+/// none saved, a tap on iOS raises the keyboard to type it; a Mac's keyboard is already live.
 private struct UnlockPill: View {
     let authenticate: (() async -> String?)?
     let onPassword: (String) -> Void
+    let onTypePassword: () -> Void
 
     @State private var authenticating = false
 
@@ -571,11 +577,17 @@ private struct UnlockPill: View {
             .buttonStyle(.plain)
             .glassEffect(.regular.interactive(), in: .capsule)
         } else {
-            Label("Locked", systemImage: "lock.fill")
+            let locked = Label("Locked", systemImage: "lock.fill")
                 .font(.subheadline.weight(.medium))
                 .padding(.horizontal, 18)
                 .padding(.vertical, 11)
-                .glassEffect(.regular, in: .capsule)
+            #if os(iOS)
+            Button(action: onTypePassword) { locked.contentShape(.capsule) }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: .capsule)
+            #else
+            locked.glassEffect(.regular, in: .capsule)
+            #endif
         }
     }
 }
