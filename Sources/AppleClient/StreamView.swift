@@ -121,17 +121,21 @@ struct StreamView: View {
         .overlay { status }
         .overlay {
             if !chromeHidden, !(isSplit && isStreaming) {
-                StreamChrome(
+                #if os(iOS)
+                LandscapeCornerChrome(
                     session: session,
                     mode: $mode,
                     keyboardActive: $keyboardActive,
-                    hovering: $hoveringChrome,
                     isZoomed: isZoomed,
                     isSplit: isSplit,
                     onResetZoom: { resetZoomToken &+= 1 },
                     onDisconnect: exit
                 )
                 .transition(.opacity)
+                #else
+                StreamChrome(session: session, hovering: $hoveringChrome, onDisconnect: exit)
+                    .transition(.opacity)
+                #endif
             }
         }
         #if os(iOS)
@@ -592,8 +596,159 @@ private struct UnlockPill: View {
     }
 }
 
-// MARK: - Floating Liquid Glass chrome
+// MARK: - Chrome
 
+/// Power actions, shared by each platform's chrome and the Portrait Split bar.
+struct PowerMenuItems: View {
+    let session: ClientSession
+
+    var body: some View {
+        Button("Lock Screen", systemImage: "lock") { session.sendPowerAction(.lock) }
+        Button("Display Sleep", systemImage: "moon.stars") { session.sendPowerAction(.displaySleep) }
+        Button("Sleep Mac", systemImage: "moon") { session.sendPowerAction(.sleep) }
+        Divider()
+        Toggle(
+            "Keep Awake",
+            systemImage: session.hostKeepAwake ? "bolt.fill" : "bolt",
+            isOn: Binding(
+                get: { session.hostKeepAwake },
+                set: { session.sendPowerAction($0 ? .setKeepAwakeOn : .setKeepAwakeOff) }
+            )
+        )
+    }
+}
+
+#if os(iOS)
+/// iPhone and iPad controls: one small glass button in the top-right corner that unfolds into a
+/// vertical stack, so the Mac menu bar stays clear.
+private struct LandscapeCornerChrome: View {
+    let session: ClientSession
+    @Binding var mode: PointerMode
+    @Binding var keyboardActive: Bool
+    let isZoomed: Bool
+    /// iPhone held upright while not streaming; `PortraitSplitBar` takes over once the stream is up.
+    let isSplit: Bool
+    let onResetZoom: () -> Void
+    let onDisconnect: () -> Void
+
+    @State private var expanded = false
+    @Namespace private var glass
+
+    var body: some View {
+        GlassEffectContainer(spacing: 8) {
+            VStack(spacing: 8) {
+                if expanded {
+                    button("Collapse", "chevron.up", action: toggleExpanded)
+                        .glassEffectID("toggle", in: glass)
+                    button(
+                        mode == .touch ? "Touch" : "Trackpad",
+                        mode == .touch ? "hand.point.up.left" : "rectangle.and.hand.point.up.left",
+                        tinted: mode == .trackpad
+                    ) {
+                        mode = mode == .touch ? .trackpad : .touch
+                    }
+                    button(
+                        "Keyboard",
+                        keyboardActive ? "keyboard.chevron.compact.down" : "keyboard",
+                        tinted: keyboardActive
+                    ) {
+                        withAnimation(.spring(duration: 0.3)) { keyboardActive.toggle() }
+                    }
+                    if UIDevice.current.userInterfaceIdiom == .phone {
+                        button(
+                            isSplit ? "Landscape" : "Portrait Split",
+                            isSplit ? "rectangle.landscape.rotate" : "rectangle.portrait.rotate"
+                        ) {
+                            if isSplit {
+                                OrientationController.shared.set(.allButUpsideDown, preferred: .landscapeRight)
+                            } else {
+                                OrientationController.shared.set(.portrait)
+                            }
+                        }
+                    }
+                    menu("Power", "power") { PowerMenuItems(session: session) }
+                    menu("More", "ellipsis") { moreItems }
+                    button("Disconnect", "xmark", action: onDisconnect)
+                } else {
+                    button(
+                        "Controls",
+                        mode == .trackpad ? "rectangle.and.hand.point.up.left" : "slider.horizontal.3",
+                        tinted: mode == .trackpad,
+                        action: toggleExpanded
+                    )
+                    .glassEffectID("toggle", in: glass)
+                    if isZoomed {
+                        button("Reset Zoom", "arrow.down.right.and.arrow.up.left", action: onResetZoom)
+                    }
+                }
+            }
+        }
+        .font(.body.weight(.medium))
+        .padding(.top, 10)
+        .padding(.trailing, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .onChange(of: keyboardActive) { _, active in
+            // The keyboard would cover the lower half of the stack.
+            if active { withAnimation(.spring(duration: 0.35, bounce: 0.2)) { expanded = false } }
+        }
+    }
+
+    private func toggleExpanded() {
+        withAnimation(.spring(duration: 0.35, bounce: 0.2)) { expanded.toggle() }
+    }
+
+    @ViewBuilder
+    private var moreItems: some View {
+        Button(
+            session.isMuted ? "Unmute" : "Mute",
+            systemImage: session.isMuted ? "speaker.wave.2" : "speaker.slash"
+        ) {
+            session.isMuted.toggle()
+        }
+        Button("Display Scale (\(displayScale)×)", systemImage: "textformat.size", action: session.cycleDisplayScale)
+        if isZoomed {
+            Button("Reset Zoom", systemImage: "arrow.down.right.and.arrow.up.left", action: onResetZoom)
+        }
+        Button("Refresh Stream", systemImage: "arrow.triangle.2.circlepath") { session.requestIDR() }
+        Divider()
+        Text("\(session.fps)fps · \(session.rttMs.map { "\($0)ms" } ?? "–")")
+    }
+
+    private var displayScale: String {
+        session.displayScaleFactor.formatted(.number.precision(.fractionLength(0...2)))
+    }
+
+    private func button(
+        _ title: String,
+        _ symbol: String,
+        tinted: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) { icon(symbol) }
+            .buttonStyle(.plain)
+            .foregroundStyle(tinted ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+            .glassEffect(.regular.interactive(), in: .circle)
+            .accessibilityLabel(title)
+    }
+
+    private func menu(_ title: String, _ symbol: String, @ViewBuilder items: () -> some View) -> some View {
+        Menu(content: items) { icon(symbol) }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .glassEffect(.regular.interactive(), in: .circle)
+            .accessibilityLabel(title)
+    }
+
+    private func icon(_ symbol: String) -> some View {
+        Image(systemName: symbol)
+            .contentTransition(.symbolEffect(.replace))
+            .frame(width: 36, height: 36)
+            .contentShape(.circle)
+    }
+}
+#else
 private enum ChromeDock: Equatable {
     case top
     case leading
@@ -614,13 +769,7 @@ private enum ChromeDock: Equatable {
 
 private struct StreamChrome: View {
     let session: ClientSession
-    @Binding var mode: PointerMode
-    @Binding var keyboardActive: Bool
     @Binding var hovering: Bool
-    let isZoomed: Bool
-    /// iPhone Portrait Split, where this chrome only shows until the stream (and its own bar) is up.
-    let isSplit: Bool
-    let onResetZoom: () -> Void
     let onDisconnect: () -> Void
 
     @State private var expanded = false
@@ -630,11 +779,7 @@ private struct StreamChrome: View {
 
     private static let edgeInset: CGFloat = 8
     private static let snapDistance: CGFloat = 90
-    #if os(macOS)
     private static let defaultDock: ChromeDock = .trailing // clear of app toolbars on the remote Mac
-    #else
-    private static let defaultDock: ChromeDock = .top
-    #endif
 
     var body: some View {
         GeometryReader { geo in
@@ -726,20 +871,6 @@ private struct StreamChrome: View {
         axisStack(spacing: 6) {
             Button("Controls", systemImage: "ellipsis", action: toggleExpanded)
                 .rotationEffect(dock.isSide ? .degrees(90) : .zero)
-            #if os(iOS)
-            if !isSplit {
-                Button(
-                    mode == .touch ? "Touch" : "Trackpad",
-                    systemImage: mode == .touch ? "hand.point.up.left" : "rectangle.and.hand.point.up.left"
-                ) {
-                    mode = mode == .touch ? .trackpad : .touch
-                }
-                .foregroundStyle(mode == .trackpad ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
-                Button("Keyboard", systemImage: keyboardActive ? "keyboard.chevron.compact.down" : "keyboard") {
-                    withAnimation(.spring(duration: 0.3)) { keyboardActive.toggle() }
-                }
-            }
-            #endif
             Button(
                 session.isMuted ? "Unmute" : "Mute",
                 systemImage: session.isMuted ? "speaker.slash" : "speaker.wave.2"
@@ -747,31 +878,10 @@ private struct StreamChrome: View {
                 session.isMuted.toggle()
             }
             .contentTransition(.symbolEffect(.replace))
-            #if os(iOS)
-            if UIDevice.current.userInterfaceIdiom == .phone {
-                Button(
-                    isSplit ? "Landscape" : "Split",
-                    systemImage: isSplit ? "rectangle.landscape.rotate" : "rectangle.split.1x2"
-                ) {
-                    if isSplit {
-                        OrientationController.shared.set(.allButUpsideDown, preferred: .landscapeRight)
-                    } else {
-                        OrientationController.shared.set(.portrait)
-                    }
-                }
-            }
-            Button("Display Scale", systemImage: "textformat.size", action: session.cycleDisplayScale)
-                .overlay(alignment: .bottomTrailing) { scaleBadge }
-            if isZoomed {
-                Button("Reset Zoom", systemImage: "arrow.down.right.and.arrow.up.left", action: onResetZoom)
-            }
-            #endif
             Button("Refresh", systemImage: "arrow.triangle.2.circlepath") { session.requestIDR() }
             powerMenu
-            if !isSplit {
-                telemetry
-                    .padding(dock.isSide ? .vertical : .horizontal, 4)
-            }
+            telemetry
+                .padding(dock.isSide ? .vertical : .horizontal, 4)
             Button("Disconnect", systemImage: "xmark", action: onDisconnect)
         }
         .labelStyle(.iconOnly)
@@ -779,17 +889,6 @@ private struct StreamChrome: View {
         .font(.body.weight(.medium))
         .padding(dock.isSide ? .vertical : .horizontal, 10)
         .padding(dock.isSide ? .horizontal : .vertical, 6)
-    }
-
-    @ViewBuilder
-    private var scaleBadge: some View {
-        if session.displayScaleFactor != 1 {
-            Text(session.displayScaleFactor.formatted(.number.precision(.fractionLength(0...2))) + "×")
-                .font(.system(size: 8, weight: .semibold).monospacedDigit())
-                .foregroundStyle(.tint)
-                .offset(x: 6, y: 4)
-                .allowsHitTesting(false)
-        }
     }
 
     private var telemetry: some View {
@@ -825,26 +924,6 @@ private struct StreamChrome: View {
     }
 }
 
-/// Power actions, shared by the floating chrome and the Portrait Split bar.
-struct PowerMenuItems: View {
-    let session: ClientSession
-
-    var body: some View {
-        Button("Lock Screen", systemImage: "lock") { session.sendPowerAction(.lock) }
-        Button("Display Sleep", systemImage: "moon.stars") { session.sendPowerAction(.displaySleep) }
-        Button("Sleep Mac", systemImage: "moon") { session.sendPowerAction(.sleep) }
-        Divider()
-        Toggle(
-            "Keep Awake",
-            systemImage: session.hostKeepAwake ? "bolt.fill" : "bolt",
-            isOn: Binding(
-                get: { session.hostKeepAwake },
-                set: { session.sendPowerAction($0 ? .setKeepAwakeOn : .setKeepAwakeOff) }
-            )
-        )
-    }
-}
-
 /// 30pt circular hit target with a subtle hover highlight on macOS.
 private struct ChromeIconButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
@@ -865,6 +944,7 @@ private struct ChromeIconButtonStyle: ButtonStyle {
         }
     }
 }
+#endif
 
 /// Local magnification of the stream (iPhone pinch): content point `c` is drawn at
 /// `center + (c - center) * scale + offset`.
