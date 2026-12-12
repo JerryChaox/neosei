@@ -1165,6 +1165,9 @@ private struct BiometricPasswordSheet: View {
             }
             .formStyle(.grouped)
             .navigationTitle(hostName)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
