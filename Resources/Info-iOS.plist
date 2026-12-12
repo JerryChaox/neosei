@@ -24,6 +24,8 @@
 	<array>
 		<string>_neosei._tcp</string>
 	</array>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Unlock your Mac with Face ID.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Discover and connect to your Macs.</string>
 	<key>UIApplicationSceneManifest</key>

@@ -25,6 +25,7 @@ private struct BonjourMac: Hashable {
     let hostID: String?
     let lanIPv4: String?
     let tailscaleHosts: [String]
+    let macAddress: String?
     let endpoint: NWEndpoint
 }
 
@@ -48,6 +49,8 @@ final class MacDirectory {
     /// Latest Tailscale IP(s) advertised by each Mac via Bonjour TXT or `.welcome`, keyed by permanent `hostID`.
     /// Overwritten whenever the Mac rotates its Tailscale IP so stale addresses never linger.
     private var learnedTailscaleByHostID: [String: [String]]
+    /// Ethernet/Wi-Fi MAC advertised by each Mac, kept so Wake-on-LAN still works once it sleeps and drops off Bonjour.
+    private var macAddressByHostID: [String: String]
 
     @ObservationIgnored private let browser = BonjourHostBrowser()
     @ObservationIgnored private let pathWatcher = NetworkPathWatcher()
@@ -56,11 +59,13 @@ final class MacDirectory {
     @ObservationIgnored private static let hostIDMapKey = "neosei.hostIDByAddress"
     @ObservationIgnored private static let hostNameMapKey = "neosei.hostNameByID"
     @ObservationIgnored private static let learnedTSMapKey = "neosei.tailscaleByHostID"
+    @ObservationIgnored private static let macAddressMapKey = "neosei.macAddressByHostID"
 
     init() {
         hostIDByAddress = (UserDefaults.standard.dictionary(forKey: Self.hostIDMapKey) as? [String: String]) ?? [:]
         hostNameByID = (UserDefaults.standard.dictionary(forKey: Self.hostNameMapKey) as? [String: String]) ?? [:]
         learnedTailscaleByHostID = (UserDefaults.standard.dictionary(forKey: Self.learnedTSMapKey) as? [String: [String]]) ?? [:]
+        macAddressByHostID = (UserDefaults.standard.dictionary(forKey: Self.macAddressMapKey) as? [String: String]) ?? [:]
         if let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
            let decoded = try? JSONDecoder().decode([SavedMac].self, from: data) {
             saved = decoded
@@ -100,14 +105,16 @@ final class MacDirectory {
                 var hostID: String?
                 var lanIPv4: String?
                 var tailscaleHosts: [String] = []
+                var macAddress: String?
                 if case let .bonjour(txt) = result.metadata {
                     if let id = txt["id"], !id.isEmpty { hostID = id }
                     if let ip4 = txt["ip4"], !ip4.isEmpty { lanIPv4 = ip4 }
                     if let ts = txt["ts"], !ts.isEmpty {
                         tailscaleHosts = ts.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
                     }
+                    macAddress = txt["mac"].flatMap(MacPowerController.normalizedMACAddress)
                 }
-                return BonjourMac(name: name, hostID: hostID, lanIPv4: lanIPv4, tailscaleHosts: tailscaleHosts, endpoint: result.endpoint)
+                return BonjourMac(name: name, hostID: hostID, lanIPv4: lanIPv4, tailscaleHosts: tailscaleHosts, macAddress: macAddress, endpoint: result.endpoint)
             }
             Task { @MainActor in self?.updateDiscovered(parsed) }
         }
@@ -187,6 +194,29 @@ final class MacDirectory {
                 UserDefaults.standard.set(hostIDByAddress, forKey: Self.hostIDMapKey)
             }
         }
+    }
+
+    func recordMacAddress(_ macAddress: String, for hostID: String) {
+        guard !hostID.isEmpty, let normalized = MacPowerController.normalizedMACAddress(macAddress),
+              macAddressByHostID[hostID] != normalized else { return }
+        macAddressByHostID[hostID] = normalized
+        UserDefaults.standard.set(macAddressByHostID, forKey: Self.macAddressMapKey)
+    }
+
+    /// Learned MAC for `mac`, or the one a matching live Bonjour advert carries while its `hostID` is still unknown.
+    func macAddress(for mac: MacEntry) -> String? {
+        if let known = mac.hostID.flatMap({ macAddressByHostID[$0] }) { return known }
+        let targetKey = Self.nameKey(mac.name)
+        let hosts = Set(mac.candidates.compactMap { candidate -> String? in
+            if case let .address(host, _) = candidate.target { return host.lowercased() }
+            return nil
+        })
+        return bonjourMacs.first { live in
+            guard live.macAddress != nil else { return false }
+            if let liveID = live.hostID, let hostID = mac.hostID { return liveID == hostID }
+            if let lanIPv4 = live.lanIPv4, hosts.contains(lanIPv4.lowercased()) { return true }
+            return !targetKey.isEmpty && Self.nameKey(live.name) == targetKey
+        }?.macAddress
     }
 
     /// One unified card per physical Mac across LAN (Bonjour), built-in Tailscale, and saved IPs.
@@ -403,6 +433,9 @@ final class MacDirectory {
         if let hostID = mac.hostID, learnedTailscaleByHostID.removeValue(forKey: hostID) != nil {
             UserDefaults.standard.set(learnedTailscaleByHostID, forKey: Self.learnedTSMapKey)
         }
+        if let hostID = mac.hostID, macAddressByHostID.removeValue(forKey: hostID) != nil {
+            UserDefaults.standard.set(macAddressByHostID, forKey: Self.macAddressMapKey)
+        }
         let hosts = Set(mac.candidates.compactMap { candidate -> String? in
             if case let .address(host, _) = candidate.target { return host.lowercased() }
             return nil
@@ -428,6 +461,9 @@ final class MacDirectory {
         for mac in bonjourMacs {
             if let hostID = mac.hostID, !mac.tailscaleHosts.isEmpty {
                 recordTailscaleHosts(mac.tailscaleHosts, forHostID: hostID, hostName: mac.name)
+            }
+            if let hostID = mac.hostID, let macAddress = mac.macAddress {
+                recordMacAddress(macAddress, for: hostID)
             }
         }
         refreshDiscoveredProjection()
@@ -488,7 +524,9 @@ struct DeviceListView: View {
     @State private var showAddSheet = false
     @State private var showTailscale = false
     @AppStorage("neosei.tailscalePromptDismissed") private var dismissedTailscalePrompt = false
-    @State private var showTailscaleConnectedToast = false
+    @State private var statusToast: StatusToast?
+    @State private var toastDismissal: Task<Void, Never>?
+    @State private var unlockSetupMac: MacEntry?
     @State private var sawNeedsLogin = false
     @State private var focusedID: MacEntry.ID?
     @Environment(\.openURL) private var openURL
@@ -512,6 +550,13 @@ struct DeviceListView: View {
             .overlay(alignment: .bottom) { tailscalePromptPill }
             .sheet(isPresented: $showTailscale) {
                 TailscaleSheet(onlineMacCount: directory.onlineTailnetMacCount)
+            }
+            .sheet(item: $unlockSetupMac) { mac in
+                if let hostID = mac.hostID {
+                    BiometricPasswordSheet(hostID: hostID, hostName: displayName(mac)) {
+                        showToast("\(MacPowerController.biometry.name) Unlock")
+                    }
+                }
             }
             .sheet(isPresented: $showAddSheet) {
                 AddMacSheet { name, host in
@@ -572,11 +617,7 @@ struct DeviceListView: View {
                 case .running:
                     guard sawNeedsLogin else { break }
                     sawNeedsLogin = false
-                    withAnimation(.spring(duration: 0.35)) { showTailscaleConnectedToast = true }
-                    Task {
-                        try? await Task.sleep(for: .seconds(2))
-                        withAnimation(.spring(duration: 0.35)) { showTailscaleConnectedToast = false }
-                    }
+                    showToast("Tailscale")
                 default:
                     break
                 }
@@ -660,15 +701,62 @@ struct DeviceListView: View {
             onConnect(mac)
         }
         .contextMenu {
+            let macAddress = directory.macAddress(for: mac)
+            let isReachable = previews.isOnline(mac) && previews.needsPairing[mac.id] != true
+            if macAddress != nil || isReachable {
+                Button("Wake", systemImage: "bolt.fill") { power(.wake, "Wake", on: mac, macAddress: macAddress) }
+            }
+            if isReachable {
+                Button("Lock Mac", systemImage: "lock.fill") { power(.lock, "Lock", on: mac) }
+                Button("Sleep Mac", systemImage: "moon.fill") { power(.sleep, "Sleep", on: mac) }
+            }
+            Divider()
+            if let hostID = mac.hostID {
+                let biometry = MacPowerController.biometry
+                Button(
+                    MacPowerController.shared.hasSavedPassword(for: hostID) ? "\(biometry.name) Unlock" : "Set \(biometry.name) Unlock",
+                    systemImage: biometry.symbol
+                ) {
+                    unlockSetupMac = mac
+                }
+                Divider()
+            }
             Button("Refresh", systemImage: "arrow.clockwise") { previews.refresh(mac) }
             if directory.isSaved(mac) {
                 Button("Remove", systemImage: "trash", role: .destructive) {
                     previews.forget(mac.id)
                     directory.remove(mac)
+                    if let hostID = mac.hostID {
+                        MacPowerController.shared.deletePassword(for: hostID)
+                    }
                 }
             }
         }
         .onHover { if $0 { focusedID = mac.id } }
+    }
+
+    private func power(_ action: PowerAction, _ title: String, on mac: MacEntry, macAddress: String? = nil) {
+        let candidates = directory.candidates(for: mac)
+        Task {
+            let controller = MacPowerController.shared
+            let sent = action == .wake
+                ? await controller.wake(macAddress: macAddress, candidates: candidates)
+                : await controller.sendPowerAction(action, to: candidates)
+            showToast(title, succeeded: sent)
+            // Give the Mac time to wake / lock / drop off the network before re-probing its card.
+            try? await Task.sleep(for: action == .sleep ? .seconds(5) : .seconds(1.5))
+            previews.refresh(mac)
+        }
+    }
+
+    private func showToast(_ title: String, succeeded: Bool = true) {
+        toastDismissal?.cancel()
+        withAnimation(.spring(duration: 0.35)) { statusToast = StatusToast(title: title, succeeded: succeeded) }
+        toastDismissal = Task {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            withAnimation(.spring(duration: 0.35)) { statusToast = nil }
+        }
     }
 
     /// Macs saved without a name carry their host string; prefer the host's own name once known.
@@ -724,7 +812,22 @@ struct DeviceListView: View {
 
     @ViewBuilder
     private var tailscalePromptPill: some View {
-        if case let .needsLogin(url) = tailscale.state, !dismissedTailscalePrompt {
+        if let statusToast {
+            HStack(spacing: 8) {
+                Image(systemName: statusToast.succeeded ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(statusToast.succeeded ? .green : .orange)
+                Text(statusToast.title)
+                    .font(.subheadline.weight(.medium))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .fixedSize()
+            .glassEffect(.regular, in: .capsule)
+            .shadow(color: .black.opacity(0.25), radius: 18, y: 8)
+            .padding(.bottom, 24)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if case let .needsLogin(url) = tailscale.state, !dismissedTailscalePrompt {
             HStack(spacing: 10) {
                 TailscaleMark(size: 15)
                 Text("Tailscale")
@@ -786,23 +889,13 @@ struct DeviceListView: View {
             .shadow(color: .black.opacity(0.28), radius: 20, y: 10)
             .padding(.bottom, 24)
             .transition(.move(edge: .bottom).combined(with: .opacity))
-        } else if showTailscaleConnectedToast {
-            HStack(spacing: 8) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.green)
-                Text("Tailscale")
-                    .font(.subheadline.weight(.medium))
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .fixedSize()
-            .glassEffect(.regular, in: .capsule)
-            .shadow(color: .black.opacity(0.25), radius: 18, y: 8)
-            .padding(.bottom, 24)
-            .transition(.move(edge: .bottom).combined(with: .opacity))
         }
     }
+}
+
+private struct StatusToast: Equatable {
+    let title: String
+    let succeeded: Bool
 }
 
 // MARK: - Preview card
@@ -1027,6 +1120,66 @@ private struct AddMacSheet: View {
                         dismiss()
                     }
                     .disabled(trimmedHost.isEmpty)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        #if os(macOS)
+        .frame(minWidth: 320, minHeight: 180)
+        #endif
+    }
+}
+
+// MARK: - Biometric unlock
+
+private struct BiometricPasswordSheet: View {
+    let hostID: String
+    let hostName: String
+    let onSaved: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var password = ""
+    @State private var errorMessage: String?
+
+    private var vault: MacPowerController { .shared }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                SecureField("Mac Password", text: $password)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                if let errorMessage {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                if vault.hasSavedPassword(for: hostID) {
+                    Button("Remove Password", systemImage: "trash", role: .destructive) {
+                        vault.deletePassword(for: hostID)
+                        dismiss()
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle(hostName)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        do {
+                            try vault.savePassword(password, for: hostID)
+                            onSaved()
+                            dismiss()
+                        } catch {
+                            errorMessage = error.localizedDescription
+                        }
+                    }
+                    .disabled(password.isEmpty)
                 }
             }
         }

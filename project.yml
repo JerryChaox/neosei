@@ -75,6 +75,7 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
         NSLocalNetworkUsageDescription: "Discover and connect to your Macs."
+        NSFaceIDUsageDescription: "Unlock your Mac with Face ID."
         NSBonjourServices:
           - _neosei._tcp
         UIApplicationSceneManifest:
