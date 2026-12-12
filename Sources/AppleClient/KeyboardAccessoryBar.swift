@@ -42,14 +42,14 @@ struct KeyboardAccessoryBar: View {
             // Hugs the keys when they fit (landscape, iPad); scrolls them on a narrow portrait iPhone.
             ViewThatFits(in: .horizontal) {
                 keys
-                ScrollView(.horizontal) { keys }
+                ScrollView(.horizontal) { keys.padding(.horizontal, 4) }
                     .scrollIndicators(.hidden)
                     .mask {
                         LinearGradient(
                             stops: [
                                 .init(color: .clear, location: 0),
-                                .init(color: .black, location: 0.05),
-                                .init(color: .black, location: 0.95),
+                                .init(color: .black, location: 0.03),
+                                .init(color: .black, location: 0.97),
                                 .init(color: .clear, location: 1),
                             ],
                             startPoint: .leading,

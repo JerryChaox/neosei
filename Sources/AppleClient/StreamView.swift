@@ -107,7 +107,7 @@ struct StreamView: View {
             }
             .onChange(of: layout.isSplit, initial: true) { _, split in
                 isSplit = split
-                if split { accessoryExpanded = true }
+                accessoryExpanded = split || keyboardActive
             }
         }
         .ignoresSafeArea(edges: Self.fullBleedEdges)
@@ -154,6 +154,7 @@ struct StreamView: View {
             session.setAppActive(phase == .active)
             if phase == .active { session.resumeFromBackground() }
         }
+        .preferredColorScheme(.dark)
     }
 
     #if os(iOS)
@@ -163,7 +164,7 @@ struct StreamView: View {
         GeometryReader { geo in
             let layout = StreamLayout(geo, keyboardActive: keyboardActive)
             let docked = layout.isSplit && !keyboardActive
-            if layout.isSplit || keyboardActive || (accessoryExpanded && !chromeHidden) {
+            if isStreaming, layout.isSplit || keyboardActive || (accessoryExpanded && !chromeHidden) {
                 KeyboardAccessoryBar(
                     session: session,
                     mode: $mode,
