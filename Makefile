@@ -5,10 +5,11 @@ BUNDLE_ID ?=
 DEV_ID_SIGN ?= Developer ID Application: Jiawei Chen (ZYLPX62WWQ)
 NOTARY_PROFILE ?= neosei-notary
 BUILD_NUMBER ?=
+VERSION ?= 1.0.0
 
 XCODE_OVERRIDES := $(if $(TEAM_ID),DEVELOPMENT_TEAM=$(TEAM_ID)) $(if $(BUNDLE_ID),PRODUCT_BUNDLE_IDENTIFIER=$(BUNDLE_ID)) $(if $(BUILD_NUMBER),CURRENT_PROJECT_VERSION=$(BUILD_NUMBER))
 
-.PHONY: help bootstrap tsnet tsnet-force xcodeproj open macos ios dmg notarize-dmg testflight install-macos test clean
+.PHONY: help bootstrap tsnet tsnet-force xcodeproj open macos ios dmg notarize-dmg release-macos testflight install-macos test clean
 
 help:
 	@echo "Neosei build targets:"
@@ -18,6 +19,7 @@ help:
 	@echo "  make ios           Build iOS Neosei.app   (supports TEAM_ID=... BUNDLE_ID=...)"
 	@echo "  make dmg           Build macOS Release app and package dist/Neosei.dmg"
 	@echo "  make notarize-dmg  Build, Developer ID sign, Apple-notarize, and staple dist/Neosei.dmg"
+	@echo "  make release-macos Notarize DMG and publish GitHub Release v$(VERSION) (with Neosei.dmg + SHA256SUMS)"
 	@echo "  make testflight    Archive iOS Release app and upload to TestFlight (optional BUILD_NUMBER=N)"
 	@echo "  make install-macos Build macOS Release app, install to /Applications, and launch"
 	@echo "  make test          Run Swift package tests (auto-builds tsnet if needed)"
@@ -78,7 +80,20 @@ notarize-dmg: macos
 	xcrun notarytool submit dist/Neosei.dmg --keychain-profile "$(NOTARY_PROFILE)" --wait
 	xcrun stapler staple dist/Neosei.dmg
 	xcrun stapler validate dist/Neosei.dmg
-	@ls -lh dist/Neosei.dmg
+	@(cd dist && shasum -a 256 Neosei.dmg > SHA256SUMS.txt)
+	@ls -lh dist/Neosei.dmg dist/SHA256SUMS.txt
+
+release-macos: notarize-dmg
+	@echo "Publishing GitHub Release v$(VERSION)..."
+	git tag -f "v$(VERSION)"
+	git -c http.proxy= -c https.proxy= push -f origin "v$(VERSION)"
+	env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+		gh release create "v$(VERSION)" dist/Neosei.dmg dist/SHA256SUMS.txt \
+		--title "Neosei v$(VERSION)" \
+		--generate-notes \
+		--latest || \
+	env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+		gh release upload "v$(VERSION)" dist/Neosei.dmg dist/SHA256SUMS.txt --clobber
 
 testflight: xcodeproj
 	@rm -rf dist/Neosei-iOS.xcarchive dist/tf-export
