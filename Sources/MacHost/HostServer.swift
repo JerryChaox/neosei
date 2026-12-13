@@ -621,10 +621,11 @@ final class HostServer {
 
         let handle: NSVirtualDisplayHandle
         do {
+            let size = Self.usablePixelSize(for: spec)
             handle = try NSVirtualDisplayHandle.create(
                 withName: "Neosei",
-                pixelWidth: UInt(spec.pixelWidth),
-                pixelHeight: UInt(spec.pixelHeight),
+                pixelWidth: UInt(size.width),
+                pixelHeight: UInt(size.height),
                 refreshRate: Double(spec.refreshRate),
                 hiDPI: spec.scale >= 2.0
             )
@@ -652,12 +653,22 @@ final class HostServer {
         return handle
     }
 
+    /// macOS has no use for a desktop under 800×600 points: it lists the mode, refuses it, and falls back to the
+    /// largest one at 1x. A phone held upright asks for less, so grow the request, in proportion, to the minimum.
+    private static func usablePixelSize(for spec: DisplaySpec) -> (width: Int, height: Int) {
+        let pixelsPerPoint = spec.scale >= 2.0 ? 2.0 : 1.0
+        let grow = max(800 * pixelsPerPoint / Double(spec.pixelWidth), 600 * pixelsPerPoint / Double(spec.pixelHeight), 1)
+        func even(_ value: Double) -> Int { Int((value / 2).rounded(.up)) * 2 }
+        return (even(Double(spec.pixelWidth) * grow), even(Double(spec.pixelHeight) * grow))
+    }
+
     private func resize(to spec: DisplaySpec) async {
         guard let handle = display, let source = session else { return }
         await stopPipeline()?.value
         guard display === handle else { return }
         let hiDPI = spec.scale >= 2.0
-        if handle.applyPixelWidth(UInt(spec.pixelWidth), pixelHeight: UInt(spec.pixelHeight),
+        let size = Self.usablePixelSize(for: spec)
+        if handle.applyPixelWidth(UInt(size.width), pixelHeight: UInt(size.height),
                                   refreshRate: Double(spec.refreshRate), hiDPI: hiDPI) {
             await displayMirror?.ensureMirrored(
                 pixelWidth: Int(handle.pixelWidth),
