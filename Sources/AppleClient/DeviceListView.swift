@@ -51,21 +51,27 @@ final class MacDirectory {
     private var learnedTailscaleByHostID: [String: [String]]
     /// Ethernet/Wi-Fi MAC advertised by each Mac, kept so Wake-on-LAN still works once it sleeps and drops off Bonjour.
     private var macAddressByHostID: [String: String]
+    /// Last LAN IPv4 each Mac that trusts this device answered from. Keeps a LAN-only Mac's card (and its Wake)
+    /// once it sleeps and drops off Bonjour; never filled for Macs merely seen on a network.
+    private var lanHostByHostID: [String: String]
 
     @ObservationIgnored private let browser = BonjourHostBrowser()
     @ObservationIgnored private let pathWatcher = NetworkPathWatcher()
     @ObservationIgnored private var pathDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var isBrowsing = false
     @ObservationIgnored private static let defaultsKey = "savedMacs"
     @ObservationIgnored private static let hostIDMapKey = "neosei.hostIDByAddress"
     @ObservationIgnored private static let hostNameMapKey = "neosei.hostNameByID"
     @ObservationIgnored private static let learnedTSMapKey = "neosei.tailscaleByHostID"
     @ObservationIgnored private static let macAddressMapKey = "neosei.macAddressByHostID"
+    @ObservationIgnored private static let lanHostMapKey = "neosei.lanHostByHostID"
 
     init() {
         hostIDByAddress = (UserDefaults.standard.dictionary(forKey: Self.hostIDMapKey) as? [String: String]) ?? [:]
         hostNameByID = (UserDefaults.standard.dictionary(forKey: Self.hostNameMapKey) as? [String: String]) ?? [:]
         learnedTailscaleByHostID = (UserDefaults.standard.dictionary(forKey: Self.learnedTSMapKey) as? [String: [String]]) ?? [:]
         macAddressByHostID = (UserDefaults.standard.dictionary(forKey: Self.macAddressMapKey) as? [String: String]) ?? [:]
+        lanHostByHostID = (UserDefaults.standard.dictionary(forKey: Self.lanHostMapKey) as? [String: String]) ?? [:]
         if let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
            let decoded = try? JSONDecoder().decode([SavedMac].self, from: data) {
             saved = decoded
@@ -79,7 +85,11 @@ final class MacDirectory {
         }
     }
 
+    /// Idempotent: `BonjourHostBrowser.start` doesn't cancel a browser that is already running, so a second
+    /// call (appearing, then the scene turning active) would leak one that keeps reporting results.
     func startBrowsing() {
+        guard !isBrowsing else { return }
+        isBrowsing = true
         startBonjour()
         pathWatcher.start { [weak self] in
             Task { @MainActor in self?.handleNetworkPathChanged() }
@@ -87,11 +97,13 @@ final class MacDirectory {
     }
 
     func restartBrowsing() {
+        guard isBrowsing else { return }
         browser.stop()
         startBonjour()
     }
 
     func stopBrowsing() {
+        isBrowsing = false
         pathDebounceTask?.cancel()
         pathDebounceTask = nil
         pathWatcher.stop()
@@ -152,6 +164,11 @@ final class MacDirectory {
                 UserDefaults.standard.set(hostIDByAddress, forKey: Self.hostIDMapKey)
                 changed = true
             }
+            // A remembered LAN address that now answers as another Mac is no longer where its old owner lives.
+            if let stale = lanHostByHostID.first(where: { $0.value == key && $0.key != hostID })?.key {
+                lanHostByHostID[stale] = nil
+                UserDefaults.standard.set(lanHostByHostID, forKey: Self.lanHostMapKey)
+            }
         }
         if changed {
             refreshDiscoveredProjection()
@@ -203,6 +220,16 @@ final class MacDirectory {
         UserDefaults.standard.set(macAddressByHostID, forKey: Self.macAddressMapKey)
     }
 
+    /// Remembers where a Mac that trusts this device lives on the LAN.
+    func recordTrustedLANHost(_ host: String, for hostID: String) {
+        if let local = ClientAuth.localHostID, hostID == local { return }
+        guard lanHostByHostID[hostID] != host else { return }
+        // A reassigned IP belongs to whichever Mac answers from it now.
+        lanHostByHostID = lanHostByHostID.filter { $0.value != host }
+        lanHostByHostID[hostID] = host
+        UserDefaults.standard.set(lanHostByHostID, forKey: Self.lanHostMapKey)
+    }
+
     /// Learned MAC for `mac`, or the one a matching live Bonjour advert carries while its `hostID` is still unknown.
     func macAddress(for mac: MacEntry) -> String? {
         if let known = mac.hostID.flatMap({ macAddressByHostID[$0] }) { return known }
@@ -242,23 +269,20 @@ final class MacDirectory {
                 return nil
             }()
 
-            if let idx = buckets.firstIndex(where: { bucket in
-                if let h1 = bucket.hostID, let h2 = hostID {
-                    return h1 == h2
-                }
+            // The bucket that already carries this hostID always wins. Matching by address or name first could
+            // hand the hostID to an ID-less bucket ahead of it, leaving two cards with the same `host:` ID.
+            let sameHost = hostID.flatMap { id in buckets.firstIndex { $0.hostID == id } }
+            if let idx = sameHost ?? buckets.firstIndex(where: { bucket in
+                // Two known, different hostIDs are different Macs whatever their addresses or names say.
+                if bucket.hostID != nil, hostID != nil { return false }
                 if let candidateHost, bucket.candidates.contains(where: { existing in
                     if case let .address(h, _) = existing.target { return h.lowercased() == candidateHost }
                     return false
                 }) {
                     return true
                 }
-                // Only merge by name when neither bucket has a conflicting known hostID.
-                let hasConflictingID = bucket.hostID != nil && hostID != nil && bucket.hostID != hostID
-                if !hasConflictingID {
-                    if !nKey.isEmpty, bucket.nameKeys.contains(nKey) { return true }
-                    if !resolvedKey.isEmpty, bucket.nameKeys.contains(resolvedKey) { return true }
-                }
-                return false
+                if !nKey.isEmpty, bucket.nameKeys.contains(nKey) { return true }
+                return !resolvedKey.isEmpty && bucket.nameKeys.contains(resolvedKey)
             }) {
                 if buckets[idx].hostID == nil, let hostID {
                     buckets[idx].hostID = hostID
@@ -317,6 +341,15 @@ final class MacDirectory {
             )
         }
 
+        // 1b. LAN Macs that trust this device, remembered so a sleeping one keeps its card for Wake-on-LAN.
+        for (hostID, host) in lanHostByHostID {
+            merge(
+                hostID: hostID,
+                name: hostNameByID[hostID] ?? host,
+                candidate: MacRouteCandidate(route: .lan, target: .address(host: host, port: NeoseiProtocol.defaultControlPort))
+            )
+        }
+
         // 2. Built-in Tailscale: include any online peer that has been cryptographically verified to speak
         // Neosei (by `hostID` from `.authChallenge`, never by brittle hostname heuristics).
         let tailscale = EmbeddedTailscale.shared
@@ -335,7 +368,8 @@ final class MacDirectory {
         // 2b. Tailscale addresses learned automatically from Macs previously seen on LAN or `.welcome`.
         // Enables zero-login 5G failover via system/Clash Tailscale without needing an extra iPhone tsnet node.
         for (hostID, hosts) in learnedTailscaleByHostID {
-            let name = hostNameByID[hostID] ?? hosts[0]
+            guard let firstHost = hosts.first else { continue }
+            let name = hostNameByID[hostID] ?? firstHost
             for host in hosts {
                 merge(
                     hostID: hostID,
@@ -416,7 +450,7 @@ final class MacDirectory {
     }
 
     func isSaved(_ mac: MacEntry) -> Bool {
-        if let hostID = mac.hostID, learnedTailscaleByHostID[hostID] != nil {
+        if let hostID = mac.hostID, learnedTailscaleByHostID[hostID] != nil || lanHostByHostID[hostID] != nil {
             return true
         }
         return saved.contains { item in
@@ -435,6 +469,9 @@ final class MacDirectory {
         }
         if let hostID = mac.hostID, macAddressByHostID.removeValue(forKey: hostID) != nil {
             UserDefaults.standard.set(macAddressByHostID, forKey: Self.macAddressMapKey)
+        }
+        if let hostID = mac.hostID, lanHostByHostID.removeValue(forKey: hostID) != nil {
+            UserDefaults.standard.set(lanHostByHostID, forKey: Self.lanHostMapKey)
         }
         let hosts = Set(mac.candidates.compactMap { candidate -> String? in
             if case let .address(host, _) = candidate.target { return host.lowercased() }
@@ -526,7 +563,7 @@ struct DeviceListView: View {
     @AppStorage("neosei.tailscalePromptDismissed") private var dismissedTailscalePrompt = false
     @State private var statusToast: StatusToast?
     @State private var toastDismissal: Task<Void, Never>?
-    @State private var unlockSetupMac: MacEntry?
+    @State private var unlockSetup: UnlockSetup?
     @State private var sawNeedsLogin = false
     @State private var focusedID: MacEntry.ID?
     @Environment(\.openURL) private var openURL
@@ -551,11 +588,9 @@ struct DeviceListView: View {
             .sheet(isPresented: $showTailscale) {
                 TailscaleSheet(onlineMacCount: directory.onlineTailnetMacCount)
             }
-            .sheet(item: $unlockSetupMac) { mac in
-                if let hostID = mac.hostID {
-                    BiometricPasswordSheet(hostID: hostID, hostName: displayName(mac)) {
-                        showToast("\(MacPowerController.biometry.name) Unlock")
-                    }
+            .sheet(item: $unlockSetup) { setup in
+                BiometricPasswordSheet(hostID: setup.hostID, hostName: setup.hostName) {
+                    showToast("\(MacPowerController.biometry.name) Unlock")
                 }
             }
             .sheet(isPresented: $showAddSheet) {
@@ -567,6 +602,9 @@ struct DeviceListView: View {
             .onAppear {
                 previews.onResolvedIdentity = { [directory] hostID, hostName, target in
                     directory.recordIdentity(hostID: hostID, hostName: hostName, for: target)
+                }
+                previews.onTrustedLANHost = { [directory] hostID, host in
+                    directory.recordTrustedLANHost(host, for: hostID)
                 }
                 directory.startBrowsing()
                 previews.refresh(macs)
@@ -598,12 +636,13 @@ struct DeviceListView: View {
                     #endif
                 }
             }
-            .task {
-                // Self-healing probe: only runs while foregrounded, never wakes the device in background.
+            .task(id: scenePhase) {
+                // Self-healing probe, alive only while foregrounded. Restarted on every phase change: a
+                // long-lived task would keep reading the `scenePhase` it was created with.
+                guard scenePhase == .active else { return }
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(10))
                     guard !Task.isCancelled else { break }
-                    guard scenePhase == .active else { continue }
                     let offline = macs.filter { !previews.isOnline($0) }
                     if !offline.isEmpty {
                         previews.refresh(offline)
@@ -703,31 +742,36 @@ struct DeviceListView: View {
         .contextMenu {
             let macAddress = directory.macAddress(for: mac)
             let isReachable = previews.isOnline(mac) && previews.needsPairing[mac.id] != true
+            // Sections, not dividers: a group that isn't shown leaves no stray separator behind.
             if macAddress != nil || isReachable {
-                Button("Wake", systemImage: "bolt.fill") { power(.wake, "Wake", on: mac, macAddress: macAddress) }
+                Section {
+                    Button("Wake", systemImage: "bolt.fill") { power(.wake, "Wake", on: mac, macAddress: macAddress) }
+                    if isReachable {
+                        Button("Lock Mac", systemImage: "lock.fill") { power(.lock, "Lock", on: mac) }
+                        Button("Sleep Mac", systemImage: "moon.fill") { power(.sleep, "Sleep", on: mac) }
+                    }
+                }
             }
-            if isReachable {
-                Button("Lock Mac", systemImage: "lock.fill") { power(.lock, "Lock", on: mac) }
-                Button("Sleep Mac", systemImage: "moon.fill") { power(.sleep, "Sleep", on: mac) }
-            }
-            Divider()
             if let hostID = mac.hostID {
                 let biometry = MacPowerController.biometry
-                Button(
-                    MacPowerController.shared.hasSavedPassword(for: hostID) ? "\(biometry.name) Unlock" : "Set \(biometry.name) Unlock",
-                    systemImage: biometry.symbol
-                ) {
-                    unlockSetupMac = mac
+                Section {
+                    Button(
+                        MacPowerController.shared.hasSavedPassword(for: hostID) ? "\(biometry.name) Unlock" : "Set \(biometry.name) Unlock",
+                        systemImage: biometry.symbol
+                    ) {
+                        unlockSetup = UnlockSetup(hostID: hostID, hostName: displayName(mac))
+                    }
                 }
-                Divider()
             }
-            Button("Refresh", systemImage: "arrow.clockwise") { previews.refresh(mac) }
-            if directory.isSaved(mac) {
-                Button("Remove", systemImage: "trash", role: .destructive) {
-                    previews.forget(mac.id)
-                    directory.remove(mac)
-                    if let hostID = mac.hostID {
-                        MacPowerController.shared.deletePassword(for: hostID)
+            Section {
+                Button("Refresh", systemImage: "arrow.clockwise") { previews.refresh(mac) }
+                if directory.isSaved(mac) {
+                    Button("Remove", systemImage: "trash", role: .destructive) {
+                        previews.forget(mac.id)
+                        directory.remove(mac)
+                        if let hostID = mac.hostID {
+                            MacPowerController.shared.deletePassword(for: hostID)
+                        }
                     }
                 }
             }
@@ -896,6 +940,13 @@ struct DeviceListView: View {
 private struct StatusToast: Equatable {
     let title: String
     let succeeded: Bool
+}
+
+private struct UnlockSetup: Identifiable {
+    let hostID: String
+    let hostName: String
+
+    var id: String { hostID }
 }
 
 // MARK: - Preview card

@@ -53,7 +53,11 @@ public final class EmbeddedTailscale {
 
     public private(set) var state: State = .stopped
     public private(set) var peers: [TailscalePeer] = []
-    public private(set) var selfIP: String?
+    public private(set) var selfIP: String? {
+        didSet {
+            if selfIP != oldValue { onSelfIPChanged?(selfIP) }
+        }
+    }
     public private(set) var loginName: String?
     public var isEnabled: Bool {
         didSet {
@@ -65,7 +69,12 @@ public final class EmbeddedTailscale {
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var pollingPaused = false
     @ObservationIgnored private var startingSince: Date?
-    @ObservationIgnored private var kickedLoginForCurrentStart = false
+    /// Bumped by every start / stop, so a status read that was already in flight can't overwrite the new state.
+    @ObservationIgnored private var generation = 0
+    /// Every blocking bridge call runs here, in order. A start issued while a stop or logout is still tearing
+    /// the node down would otherwise find it "already running" and be dropped; a status read would see the
+    /// node as it was before the call just issued.
+    private nonisolated static let bridgeQueue = DispatchQueue(label: "com.neosei.tsnet.bridge", qos: .utility)
     @ObservationIgnored private let stateDir: URL
     @ObservationIgnored private static let enabledKey = "neosei.embeddedTailscale.enabled"
 
@@ -123,41 +132,27 @@ public final class EmbeddedTailscale {
     }
 
     public func start(hostname: String, hostMode: Bool) {
-        let sanitized = Self.sanitizeHostname(hostname)
-        isEnabled = true
-        state = .starting
-        startingSince = Date()
-        kickedLoginForCurrentStart = false
-        let dirPath = stateDir.path
-        dirPath.withCString { dirPtr in
-            sanitized.withCString { hostPtr in
-                _ = neosei_ts_start(
-                    UnsafeMutablePointer(mutating: dirPtr),
-                    UnsafeMutablePointer(mutating: hostPtr),
-                    hostMode ? 1 : 0,
-                    NeoseiProtocol.defaultControlPort,
-                    NeoseiProtocol.defaultMediaPort
-                )
-            }
-        }
-        startPolling()
+        launch(hostname: hostname, hostMode: hostMode, stoppingFirst: false)
     }
 
     public func requestLogin() {
-        Task.detached { neosei_ts_login() }
+        Self.bridgeQueue.async { neosei_ts_login() }
         Task { await refreshNow() }
     }
 
     public func restart(hostname: String, hostMode: Bool) {
-        pollTask?.cancel()
-        pollTask = nil
-        state = .starting
-        startingSince = Date()
-        kickedLoginForCurrentStart = false
+        launch(hostname: hostname, hostMode: hostMode, stoppingFirst: true)
+    }
+
+    private func launch(hostname: String, hostMode: Bool, stoppingFirst: Bool) {
         let sanitized = Self.sanitizeHostname(hostname)
         let dirPath = stateDir.path
-        Task.detached {
-            neosei_ts_stop()
+        isEnabled = true
+        generation &+= 1
+        state = .starting
+        startingSince = Date()
+        Self.bridgeQueue.async {
+            if stoppingFirst { neosei_ts_stop() }
             dirPath.withCString { dirPtr in
                 sanitized.withCString { hostPtr in
                     _ = neosei_ts_start(
@@ -170,7 +165,6 @@ public final class EmbeddedTailscale {
                 }
             }
         }
-        isEnabled = true
         startPolling()
     }
 
@@ -186,26 +180,26 @@ public final class EmbeddedTailscale {
     }
 
     public func stop() {
-        isEnabled = false
-        pollTask?.cancel()
-        pollTask = nil
-        Task.detached { neosei_ts_stop() }
-        state = .stopped
-        peers = []
-        selfIP = nil
-        loginName = nil
+        Self.bridgeQueue.async { neosei_ts_stop() }
+        markStopped()
     }
 
     public func logout() {
-        isEnabled = false
-        pollTask?.cancel()
-        pollTask = nil
         let dirPath = stateDir.path
-        Task.detached {
+        Self.bridgeQueue.async {
             dirPath.withCString { ptr in
                 neosei_ts_logout(UnsafeMutablePointer(mutating: ptr))
             }
         }
+        markStopped()
+    }
+
+    private func markStopped() {
+        isEnabled = false
+        pollTask?.cancel()
+        pollTask = nil
+        generation &+= 1
+        startingSince = nil
         state = .stopped
         peers = []
         selfIP = nil
@@ -233,19 +227,19 @@ public final class EmbeddedTailscale {
     }
 
     public func refreshNow() async {
-        let raw: RawTSStatus? = await Task.detached(priority: .utility) {
-            guard let cstr = neosei_ts_status_json() else { return nil }
-            defer { neosei_ts_free_string(cstr) }
-            let data = Data(String(cString: cstr).utf8)
-            return try? JSONDecoder().decode(RawTSStatus.self, from: data)
-        }.value
-
-        guard let raw else { return }
-        let previousIP = selfIP
-        selfIP = raw.selfIP
-        if selfIP != previousIP {
-            onSelfIPChanged?(selfIP)
+        let generation = generation
+        let raw: RawTSStatus? = await withCheckedContinuation { continuation in
+            Self.bridgeQueue.async {
+                guard let cstr = neosei_ts_status_json() else { return continuation.resume(returning: nil) }
+                defer { neosei_ts_free_string(cstr) }
+                let data = Data(String(cString: cstr).utf8)
+                continuation.resume(returning: try? JSONDecoder().decode(RawTSStatus.self, from: data))
+            }
         }
+
+        // Read before a start / stop that has happened since: applying it would resurrect the old state.
+        guard let raw, generation == self.generation else { return }
+        selfIP = raw.selfIP
         loginName = raw.loginName
         peers = raw.peers.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
 
@@ -272,8 +266,10 @@ public final class EmbeddedTailscale {
     }
 
     private func handleStalledStart(rawError: String?) {
-        let elapsed = startingSince.map { Date().timeIntervalSince($0) } ?? 0
-        if elapsed > 20 {
+        // The clock may have been cleared by an earlier state; restart it rather than never timing out.
+        let since = startingSince ?? Date()
+        startingSince = since
+        if Date().timeIntervalSince(since) > 20 {
             state = .error(rawError?.isEmpty == false ? rawError! : "Unable to reach Tailscale")
         } else {
             state = .starting
@@ -287,7 +283,11 @@ public final class EmbeddedTailscale {
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.refreshNow()
-                let interval: Duration = self.isRunning ? .seconds(6) : .milliseconds(800)
+                // Fast only while something is about to change; a stopped or failed node gets the slow beat too.
+                let interval: Duration = switch self.state {
+                case .starting, .needsLogin: .milliseconds(800)
+                case .stopped, .running, .error: .seconds(6)
+                }
                 try? await Task.sleep(for: interval)
             }
         }

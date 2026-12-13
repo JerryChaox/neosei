@@ -51,6 +51,7 @@ final class MacPowerController {
 
     private init() {
         savedHostIDs = Set(UserDefaults.standard.stringArray(forKey: Self.vaultIndexKey) ?? [])
+        reconcileVaultIndex()
     }
 
     // MARK: Wake-on-LAN
@@ -121,7 +122,9 @@ final class MacPowerController {
     nonisolated static func normalizedMACAddress(_ raw: String) -> String? {
         let bytes = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             .split(omittingEmptySubsequences: false) { $0 == ":" || $0 == "-" }
-        guard bytes.count == 6, bytes.allSatisfy({ $0.count == 2 && $0.allSatisfy { $0.isASCII && $0.isHexDigit } }) else {
+        guard bytes.count == 6, bytes.allSatisfy({ $0.count == 2 && $0.allSatisfy { $0.isASCII && $0.isHexDigit } }),
+              // The null and broadcast addresses belong to no machine.
+              !bytes.allSatisfy({ $0 == "00" }), !bytes.allSatisfy({ $0 == "ff" }) else {
             return nil
         }
         return bytes.joined(separator: ":")
@@ -222,6 +225,56 @@ final class MacPowerController {
         }
     }
 
+    /// The keychain is the truth and the index only mirrors it. Drops hostIDs whose item is gone (backup
+    /// restored onto another device, biometry re-enrolled) and adopts items that outlived the index (app
+    /// reinstalled). Runs under `interactionNotAllowed`, so it can never raise a biometric prompt.
+    private func reconcileVaultIndex() {
+        var hostIDs = savedHostIDs.filter { !Self.vaultItemIsGone(for: $0) }
+        hostIDs.formUnion(Self.vaultAccounts())
+        guard hostIDs != savedHostIDs else { return }
+        savedHostIDs = hostIDs
+        persistVaultIndex()
+    }
+
+    /// `query` for each keychain that can hold a vault item, set up to fail rather than prompt.
+    private static func silentQueries(_ query: [CFString: Any]) -> [[CFString: Any]] {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        let silent = query.merging([kSecUseAuthenticationContext: context]) { $1 }
+        #if os(macOS)
+        return [silent.merging([kSecUseDataProtectionKeychain: true]) { $1 }, silent]
+        #else
+        return [silent]
+        #endif
+    }
+
+    /// True only when every keychain is certain it holds no item for `hostID`. A locked or unreadable
+    /// keychain, or an item that merely needs authentication, counts as still there.
+    private static func vaultItemIsGone(for hostID: String) -> Bool {
+        silentQueries(vaultQuery(for: hostID)).allSatisfy { query in
+            let status = SecItemCopyMatching(query as CFDictionary, nil)
+            return status == errSecItemNotFound || status == errSecMissingEntitlement
+        }
+    }
+
+    /// Host IDs of the vault items the keychain will list without authentication.
+    private static func vaultAccounts() -> Set<String> {
+        let listing: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: vaultService,
+            kSecReturnAttributes: true,
+            kSecMatchLimit: kSecMatchLimitAll,
+        ]
+        var accounts: Set<String> = []
+        for query in silentQueries(listing) {
+            var result: CFTypeRef?
+            guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+                  let items = result as? [[String: Any]] else { continue }
+            accounts.formUnion(items.compactMap { $0[kSecAttrAccount as String] as? String })
+        }
+        return accounts
+    }
+
     private static func vaultQuery(for hostID: String) -> [CFString: Any] {
         [
             kSecClass: kSecClassGenericPassword,
@@ -249,10 +302,10 @@ final class MacPowerController {
     func sendPowerAction(_ action: PowerAction, to candidates: [MacRouteCandidate]) async -> Bool {
         guard let channel = await Self.firstTrustedChannel(among: candidates) else { return false }
         channel.session.send(.powerAction(action))
-        // Let the encrypted frame flush before the socket is torn down.
-        try? await Task.sleep(for: .milliseconds(250))
+        // The host answers a one-shot action with its `.hostState` once it has run it.
+        let acknowledged = await channel.acknowledged.wait(timeout: .seconds(2), fallback: false)
         channel.close()
-        return true
+        return acknowledged
     }
 
     /// Magic packet for a sleeping Mac, plus a control-channel `.wake` that lights the display of a reachable one.
@@ -271,6 +324,7 @@ final class MacPowerController {
     private struct TrustedChannel: Sendable {
         let session: ControlSession
         let proxy: TailnetRoute?
+        let acknowledged = OneShot<Bool>()
 
         func close() {
             session.close()
@@ -320,60 +374,29 @@ final class MacPowerController {
         }
         let channel = TrustedChannel(session: session, proxy: proxy)
         let auth = ClientAuth(session: session, clientName: ClientSession.clientName, requestApproval: false)
-        let outcome = AuthOutcome()
-        let trusted = await withTaskCancellationHandler {
-            session.start(
-                onMessage: { message in
-                    switch auth.handle(message) {
-                    case .accepted:
-                        outcome.resolve(true)
-                    case .rejected, .awaitingApproval, .selfHost:
-                        outcome.resolve(false)
-                    case .passthrough, .consumed:
-                        break
-                    }
-                },
-                onClose: { _ in outcome.resolve(false) }
-            )
-            Task {
-                try? await Task.sleep(for: timeout)
-                outcome.resolve(false)
+        let trusted = OneShot<Bool>()
+        session.start(
+            onMessage: { message in
+                switch auth.handle(message) {
+                case .accepted:
+                    trusted.resolve(true)
+                case .rejected, .awaitingApproval, .selfHost:
+                    trusted.resolve(false)
+                case .passthrough(.hostState):
+                    channel.acknowledged.resolve(true)
+                case .passthrough, .consumed:
+                    break
+                }
+            },
+            onClose: { _ in
+                trusted.resolve(false)
+                channel.acknowledged.resolve(false)
             }
-            return await outcome.wait()
-        } onCancel: {
-            outcome.resolve(false)
-        }
-        guard trusted else {
+        )
+        guard await trusted.wait(timeout: timeout, fallback: false) else {
             channel.close()
             return nil
         }
         return channel
-    }
-}
-
-/// First `resolve` wins. Safe when it lands before `wait()`, e.g. a task cancelled before its dial starts.
-private final class AuthOutcome: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Bool?
-    private var continuation: CheckedContinuation<Bool, Never>?
-
-    func resolve(_ newValue: Bool) {
-        let waiter: CheckedContinuation<Bool, Never>? = lock.withLock {
-            guard value == nil else { return nil }
-            value = newValue
-            defer { continuation = nil }
-            return continuation
-        }
-        waiter?.resume(returning: newValue)
-    }
-
-    func wait() async -> Bool {
-        await withCheckedContinuation { continuation in
-            let ready: Bool? = lock.withLock {
-                if value == nil { self.continuation = continuation }
-                return value
-            }
-            if let ready { continuation.resume(returning: ready) }
-        }
     }
 }

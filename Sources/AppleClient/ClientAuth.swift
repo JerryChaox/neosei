@@ -19,7 +19,8 @@ final class ClientAuth: @unchecked Sendable {
         /// Host popped a one-tap Trust prompt and kept the socket open; user can tap Trust on Host or enter the 6-digit code.
         case awaitingApproval(hostName: String)
         case rejected(hostName: String, invalidCode: Bool)
-        /// Connected to this exact Mac's own host service — abort to prevent infinite mirror loop.
+        /// Connected to this exact Mac's own host service; nothing was answered. The caller closes the
+        /// session to prevent an infinite mirror loop.
         case selfHost
     }
 
@@ -58,7 +59,8 @@ final class ClientAuth: @unchecked Sendable {
         switch message {
         case let .authChallenge(hostID, hostName, nonce, hostEphemeral):
             if let local = Self.localHostID, hostID == local {
-                session.close()
+                // Not closed here: `close()` fires the caller's `onClose` before this returns, so it would
+                // see a dropped connection instead of `.selfHost`.
                 return .selfHost
             }
             respond(hostID: hostID, hostName: hostName, nonce: nonce, hostEphemeral: hostEphemeral)
