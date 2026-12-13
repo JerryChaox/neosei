@@ -1114,7 +1114,9 @@ private enum HardwareKeyboard {
                 if !isDown, !session.heldModifierKeys.contains(where: { modifierKeys[$0] == modifier }) { mods.remove(modifier) }
                 session.sendInput(.key(keyCode: code, isDown: isDown, modifiers: mods))
             } else {
-                let mods = modifiers(key.modifierFlags).union(session.latchedModifiers)
+                // The Mac holds these already; iPadOS drops ⌘ from the flags of ⌘-period.
+                let held = session.heldModifierKeys.reduce(into: KeyModifiers()) { $0.formUnion(modifierKeys[$1] ?? []) }
+                let mods = modifiers(key.modifierFlags).union(held).union(session.latchedModifiers)
                 session.sendInput(.key(keyCode: code, isDown: isDown, modifiers: mods))
                 sent = true
             }
