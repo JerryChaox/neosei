@@ -659,15 +659,23 @@ final class HostServer {
         let pixelsPerPoint = spec.scale >= 2.0 ? 2.0 : 1.0
         let grow = max(800 * pixelsPerPoint / Double(spec.pixelWidth), 600 * pixelsPerPoint / Double(spec.pixelHeight), 1)
         func even(_ value: Double) -> Int { Int((value / 2).rounded(.up)) * 2 }
-        return (even(Double(spec.pixelWidth) * grow), even(Double(spec.pixelHeight) * grow))
+        let size = (width: even(Double(spec.pixelWidth) * grow), height: even(Double(spec.pixelHeight) * grow))
+        // A sliver of a window would grow past what the encoder takes: leave that one as it was asked for.
+        guard DisplaySpec.pixelRange.contains(size.width), DisplaySpec.pixelRange.contains(size.height) else {
+            return (spec.pixelWidth, spec.pixelHeight)
+        }
+        return size
     }
 
     private func resize(to spec: DisplaySpec) async {
         guard let handle = display, let source = session else { return }
-        await stopPipeline()?.value
-        guard display === handle else { return }
         let hiDPI = spec.scale >= 2.0
         let size = Self.usablePixelSize(for: spec)
+        // A client that was given a larger desktop than it asked for asks again: there is nothing to change.
+        guard size.width != Int(handle.pixelWidth) || size.height != Int(handle.pixelHeight)
+            || Double(spec.refreshRate) != handle.refreshRate || hiDPI != handle.hiDPI else { return }
+        await stopPipeline()?.value
+        guard display === handle else { return }
         if handle.applyPixelWidth(UInt(size.width), pixelHeight: UInt(size.height),
                                   refreshRate: Double(spec.refreshRate), hiDPI: hiDPI) {
             await displayMirror?.ensureMirrored(
