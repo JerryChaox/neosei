@@ -127,6 +127,8 @@ struct StreamView: View {
                     session: session,
                     mode: mode.wrappedValue,
                     softKeyboard: keyboardActive,
+                    capturesKeyboard: !isPairing,
+                    hidesPointer: isStreaming,
                     obscuredBottom: layout.obscuredBottom,
                     resetZoomToken: resetZoomToken,
                     onMetrics: { session.updateViewport($0) },
@@ -590,8 +592,7 @@ struct StreamLayout {
             bar = CGRect(x: side, y: keyboardTop - Self.keyRowZone, width: width, height: Self.keyRowZone)
             trackpad = .zero
         }
-        // iPad is unchanged: its keyboard lies over the bottom of the Mac screen.
-        obscuredBottom = phone && keyboardActive ? min(max(canvas.maxY - bar.minY, 0), canvas.height) : 0
+        obscuredBottom = keyboardActive ? min(max(canvas.maxY - bar.minY, 0), canvas.height) : 0
     }
 
     /// The fold of a half-open phone, where it lies across the screen: the Mac screen ends above

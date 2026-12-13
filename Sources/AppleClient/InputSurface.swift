@@ -48,6 +48,8 @@ enum MacKeyCode {
             0x40: 98, 0x41: 100, 0x42: 101, 0x43: 109, 0x44: 103, 0x45: 111,
             0x4A: 115, 0x4B: 116, 0x4C: 117, 0x4D: 119, 0x4E: 121,
             0x4F: rightArrow, 0x50: leftArrow, 0x51: downArrow, 0x52: upArrow,
+            // Left and right Control, Shift, Option, Command.
+            0xE0: 59, 0xE1: 56, 0xE2: 58, 0xE3: 55, 0xE4: 62, 0xE5: 60, 0xE6: 61, 0xE7: 54,
         ]
         map.merge(special) { $1 }
         return map
@@ -77,6 +79,9 @@ private extension ClientSession {
 }
 
 #if os(iOS)
+/// Fingers and Apple Pencil. A mouse or trackpad pointer has recognizers of its own.
+private let fingerTouchTypes = [UITouch.TouchType.direct, .pencil].map { NSNumber(value: $0.rawValue) }
+
 /// Unified iOS stream canvas hosting `AVSampleBufferDisplayLayer` inside a native `UIScrollView`.
 /// Because touch gestures convert directly via `gesture.location(in: videoView)`, finger coordinates
 /// stay sub-pixel aligned with rendered video at any zoom (1x–4x), pan offset, or rotation.
@@ -84,6 +89,10 @@ struct IOSStreamCanvas: UIViewRepresentable {
     let session: ClientSession
     let mode: PointerMode
     let softKeyboard: Bool
+    /// False while an overlay (pairing card) needs the keyboard.
+    let capturesKeyboard: Bool
+    /// True over a live stream, where the Mac draws its own cursor.
+    let hidesPointer: Bool
     let obscuredBottom: CGFloat
     let resetZoomToken: Int
     let onMetrics: (ViewportMetrics) -> Void
@@ -101,6 +110,8 @@ struct IOSStreamCanvas: UIViewRepresentable {
         view.session = session
         view.mode = mode
         view.softKeyboard = softKeyboard
+        view.capturesKeyboard = capturesKeyboard
+        view.hidesPointer = hidesPointer
         view.obscuredBottom = obscuredBottom
         view.onMetrics = onMetrics
         view.onZoomStateChanged = onZoomStateChanged
@@ -110,7 +121,7 @@ struct IOSStreamCanvas: UIViewRepresentable {
     }
 }
 
-final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate, UIPointerInteractionDelegate {
     weak var session: ClientSession?
     var mode: PointerMode = .touch {
         didSet { if mode != oldValue { updateGestureRouting() } }
@@ -125,6 +136,16 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
             // Take the keyboard back only from our own proxy, never from a field that took it over.
             if softKeyboard || keyboardProxy.isFirstResponder { claimKeyboard() }
         }
+    }
+
+    /// The pairing card's code field gives the keyboard up to no one: take it back, or a hardware
+    /// keyboard stays dead until the software one is toggled.
+    var capturesKeyboard = true {
+        didSet { if capturesKeyboard, !oldValue { claimKeyboard() } }
+    }
+
+    var hidesPointer = false {
+        didSet { if hidesPointer != oldValue { pointerInteraction.invalidate() } }
     }
 
     /// Height at the bottom covered by the keyboard and its key bar. The Mac screen slides up from
@@ -144,6 +165,12 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
     private var touchRecognizers: [UIGestureRecognizer] = []
     /// Set while a Direct Touch drag holds the left button down: the last point sent.
     private var touchDragPoint: CGPoint?
+    private let pointerScroll = UIPanGestureRecognizer()
+    private lazy var pointerInteraction = UIPointerInteraction(delegate: self)
+    /// Set while a mouse or trackpad button is held: the last point sent, and which button.
+    private var pointerPress: (point: CGPoint, secondary: Bool)?
+    /// Where the pointer last hovered: a scroll happens there.
+    private var pointerLocation: CGPoint?
     /// Where Direct Touch last pressed: the row to keep in view when the keyboard comes up.
     private var lastPress: (y: CGFloat, time: TimeInterval)?
     private let rightClickHaptic = UIImpactFeedbackGenerator(style: .light)
@@ -199,7 +226,10 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         twoFingerTap.require(toFail: threeFingerTap)
         twoFingerTap.require(toFail: remoteScroll)
         touchRecognizers = [tap, twoFingerTap, longPress, pan]
-        [tap, twoFingerTap, twoFingerDoubleTap, threeFingerTap, longPress, pan, remoteScroll].forEach(addGestureRecognizer)
+        let fingerRecognizers = [tap, twoFingerTap, twoFingerDoubleTap, threeFingerTap, longPress, pan, remoteScroll]
+        fingerRecognizers.forEach { $0.allowedTouchTypes = fingerTouchTypes }
+        fingerRecognizers.forEach(addGestureRecognizer)
+        installPointer()
 
         trackpad.session = { [weak self] in self?.session }
         trackpad.isAvailable = { [weak self] in
@@ -222,6 +252,10 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         NotificationCenter.default.addObserver(
             self, selector: #selector(releasePointer),
             name: UIApplication.willResignActiveNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(windowResignedKey),
+            name: UIWindow.didResignKeyNotification, object: nil
         )
     }
 
@@ -246,7 +280,14 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
     /// The remote mouse button must never stay down once our gestures can no longer end it.
     @objc private func releasePointer() {
         endTouchDrag()
+        endPointerPress()
         trackpad.cancel()
+        HardwareKeyboard.releaseModifiers(to: session)
+    }
+
+    /// Another window beside ours took the keyboard: a modifier's release would go there.
+    @objc private func windowResignedKey(_ note: Notification) {
+        if note.object as? UIWindow === window { HardwareKeyboard.releaseModifiers(to: session) }
     }
 
     override func layoutSubviews() {
@@ -357,6 +398,7 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         trackpad.isEnabled = !touch
         trackpad.isScrollEnabled = !zoomed
         remoteScroll.isEnabled = touch && !zoomed
+        pointerScroll.isEnabled = !zoomed
         twoFingerDoubleTap.isEnabled = zoomed
         scrollView.panGestureRecognizer.isEnabled = zoomed
         if zoomed != lastReportedZoomed {
@@ -447,12 +489,76 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         return false
     }
 
+    /// `pointerScroll` is for scroll wheels and trackpad scrolling only; touches have recognizers of their own.
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        g !== pointerScroll
+    }
+
     /// Two-finger drag scrolls the remote Mac at 1x (at > 1x, scrollView's built-in 2-finger pan takes over).
     @objc private func handleScroll(_ g: UIPanGestureRecognizer) {
         guard g.state == .began || g.state == .changed, !isPinching(), scrollView.zoomScale <= 1.01 else { return }
         let t = g.translation(in: self)
         g.setTranslation(.zero, in: self)
         absolute(.scroll, inVideoPoint: g.location(in: videoView), dx: t.x, dy: t.y)
+    }
+
+    // MARK: Mouse and trackpad
+
+    /// A mouse or trackpad drives the Mac's own cursor in either pointer mode: its position,
+    /// buttons and scrolling go to the Mac as they are, and the local pointer hides over the stream.
+    private func installPointer() {
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover))
+        // Not a hovering Apple Pencil: it is a finger here, not a mouse.
+        hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        addGestureRecognizer(hover)
+        addGestureRecognizer(PointerButtonRecognizer(target: self, action: #selector(handlePointerButton)))
+        pointerScroll.addTarget(self, action: #selector(handlePointerScroll))
+        pointerScroll.allowedScrollTypesMask = .all
+        pointerScroll.delegate = self
+        addGestureRecognizer(pointerScroll)
+        addInteraction(pointerInteraction)
+    }
+
+    @objc private func handleHover(_ g: UIHoverGestureRecognizer) {
+        guard g.state == .began || g.state == .changed else { return }
+        let p = g.location(in: videoView)
+        pointerLocation = p
+        absolute(.move, inVideoPoint: p)
+    }
+
+    @objc private func handlePointerButton(_ g: PointerButtonRecognizer) {
+        let p = g.location(in: videoView)
+        switch g.state {
+        case .began:
+            absolute(.move, inVideoPoint: p)
+            absolute(g.isSecondary ? .rightDown : .down, inVideoPoint: p)
+            pointerPress = (p, g.isSecondary)
+            pointerLocation = p
+        case .changed:
+            guard pointerPress != nil else { return }
+            absolute(.move, inVideoPoint: p)
+            pointerPress?.point = p
+            pointerLocation = p
+        default:
+            endPointerPress()
+        }
+    }
+
+    private func endPointerPress() {
+        guard let press = pointerPress else { return }
+        pointerPress = nil
+        absolute(press.secondary ? .rightUp : .up, inVideoPoint: press.point)
+    }
+
+    @objc private func handlePointerScroll(_ g: UIPanGestureRecognizer) {
+        guard g.state == .began || g.state == .changed else { return }
+        let t = g.translation(in: self)
+        g.setTranslation(.zero, in: self)
+        absolute(.scroll, inVideoPoint: pointerLocation ?? g.location(in: videoView), dx: t.x, dy: t.y)
+    }
+
+    func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
+        hidesPointer ? .hidden() : nil
     }
 
     // MARK: Hardware keyboard
@@ -467,6 +573,36 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
 
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         if !HardwareKeyboard.forward(presses, isDown: false, to: session) { super.pressesCancelled(presses, with: event) }
+    }
+}
+
+/// A mouse or trackpad button, down for exactly as long as it is held, so a click, a double click
+/// and a drag reach the Mac as they are made.
+private final class PointerButtonRecognizer: UIGestureRecognizer {
+    private(set) var isSecondary = false
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard state == .possible else { return }
+        isSecondary = event.buttonMask.contains(.secondary)
+        // The Mac has no use for a middle button as a left click.
+        state = isSecondary || event.buttonMask.contains(.primary) ? .began : .failed
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        if state == .began || state == .changed { state = .changed }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        state = .ended
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        state = .cancelled
     }
 }
 
@@ -535,7 +671,10 @@ final class TrackpadGestures: NSObject, UIGestureRecognizerDelegate {
         swipe.minimumNumberOfTouches = 3
         swipe.maximumNumberOfTouches = 3
         swipe.addTarget(self, action: #selector(handleSwipe))
-        recognizers.forEach { $0.delegate = self }
+        recognizers.forEach {
+            $0.delegate = self
+            $0.allowedTouchTypes = fingerTouchTypes
+        }
 
         // A tap waits for every gesture with more fingers to fail; each fails as its touches lift,
         // so a plain tap is not delayed.
@@ -968,14 +1107,34 @@ private enum HardwareKeyboard {
                 handled = false
                 continue
             }
-            let mods = modifiers(key.modifierFlags).union(session.latchedModifiers)
-            session.sendInput(.key(keyCode: code, isDown: isDown, modifiers: mods))
-            sent = true
+            if let modifier = modifierKeys[code] {
+                if isDown { session.heldModifierKeys.insert(code) } else { session.heldModifierKeys.remove(code) }
+                // UIKit still reports a modifier as held while its own key comes up.
+                var mods = modifiers(key.modifierFlags)
+                if !isDown, !session.heldModifierKeys.contains(where: { modifierKeys[$0] == modifier }) { mods.remove(modifier) }
+                session.sendInput(.key(keyCode: code, isDown: isDown, modifiers: mods))
+            } else {
+                let mods = modifiers(key.modifierFlags).union(session.latchedModifiers)
+                session.sendInput(.key(keyCode: code, isDown: isDown, modifiers: mods))
+                sent = true
+            }
         }
         if sent, !isDown, !session.latchedModifiers.isEmpty {
             session.latchedModifiers = []
         }
         return handled
+    }
+
+    private static let modifierKeys: [UInt16: KeyModifiers] = [
+        54: .command, 55: .command, 56: .shift, 60: .shift, 58: .option, 61: .option, 59: .control, 62: .control,
+    ]
+    /// Lets go of modifiers whose release will never arrive: iPadOS keeps the rest of a ⌘-Tab.
+    static func releaseModifiers(to session: ClientSession?) {
+        guard let session else { return }
+        for keyCode in session.heldModifierKeys {
+            session.sendInput(.key(keyCode: keyCode, isDown: false, modifiers: []))
+        }
+        session.heldModifierKeys = []
     }
 
     private static func modifiers(_ flags: UIKeyModifierFlags) -> KeyModifiers {
