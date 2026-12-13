@@ -56,16 +56,24 @@ enum MacKeyCode {
 }
 
 /// Maps a point in the stream surface to normalized display coordinates under aspect-fill.
-private func normalizedPoint(_ point: CGPoint, bounds: CGSize, display: DisplaySpec?) -> (x: Double, y: Double) {
+private func normalizedPoint(_ point: CGPoint, bounds: CGSize, picture: CGSize?) -> (x: Double, y: Double) {
     guard bounds.width > 0, bounds.height > 0 else { return (0, 0) }
     var content = bounds
-    if let display, display.pixelWidth > 0, display.pixelHeight > 0 {
-        let fill = max(bounds.width / CGFloat(display.pixelWidth), bounds.height / CGFloat(display.pixelHeight))
-        content = CGSize(width: CGFloat(display.pixelWidth) * fill, height: CGFloat(display.pixelHeight) * fill)
+    if let picture, picture.width > 0, picture.height > 0 {
+        let fill = max(bounds.width / picture.width, bounds.height / picture.height)
+        content = CGSize(width: picture.width * fill, height: picture.height * fill)
     }
     let x = (point.x - (bounds.width - content.width) / 2) / content.width
     let y = (point.y - (bounds.height - content.height) / 2) / content.height
     return (min(max(x, 0), 1), min(max(y, 0), 1))
+}
+
+private extension ClientSession {
+    /// Size of the picture on screen. The decoder knows it the moment a resize lands; the display
+    /// from `welcome` only describes the first one.
+    var pictureSize: CGSize? {
+        decoder.pixelSize ?? activeDisplay.map { CGSize(width: $0.pixelWidth, height: $0.pixelHeight) }
+    }
 }
 
 #if os(iOS)
@@ -76,6 +84,7 @@ struct IOSStreamCanvas: UIViewRepresentable {
     let session: ClientSession
     let mode: PointerMode
     let softKeyboard: Bool
+    let obscuredBottom: CGFloat
     let resetZoomToken: Int
     let onMetrics: (ViewportMetrics) -> Void
     let onZoomStateChanged: (Bool) -> Void
@@ -92,6 +101,7 @@ struct IOSStreamCanvas: UIViewRepresentable {
         view.session = session
         view.mode = mode
         view.softKeyboard = softKeyboard
+        view.obscuredBottom = obscuredBottom
         view.onMetrics = onMetrics
         view.onZoomStateChanged = onZoomStateChanged
         view.onSoftKeyboardChanged = onSoftKeyboardChanged
@@ -117,6 +127,12 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         }
     }
 
+    /// Height at the bottom covered by the keyboard and its key bar. The Mac screen slides up from
+    /// under them instead of being resized, so typing never reflows the remote desktop.
+    var obscuredBottom: CGFloat = 0 {
+        didSet { if obscuredBottom != oldValue { slideClearOfKeyboard(animated: true) } }
+    }
+
     private let scrollView = UIScrollView()
     private let videoView = VideoDecoderView.SampleBufferView()
     private let keyboardProxy = KeyboardProxyView()
@@ -128,6 +144,9 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
     private var touchRecognizers: [UIGestureRecognizer] = []
     /// Set while a Direct Touch drag holds the left button down: the last point sent.
     private var touchDragPoint: CGPoint?
+    /// Where Direct Touch last pressed: the row to keep in view when the keyboard comes up.
+    private var lastPress: (y: CGFloat, time: TimeInterval)?
+    private let rightClickHaptic = UIImpactFeedbackGenerator(style: .light)
     private var lastLayoutSize: CGSize = .zero
     private var lastMetrics: ViewportMetrics?
     private var lastReportedZoomed = false
@@ -243,9 +262,35 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
             videoView.transform = .identity
             videoView.frame = CGRect(origin: .zero, size: bounds.size)
             scrollView.contentSize = bounds.size
+            slideClearOfKeyboard(animated: false)
             updateGestureRouting()
         }
         reportMetrics()
+    }
+
+    private static let pressAnchorWindow: TimeInterval = 10
+    private static let pressAnchorMargin: CGFloat = 56
+
+    /// Keeps a row just pressed clear of the key bar; with none to go by, the bottom of the Mac
+    /// screen, where a composer or a prompt sits. Zoomed in, the picture stays where it was put.
+    private func slideClearOfKeyboard(animated: Bool) {
+        var offset = scrollView.contentOffset
+        if scrollView.zoomScale <= 1.01 {
+            offset.y = obscuredBottom
+            if let lastPress, ProcessInfo.processInfo.systemUptime - lastPress.time < Self.pressAnchorWindow {
+                let visibleHeight = bounds.height - obscuredBottom
+                offset.y = min(max(lastPress.y + Self.pressAnchorMargin - visibleHeight, 0), obscuredBottom)
+            }
+        }
+        let apply = { [scrollView, obscuredBottom] in
+            scrollView.contentInset.bottom = obscuredBottom
+            scrollView.contentOffset = offset
+        }
+        if animated {
+            UIView.animate(withDuration: 0.3, delay: 0, options: [.beginFromCurrentState, .curveEaseOut], animations: apply)
+        } else {
+            apply()
+        }
     }
 
     func applyResetToken(_ token: Int) {
@@ -278,7 +323,8 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         let metrics = ViewportMetrics(
             pointSize: bounds.size,
             scale: screen.scale,
-            maximumFramesPerSecond: screen.maximumFramesPerSecond
+            maximumFramesPerSecond: screen.maximumFramesPerSecond,
+            screenShortSide: window.map { min($0.bounds.width, $0.bounds.height) } ?? 0
         )
         guard metrics != lastMetrics else { return }
         lastMetrics = metrics
@@ -327,7 +373,8 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
 
     /// Maps a point already in `videoView`'s local (unscaled) bounds to normalized Mac display coordinates.
     private func absolute(_ action: PointerAction, inVideoPoint pt: CGPoint, dx: Double = 0, dy: Double = 0) {
-        let p = normalizedPoint(pt, bounds: videoView.bounds.size, display: session?.activeDisplay)
+        if action == .down || action == .rightDown { lastPress = (pt.y, ProcessInfo.processInfo.systemUptime) }
+        let p = normalizedPoint(pt, bounds: videoView.bounds.size, picture: session?.pictureSize)
         session?.sendInput(.absolutePointer(action: action, x: p.x, y: p.y, deltaX: dx, deltaY: dy))
     }
 
@@ -350,6 +397,7 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
     @objc private func handleLongPress(_ g: UILongPressGestureRecognizer) {
         guard g.state == .began, g.numberOfTouches == 1, !isPinching(), !remoteScroll.isActive else { return }
         let p = g.location(in: videoView)
+        rightClickHaptic.impactOccurred()
         absolute(.move, inVideoPoint: p)
         absolute(.rightDown, inVideoPoint: p)
         absolute(.rightUp, inVideoPoint: p)
@@ -460,6 +508,7 @@ final class TrackpadGestures: NSObject, UIGestureRecognizerDelegate {
     private var swipeFired = false
     private var lastRightClickTime: TimeInterval = 0
     private var lastScrollOrSwipeEndTime: TimeInterval = 0
+    private let dragHaptic = UIImpactFeedbackGenerator(style: .light)
 
     private static let tapDragInterval: TimeInterval = 0.30
     private static let tapDragRadius: CGFloat = 44
@@ -682,6 +731,7 @@ final class TrackpadGestures: NSObject, UIGestureRecognizerDelegate {
                 return
             }
             if g.state == .began {
+                dragHaptic.impactOccurred()
                 beginDrag()
             } else if isDragging, let last = holdSample {
                 let dx = location.x - last.location.x
@@ -1207,7 +1257,7 @@ final class PointerSurfaceView: NSView {
     }
 
     private func absolute(_ action: PointerAction, _ event: NSEvent, dx: Double = 0, dy: Double = 0) {
-        let p = normalizedPoint(convert(event.locationInWindow, from: nil), bounds: bounds.size, display: session?.activeDisplay)
+        let p = normalizedPoint(convert(event.locationInWindow, from: nil), bounds: bounds.size, picture: session?.pictureSize)
         session?.sendInput(.absolutePointer(action: action, x: p.x, y: p.y, deltaX: dx, deltaY: dy))
     }
 

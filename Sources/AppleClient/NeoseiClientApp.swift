@@ -61,33 +61,57 @@ final class NeoseiAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 #else
+/// Steers the orientation of phone-sized windows only. A roomier one (iPad, an unfolded iPhone Duo)
+/// rotates freely, the way its user is holding it.
 @MainActor
 final class OrientationController {
     static let shared = OrientationController()
 
-    private(set) var mask: UIInterfaceOrientationMask =
-        UIDevice.current.userInterfaceIdiom == .phone ? .portrait : .all
+    private var phoneMask: UIInterfaceOrientationMask = .portrait
 
-    var isLandscapeLocked: Bool { mask == .landscape }
+    static func isCompactPhone(_ window: UIWindow?) -> Bool {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return false }
+        guard let size = window?.bounds.size else { return true }
+        return min(size.width, size.height) < ViewportMetrics.roomyShortSide
+    }
+
+    func mask(for window: UIWindow?) -> UIInterfaceOrientationMask {
+        Self.isCompactPhone(window) ? phoneMask : .all
+    }
 
     func set(_ newMask: UIInterfaceOrientationMask, preferred: UIInterfaceOrientationMask? = nil) {
-        guard UIDevice.current.userInterfaceIdiom == .phone else { return }
-        mask = newMask
-        for scene in UIApplication.shared.connectedScenes {
-            guard let windowScene = scene as? UIWindowScene else { continue }
-            for window in windowScene.windows {
-                window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
-            }
+        phoneMask = newMask
+        refresh()
+        for windowScene in windowScenes where Self.isCompactPhone(windowScene.keyWindow) {
             windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: preferred ?? newMask)) { _ in }
         }
     }
 
-    func toggleStreamOrientation() {
-        if mask == .portrait {
-            set(.landscape, preferred: .landscapeRight)
-        } else {
-            set(.portrait)
+    /// A stream turns the phone to landscape only where an upright one cannot show a landscape Mac
+    /// screen: a short, wide cover screen stays the way it is held.
+    func enterStream() {
+        let upright = windowScenes.compactMap(\.keyWindow).contains { window in
+            let size = window.bounds.size
+            return StreamLayout.uprightCanvasIsLandscape(
+                short: min(size.width, size.height),
+                long: max(size.width, size.height),
+                topInset: window.safeAreaInsets.top
+            )
         }
+        set(.allButUpsideDown, preferred: upright ? nil : .landscapeRight)
+    }
+
+    /// Asks again what a window may rotate to: a fold or unfold changes the answer.
+    func refresh() {
+        for windowScene in windowScenes {
+            for window in windowScene.windows {
+                window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            }
+        }
+    }
+
+    private var windowScenes: [UIWindowScene] {
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
     }
 }
 
@@ -96,7 +120,7 @@ final class NeoseiIOSAppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         supportedInterfaceOrientationsFor window: UIWindow?
     ) -> UIInterfaceOrientationMask {
-        OrientationController.shared.mask
+        OrientationController.shared.mask(for: window)
     }
 }
 #endif
@@ -119,6 +143,11 @@ private struct RootView: View {
                 .transition(.opacity)
             }
         }
+        #if os(iOS)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { _ in
+            OrientationController.shared.refresh()
+        }
+        #endif
     }
 
     private func exit(_ mac: MacEntry) {

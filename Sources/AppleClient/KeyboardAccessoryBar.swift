@@ -45,7 +45,8 @@ struct PortraitSplitBar: View {
     @Binding var keyboardActive: Bool
     let isZoomed: Bool
     let onResetZoom: () -> Void
-    let onRotateToLandscape: () -> Void
+    /// Nil where the screen rotates freely.
+    let onRotateToLandscape: (() -> Void)?
     let onDisconnect: () -> Void
 
     private static let buttonSize: CGFloat = 34
@@ -53,7 +54,9 @@ struct PortraitSplitBar: View {
     var body: some View {
         HStack(spacing: 2) {
             Button("Disconnect", systemImage: "xmark", action: onDisconnect)
-            Button("Landscape", systemImage: "rectangle.portrait.rotate", action: onRotateToLandscape)
+            if let onRotateToLandscape {
+                Button("Landscape", systemImage: "rectangle.portrait.rotate", action: onRotateToLandscape)
+            }
             divider
             ScrollingAccessoryKeys(session: session)
             divider
@@ -86,7 +89,7 @@ struct PortraitSplitBar: View {
         ) {
             session.isMuted.toggle()
         }
-        Button("Display Scale (\(displayScale)×)", systemImage: "textformat.size", action: session.cycleDisplayScale)
+        DisplayScalePicker(session: session)
         Picker("Top Screen", selection: $mode) {
             Label("Touch", systemImage: "hand.point.up.left").tag(PointerMode.touch)
             Label("Trackpad", systemImage: "rectangle.and.hand.point.up.left").tag(PointerMode.trackpad)
@@ -96,10 +99,6 @@ struct PortraitSplitBar: View {
             Button("Reset Zoom", systemImage: "arrow.down.right.and.arrow.up.left", action: onResetZoom)
         }
         Button("Refresh Stream", systemImage: "arrow.triangle.2.circlepath") { session.requestIDR() }
-    }
-
-    private var displayScale: String {
-        session.displayScaleFactor.formatted(.number.precision(.fractionLength(0...2)))
     }
 
     private func menu(

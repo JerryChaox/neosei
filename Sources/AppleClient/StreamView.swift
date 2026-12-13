@@ -9,9 +9,13 @@ struct StreamView: View {
     let onExit: () -> Void
 
     @State private var session: ClientSession
-    @State private var mode: PointerMode = .touch
+    /// Each layout keeps its own pointer mode: a fold must not leave Portrait Split's Mac screen
+    /// acting as the trackpad the full-screen canvas was.
+    @State private var fullMode: PointerMode = .touch
+    @State private var splitMode: PointerMode = .touch
     @State private var keyboardActive = false
-    @State private var isSplit = false
+    /// The bottom safe-area inset as it is without a keyboard, remembered while one is up.
+    @State private var restingBottomInset: CGFloat = 0
     @State private var hoveringChrome = false
     @State private var chromeHidden = false
     @State private var isZoomed = false
@@ -51,13 +55,64 @@ struct StreamView: View {
     }
 
     var body: some View {
+        stage
+            .background(.black)
+            #if os(iOS)
+            .statusBarHidden()
+            .persistentSystemOverlays(.hidden)
+            .onAppear {
+                UIApplication.shared.isIdleTimerDisabled = true
+                OrientationController.shared.enterStream()
+            }
+            .onDisappear {
+                UIApplication.shared.isIdleTimerDisabled = false
+                OrientationController.shared.set(.portrait)
+            }
+            #else
+            .overlay {
+                if !isExiting { status }
+            }
+            .overlay {
+                if !chromeHidden {
+                    StreamChrome(session: session, hovering: $hoveringChrome, onDisconnect: exit)
+                        .transition(.opacity)
+                }
+            }
+            .toolbar(removing: .title)
+            .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+            #endif
+            .task { session.connect() }
+            // Also covers a Mac window closed by its traffic light, which never reaches `exit()`.
+            .onDisappear { session.disconnect() }
+            .onChange(of: scenePhase) { _, phase in
+                session.setAppActive(phase == .active)
+                if phase == .background {
+                    wasBackgrounded = true
+                } else if phase == .active, wasBackgrounded {
+                    wasBackgrounded = false
+                    session.resumeFromBackground()
+                }
+            }
+            .preferredColorScheme(.dark)
+    }
+
+    #if os(iOS)
+    /// Everything is placed by `StreamLayout` in window coordinates. The reader itself stays inside
+    /// the safe area, keyboard included, so it always knows where both are.
+    private var stage: some View {
         GeometryReader { geo in
-            let layout = StreamLayout(geo, keyboardActive: keyboardActive)
-            ZStack(alignment: .top) {
-                #if os(iOS)
+            let bottomInset = geo.safeAreaInsets.bottom
+            let layout = StreamLayout(
+                geo,
+                keyboardActive: keyboardActive,
+                restingBottomInset: bottomInset < StreamLayout.keyboardMinimumHeight ? bottomInset : restingBottomInset
+            )
+            let mode = layout.isSplit ? $splitMode : $fullMode
+            let splitStream = layout.isSplit && isStreaming
+            ZStack(alignment: .topLeading) {
                 // Only with a stream to drive, and dropped while the software keyboard leaves it no room.
-                if layout.isSplit, isStreaming, layout.trackpadHeight > 44 {
-                    let pad = RoundedRectangle(cornerRadius: 28, style: .continuous)
+                if splitStream, layout.trackpad.height > 44 {
+                    let pad = ConcentricRectangle(corners: .concentric(minimum: .fixed(28)))
                     IOSTrackpadSurface(session: session, onToggleChrome: toggleChrome)
                         .background(.white.opacity(0.08))
                         .clipShape(pad)
@@ -65,14 +120,14 @@ struct StreamView: View {
                         .padding(.horizontal, 10)
                         .padding(.bottom, 10)
                         .padding(.top, 2)
-                        .frame(height: layout.trackpadHeight)
-                        .offset(y: layout.trackpadTop)
+                        .placed(in: layout.trackpad)
                         .transition(.opacity)
                 }
                 IOSStreamCanvas(
                     session: session,
-                    mode: mode,
+                    mode: mode.wrappedValue,
                     softKeyboard: keyboardActive,
+                    obscuredBottom: layout.obscuredBottom,
                     resetZoomToken: resetZoomToken,
                     onMetrics: { session.updateViewport($0) },
                     onZoomStateChanged: { zoomed in
@@ -83,123 +138,84 @@ struct StreamView: View {
                     },
                     onToggleChrome: toggleChrome
                 )
-                .frame(width: layout.canvas.width, height: layout.canvas.height)
-                #else
-                VideoDecoderView(decoder: session.decoder) { session.updateViewport($0) }
-                InputSurface(
-                    session: session,
-                    hideLocalCursor: isStreaming && !hoveringChrome,
-                    capturesKeyboard: !isPairing,
-                    onToggleChrome: toggleChrome
-                )
-                #endif
+                .placed(in: layout.canvas)
                 unlockHUD
-                    .frame(width: layout.canvas.width, height: layout.canvas.height)
+                    .placed(in: layout.hud)
+                // Portrait Split docks one unified bar between the Mac screen and the trackpad, riding
+                // the keyboard while it is up; landscape shows its key row only above the keyboard.
+                if splitStream {
+                    PortraitSplitBar(
+                        session: session,
+                        mode: mode,
+                        keyboardActive: $keyboardActive,
+                        isZoomed: isZoomed,
+                        onResetZoom: { resetZoomToken &+= 1 },
+                        onRotateToLandscape: layout.steersOrientation ? {
+                            OrientationController.shared.set(.allButUpsideDown, preferred: .landscapeRight)
+                        } : nil,
+                        onDisconnect: exit
+                    )
+                    .padding(.horizontal, 10)
+                    .placed(in: layout.bar)
+                    .transition(.opacity)
+                } else if isStreaming, keyboardActive {
+                    KeyboardAccessoryBar(session: session, mode: mode, keyboardActive: $keyboardActive)
+                        .padding(.horizontal, 8)
+                        .placed(in: layout.bar)
+                        .transition(.opacity)
+                }
+                if !isExiting {
+                    status
+                        .placed(in: layout.visible)
+                }
+                if !chromeHidden, !splitStream {
+                    LandscapeCornerChrome(
+                        session: session,
+                        mode: mode,
+                        keyboardActive: $keyboardActive,
+                        isZoomed: isZoomed,
+                        isSplit: layout.isSplit,
+                        steersOrientation: layout.steersOrientation,
+                        cornerInset: layout.chromeCornerInset,
+                        onResetZoom: { resetZoomToken &+= 1 },
+                        onDisconnect: exit
+                    )
+                    .placed(in: layout.content)
+                    .transition(.opacity)
+                }
             }
-            .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
-            #if os(macOS)
-            .clipped()
-            #endif
+            .frame(width: layout.window.width, height: layout.window.height, alignment: .topLeading)
+            .offset(x: -geo.safeAreaInsets.leading, y: -geo.safeAreaInsets.top)
             .animation(.spring(duration: 0.3), value: keyboardActive)
             // The viewport itself is reported by the platform view, which knows the real refresh rate.
-            .onChange(of: layout.canvas) {
+            .onChange(of: layout.canvas.size) {
                 isZoomed = false
             }
-            .onChange(of: layout.isSplit, initial: true) { _, split in
-                isSplit = split
-                // Portrait Split has no chrome to hide, so a rotation never comes back to a hidden one.
+            // Portrait Split has no chrome to hide, so a rotation never comes back to a hidden one.
+            .onChange(of: layout.isSplit) {
                 chromeHidden = false
             }
-        }
-        .ignoresSafeArea(edges: Self.fullBleedEdges)
-        .background(.black)
-        #if os(iOS)
-        .overlay { accessoryBar }
-        #endif
-        .overlay {
-            if !isExiting { status }
-        }
-        .overlay {
-            if !chromeHidden, !(isSplit && isStreaming) {
-                #if os(iOS)
-                LandscapeCornerChrome(
-                    session: session,
-                    mode: $mode,
-                    keyboardActive: $keyboardActive,
-                    isZoomed: isZoomed,
-                    isSplit: isSplit,
-                    onResetZoom: { resetZoomToken &+= 1 },
-                    onDisconnect: exit
-                )
-                .transition(.opacity)
-                #else
-                StreamChrome(session: session, hovering: $hoveringChrome, onDisconnect: exit)
-                    .transition(.opacity)
-                #endif
+            .onChange(of: bottomInset, initial: true) { _, inset in
+                if inset < StreamLayout.keyboardMinimumHeight { restingBottomInset = inset }
             }
+            // An upward stroke from the foot of the trackpad belongs to the Mac, not to the Home Indicator.
+            .defersSystemGestures(on: layout.isSplit ? .bottom : [])
         }
-        #if os(iOS)
-        .statusBarHidden()
-        .persistentSystemOverlays(.hidden)
-        .onAppear {
-            UIApplication.shared.isIdleTimerDisabled = true
-            OrientationController.shared.set(.allButUpsideDown, preferred: .landscapeRight)
-        }
-        .onDisappear {
-            UIApplication.shared.isIdleTimerDisabled = false
-            OrientationController.shared.set(.portrait)
-        }
-        #else
-        .toolbar(removing: .title)
-        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
-        #endif
-        .task { session.connect() }
-        // Also covers a Mac window closed by its traffic light, which never reaches `exit()`.
-        .onDisappear { session.disconnect() }
-        .onChange(of: scenePhase) { _, phase in
-            session.setAppActive(phase == .active)
-            if phase == .background {
-                wasBackgrounded = true
-            } else if phase == .active, wasBackgrounded {
-                wasBackgrounded = false
-                session.resumeFromBackground()
-            }
-        }
-        .preferredColorScheme(.dark)
     }
-
-    #if os(iOS)
-    /// Portrait Split docks one unified bar between the Mac screen and the trackpad, riding the
-    /// keyboard while it is up; landscape shows its key row only above the keyboard.
-    private var accessoryBar: some View {
-        GeometryReader { geo in
-            let layout = StreamLayout(geo, keyboardActive: keyboardActive)
-            if isStreaming, layout.isSplit {
-                PortraitSplitBar(
-                    session: session,
-                    mode: $mode,
-                    keyboardActive: $keyboardActive,
-                    isZoomed: isZoomed,
-                    onResetZoom: { resetZoomToken &+= 1 },
-                    onRotateToLandscape: {
-                        OrientationController.shared.set(.allButUpsideDown, preferred: .landscapeRight)
-                    },
-                    onDisconnect: exit
-                )
-                .padding(.horizontal, 10)
-                .frame(height: StreamLayout.barZone)
-                .padding(.top, keyboardActive ? 0 : layout.canvas.height)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: keyboardActive ? .bottom : .top)
-                .transition(.opacity)
-            } else if isStreaming, keyboardActive {
-                KeyboardAccessoryBar(session: session, mode: $mode, keyboardActive: $keyboardActive)
-                .padding(.horizontal, 8)
-                .frame(height: 60)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                .transition(.opacity)
-            }
+    #else
+    private var stage: some View {
+        ZStack {
+            VideoDecoderView(decoder: session.decoder) { session.updateViewport($0) }
+            InputSurface(
+                session: session,
+                hideLocalCursor: isStreaming && !hoveringChrome,
+                capturesKeyboard: !isPairing,
+                onToggleChrome: toggleChrome
+            )
+            unlockHUD
         }
-        .animation(.spring(duration: 0.3), value: keyboardActive)
+        .clipped()
+        .ignoresSafeArea()
     }
     #endif
 
@@ -303,16 +319,6 @@ struct StreamView: View {
     private func toggleChrome() {
         withAnimation(.spring(duration: 0.3)) { chromeHidden.toggle() }
         hoveringChrome = false
-    }
-
-    /// iPhone keeps the remote desktop inside the safe area so the menu bar sits below the
-    /// Dynamic Island and the Dock above the Home Indicator; iPad and Mac go edge to edge.
-    private static var fullBleedEdges: Edge.Set {
-        #if os(iOS)
-        UIDevice.current.userInterfaceIdiom == .phone ? [] : .all
-        #else
-        .all
-        #endif
     }
 }
 
@@ -502,40 +508,112 @@ private struct Shake: GeometryEffect {
 
 // MARK: - Layout
 
-/// Full-screen canvas everywhere, except an iPhone held upright: there the Mac screen takes the
-/// top 58%, above one slim bar and a dedicated trackpad.
+#if os(iOS)
+/// Where everything sits, in window coordinates: a full-screen canvas everywhere, except an iPhone
+/// held upright, where the Mac screen takes the top 58%, above one slim bar and a dedicated trackpad.
+/// The canvas never moves or resizes for the keyboard; `obscuredBottom` says how much of it is covered.
 @MainActor
-private struct StreamLayout {
+struct StreamLayout {
     static let barZone: CGFloat = 48
+    static let keyRowZone: CGFloat = 60
+    static let splitCanvasRatio: CGFloat = 0.58
+    /// No resting safe-area inset is this tall: a bottom inset beyond it is the keyboard.
+    static let keyboardMinimumHeight: CGFloat = 80
 
+    let window: CGSize
     let isSplit: Bool
-    let canvas: CGSize
-    let trackpadTop: CGFloat
-    let trackpadHeight: CGFloat
+    /// False where the screen rotates freely, so there is nothing for a rotate button to do.
+    let steersOrientation: Bool
+    /// The window less the insets this screen keeps the Mac clear of.
+    let content: CGRect
+    /// `content` down to the keyboard.
+    let visible: CGRect
+    let canvas: CGRect
+    /// Portrait Split's bar, or the landscape key row above the keyboard.
+    let bar: CGRect
+    let trackpad: CGRect
+    let obscuredBottom: CGFloat
+    let chromeCornerInset: CGFloat
 
-    init(_ geo: GeometryProxy, keyboardActive: Bool) {
-        let size = geo.size
-        #if os(iOS)
-        // The keyboard shrinks `size`; the window height does not change with it, so the split
-        // (and the remote display's resolution) stays put while typing.
-        let windowHeight = size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom
-        if UIDevice.current.userInterfaceIdiom == .phone, windowHeight > size.width {
-            isSplit = true
-            let usableHeight = windowHeight - geo.safeAreaInsets.top
-            canvas = CGSize(width: size.width, height: (usableHeight * 0.58).rounded())
-            // The bar takes the slot under the Mac screen, or the one above the keyboard.
-            trackpadTop = canvas.height + (keyboardActive ? 0 : Self.barZone)
-            let bottom = size.height + (keyboardActive ? 0 : geo.safeAreaInsets.bottom)
-            trackpadHeight = max(bottom - canvas.height - Self.barZone, 0)
-            return
+    /// The part of the Mac screen still in view.
+    var hud: CGRect {
+        CGRect(x: canvas.minX, y: canvas.minY, width: canvas.width, height: canvas.height - obscuredBottom)
+    }
+
+    /// Upright, a short wide screen already gives the Mac a landscape canvas; a tall narrow one cannot.
+    static func uprightCanvasIsLandscape(short: CGFloat, long: CGFloat, topInset: CGFloat) -> Bool {
+        short >= (long - topInset) * splitCanvasRatio
+    }
+
+    init(_ geo: GeometryProxy, keyboardActive: Bool, restingBottomInset: CGFloat) {
+        let safe = geo.safeAreaInsets
+        // Holds with the keyboard up too: it shrinks `size` and grows the bottom inset by as much.
+        let window = CGSize(
+            width: geo.size.width + safe.leading + safe.trailing,
+            height: geo.size.height + safe.top + safe.bottom
+        )
+        let phone = UIDevice.current.userInterfaceIdiom == .phone
+        let compact = phone && min(window.width, window.height) < ViewportMetrics.roomyShortSide
+        // A roomy screen goes edge to edge. A phone keeps the Mac below the Dynamic Island, between
+        // the equal margins it leaves in landscape and above the Home Indicator; an inset on one
+        // side only is a sensor strip, and the picture runs under it.
+        let side = compact ? min(safe.leading, safe.trailing) : 0
+        let top = compact ? safe.top : 0
+        let bottom = compact ? restingBottomInset : 0
+        let width = window.width - side * 2
+        let keyboardTop = window.height - safe.bottom
+
+        self.window = window
+        steersOrientation = compact
+        content = CGRect(x: side, y: top, width: width, height: window.height - top - bottom)
+        visible = CGRect(x: side, y: top, width: width, height: keyboardTop - top)
+        chromeCornerInset = phone && side == 0 && top == 0 ? 18 : 10
+        isSplit = phone && window.height > window.width
+        if isSplit {
+            var canvasBottom = top + ((window.height - top) * Self.splitCanvasRatio).rounded()
+            var barTop = canvasBottom
+            if let crease = Self.crease(geo, in: window) {
+                canvasBottom = crease.minY
+                barTop = crease.maxY
+            }
+            canvas = CGRect(x: side, y: top, width: width, height: canvasBottom - top)
+            if keyboardActive {
+                // The bar leaves its slot under the Mac screen for the one above the keyboard.
+                bar = CGRect(x: side, y: keyboardTop - Self.barZone, width: width, height: Self.barZone)
+                trackpad = CGRect(x: side, y: barTop, width: width, height: max(bar.minY - barTop, 0))
+            } else {
+                bar = CGRect(x: side, y: barTop, width: width, height: Self.barZone)
+                trackpad = CGRect(x: side, y: bar.maxY, width: width, height: max(window.height - bar.maxY, 0))
+            }
+        } else {
+            canvas = content
+            bar = CGRect(x: side, y: keyboardTop - Self.keyRowZone, width: width, height: Self.keyRowZone)
+            trackpad = .zero
         }
-        #endif
-        isSplit = false
-        canvas = size
-        trackpadTop = 0
-        trackpadHeight = 0
+        // iPad is unchanged: its keyboard lies over the bottom of the Mac screen.
+        obscuredBottom = phone && keyboardActive ? min(max(canvas.maxY - bar.minY, 0), canvas.height) : 0
+    }
+
+    /// The fold of a half-open phone, where it lies across the screen: the Mac screen ends above
+    /// it and the controls start below, like a laptop.
+    private static func crease(_ geo: GeometryProxy, in window: CGSize) -> CGRect? {
+        guard #available(iOS 27.1, *) else { return nil }
+        let safe = geo.safeAreaInsets
+        return geo.reservedRegions(kind: .division)
+            .filter(\.isActive)
+            .map { $0.frame.offsetBy(dx: safe.leading, dy: safe.top) }
+            .first { $0.width >= window.width * 0.9 && $0.minY > window.height * 0.3 && $0.maxY < window.height * 0.7 }
     }
 }
+
+private extension View {
+    /// Sizes and positions a view inside a top-leading aligned container.
+    func placed(in rect: CGRect) -> some View {
+        frame(width: max(rect.width, 0), height: max(rect.height, 0))
+            .offset(x: rect.minX, y: rect.minY)
+    }
+}
+#endif
 
 // MARK: - Unlock
 
@@ -619,6 +697,24 @@ struct PowerMenuItems: View {
 }
 
 #if os(iOS)
+/// Larger Text, Default or More Space, shared by the corner chrome and the Portrait Split bar.
+struct DisplayScalePicker: View {
+    let session: ClientSession
+
+    var body: some View {
+        Picker(
+            "Display Scale",
+            systemImage: "textformat.size",
+            selection: Binding(get: { session.displayScaleFactor }, set: { session.setDisplayScale($0) })
+        ) {
+            ForEach(session.displayScaleOptions) { option in
+                Text(option.title).tag(option.factor)
+            }
+        }
+        .pickerStyle(.menu)
+    }
+}
+
 /// iPhone and iPad controls: one small glass button in the top-right corner that unfolds into a
 /// vertical stack, so the Mac menu bar stays clear.
 private struct LandscapeCornerChrome: View {
@@ -628,6 +724,9 @@ private struct LandscapeCornerChrome: View {
     let isZoomed: Bool
     /// iPhone held upright while not streaming; `PortraitSplitBar` takes over once the stream is up.
     let isSplit: Bool
+    let steersOrientation: Bool
+    /// Wider where the button sits in the screen's own rounded corner rather than inside an inset.
+    let cornerInset: CGFloat
     let onResetZoom: () -> Void
     let onDisconnect: () -> Void
 
@@ -641,11 +740,10 @@ private struct LandscapeCornerChrome: View {
                 Color.clear
                     .contentShape(.rect)
                     .onTapGesture(perform: toggleExpanded)
-                    .ignoresSafeArea()
             }
             stack
-                .padding(.top, 10)
-                .padding(.trailing, 10)
+                .padding(.top, cornerInset)
+                .padding(.trailing, cornerInset)
         }
         .font(.body.weight(.medium))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
@@ -676,7 +774,7 @@ private struct LandscapeCornerChrome: View {
                     ) {
                         withAnimation(.spring(duration: 0.3)) { keyboardActive.toggle() }
                     }
-                    if UIDevice.current.userInterfaceIdiom == .phone {
+                    if steersOrientation {
                         button(
                             isSplit ? "Landscape" : "Portrait Split",
                             isSplit ? "rectangle.landscape.rotate" : "rectangle.portrait.rotate"
@@ -724,17 +822,13 @@ private struct LandscapeCornerChrome: View {
         ) {
             session.isMuted.toggle()
         }
-        Button("Display Scale (\(displayScale)×)", systemImage: "textformat.size", action: session.cycleDisplayScale)
+        DisplayScalePicker(session: session)
         if isZoomed {
             Button("Reset Zoom", systemImage: "arrow.down.right.and.arrow.up.left", action: onResetZoom)
         }
         Button("Refresh Stream", systemImage: "arrow.triangle.2.circlepath") { session.requestIDR() }
         Divider()
         Text("\(session.fps)fps · \(session.rttMs.map { "\($0)ms" } ?? "–")")
-    }
-
-    private var displayScale: String {
-        session.displayScaleFactor.formatted(.number.precision(.fractionLength(0...2)))
     }
 
     private func button(

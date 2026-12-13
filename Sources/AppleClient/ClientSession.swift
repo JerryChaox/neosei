@@ -42,6 +42,7 @@ final class ClientSession {
     var latchedModifiers: KeyModifiers = []
     /// Remote resolution relative to the viewport: below 1 enlarges macOS UI, above 1 fits more on screen.
     private(set) var displayScaleFactor = 1.0
+    private(set) var displayScaleOptions: [DisplayScaleOption] = []
     var isMuted = false {
         didSet { audioPlayer.isMuted = isMuted }
     }
@@ -196,7 +197,11 @@ final class ClientSession {
     /// The first metrics are applied immediately; later changes are debounced (rotation, window resize).
     func updateViewport(_ metrics: ViewportMetrics) {
         viewportMetrics = metrics
-        let spec = Self.displaySpec(for: metrics, factor: displayScaleFactor)
+        let options = DisplayScaleOption.options(for: metrics)
+        if options != displayScaleOptions { displayScaleOptions = options }
+        let factor = Self.displayScale(for: metrics, among: options)
+        if factor != displayScaleFactor { displayScaleFactor = factor }
+        let spec = Self.displaySpec(for: metrics, factor: factor)
         resizeTask?.cancel()
         guard requestedSpec != nil else {
             requestedSpec = spec
@@ -211,12 +216,20 @@ final class ClientSession {
         }
     }
 
-    static let displayScaleFactors = [1.0, 0.75, 1.25]
+    /// Remembered per kind of screen, so a fold never carries a phone's choice onto the open screen.
+    func setDisplayScale(_ factor: Double) {
+        guard let viewportMetrics, factor != displayScaleFactor else { return }
+        UserDefaults.standard.set(factor, forKey: Self.displayScaleKey(for: viewportMetrics))
+        updateViewport(viewportMetrics)
+    }
 
-    func cycleDisplayScale() {
-        let factors = Self.displayScaleFactors
-        displayScaleFactor = factors[((factors.firstIndex(of: displayScaleFactor) ?? 0) + 1) % factors.count]
-        if let viewportMetrics { updateViewport(viewportMetrics) }
+    private static func displayScaleKey(for metrics: ViewportMetrics) -> String {
+        "neosei.displayScale." + (metrics.isRoomy ? "roomy" : "compact")
+    }
+
+    private static func displayScale(for metrics: ViewportMetrics, among options: [DisplayScaleOption]) -> Double {
+        let saved = UserDefaults.standard.double(forKey: displayScaleKey(for: metrics))
+        return options.contains { $0.factor == saved } ? saved : DisplayScaleOption.standardFactor(for: metrics)
     }
 
     static func displaySpec(for metrics: ViewportMetrics, factor: Double) -> DisplaySpec {
@@ -700,6 +713,32 @@ final class ClientSession {
         #else
         NSPasteboard.general.changeCount
         #endif
+    }
+}
+
+/// One choice in the display scale menu, named the way macOS names its own.
+struct DisplayScaleOption: Identifiable, Equatable {
+    let factor: Double
+    let title: String
+
+    var id: Double { factor }
+
+    private static let factors = [0.75, 1.0, 1.25]
+
+    /// A phone-density screen with room to work on gets larger text; everything else its native resolution.
+    static func standardFactor(for metrics: ViewportMetrics) -> Double {
+        metrics.scale >= 3 && metrics.isRoomy ? 0.75 : 1.0
+    }
+
+    /// The scales one step either side of this screen's standard, largest text first.
+    static func options(for metrics: ViewportMetrics) -> [DisplayScaleOption] {
+        let standard = factors.firstIndex(of: standardFactor(for: metrics)) ?? 0
+        return factors.indices.filter { abs($0 - standard) <= 1 }.map { index in
+            DisplayScaleOption(
+                factor: factors[index],
+                title: index < standard ? "Larger Text" : index == standard ? "Default" : "More Space"
+            )
+        }
     }
 }
 

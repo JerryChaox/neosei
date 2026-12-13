@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreMedia
+import os
 import SharedCore
 import SwiftUI
 
@@ -14,6 +15,10 @@ final class VideoStreamDecoder: @unchecked Sendable {
     private var lastFrameSeq: UInt32?
     private var lastIDRRequest = DispatchTime(uptimeNanoseconds: 0)
     private var renderedFrames = 0
+    private let frameSize = OSAllocatedUnfairLock<CGSize?>(initialState: nil)
+
+    /// Pixel size of the picture being decoded, which a resize changes before the host says so.
+    var pixelSize: CGSize? { frameSize.withLock { $0 } }
 
     /// Invoked on the decode queue when the stream cannot continue without a fresh keyframe.
     var onRequestIDR: (@Sendable () -> Void)?
@@ -79,6 +84,8 @@ final class VideoStreamDecoder: @unchecked Sendable {
         guard let format = Self.makeFormatDescription(sets) else { return }
         parameterSets = sets
         formatDescription = format
+        let dimensions = CMVideoFormatDescriptionGetDimensions(format)
+        frameSize.withLock { $0 = CGSize(width: Int(dimensions.width), height: Int(dimensions.height)) }
     }
 
     private func flushAndRequestKeyframe(force: Bool = false) {
@@ -185,6 +192,13 @@ struct ViewportMetrics: Equatable {
     var pointSize: CGSize
     var scale: CGFloat
     var maximumFramesPerSecond: Int
+    /// Shorter side of the whole screen, which the keyboard and a split layout leave alone.
+    var screenShortSide: CGFloat
+
+    /// Shortest side from which a screen has room to work on: an iPad, a Mac, an unfolded iPhone Duo.
+    static let roomyShortSide: CGFloat = 600
+
+    var isRoomy: Bool { screenShortSide >= Self.roomyShortSide }
 }
 
 #if os(iOS)
@@ -259,7 +273,8 @@ struct VideoDecoderView: NSViewRepresentable {
             let metrics = ViewportMetrics(
                 pointSize: bounds.size,
                 scale: window.backingScaleFactor,
-                maximumFramesPerSecond: window.screen?.maximumFramesPerSecond ?? 60
+                maximumFramesPerSecond: window.screen?.maximumFramesPerSecond ?? 60,
+                screenShortSide: window.screen.map { min($0.frame.width, $0.frame.height) } ?? 0
             )
             guard metrics != lastMetrics else { return }
             lastMetrics = metrics
