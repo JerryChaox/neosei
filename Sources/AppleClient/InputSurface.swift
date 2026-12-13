@@ -91,6 +91,8 @@ struct IOSStreamCanvas: UIViewRepresentable {
     let softKeyboard: Bool
     /// False while an overlay (pairing card) needs the keyboard.
     let capturesKeyboard: Bool
+    /// True over a live stream, where the Mac draws its own cursor.
+    let hidesPointer: Bool
     let obscuredBottom: CGFloat
     let resetZoomToken: Int
     let onMetrics: (ViewportMetrics) -> Void
@@ -109,6 +111,7 @@ struct IOSStreamCanvas: UIViewRepresentable {
         view.mode = mode
         view.softKeyboard = softKeyboard
         view.capturesKeyboard = capturesKeyboard
+        view.hidesPointer = hidesPointer
         view.obscuredBottom = obscuredBottom
         view.onMetrics = onMetrics
         view.onZoomStateChanged = onZoomStateChanged
@@ -141,6 +144,10 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         didSet { if capturesKeyboard, !oldValue { claimKeyboard() } }
     }
 
+    var hidesPointer = false {
+        didSet { if hidesPointer != oldValue { pointerInteraction.invalidate() } }
+    }
+
     /// Height at the bottom covered by the keyboard and its key bar. The Mac screen slides up from
     /// under them instead of being resized, so typing never reflows the remote desktop.
     var obscuredBottom: CGFloat = 0 {
@@ -159,6 +166,7 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
     /// Set while a Direct Touch drag holds the left button down: the last point sent.
     private var touchDragPoint: CGPoint?
     private let pointerScroll = UIPanGestureRecognizer()
+    private lazy var pointerInteraction = UIPointerInteraction(delegate: self)
     /// Set while a mouse or trackpad button is held: the last point sent, and which button.
     private var pointerPress: (point: CGPoint, secondary: Bool)?
     /// Where the pointer last hovered: a scroll happens there.
@@ -245,6 +253,10 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
             self, selector: #selector(releasePointer),
             name: UIApplication.willResignActiveNotification, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(windowResignedKey),
+            name: UIWindow.didResignKeyNotification, object: nil
+        )
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -271,6 +283,11 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         endPointerPress()
         trackpad.cancel()
         HardwareKeyboard.releaseModifiers(to: session)
+    }
+
+    /// Another window beside ours took the keyboard: a modifier's release would go there.
+    @objc private func windowResignedKey(_ note: Notification) {
+        if note.object as? UIWindow === window { HardwareKeyboard.releaseModifiers(to: session) }
     }
 
     override func layoutSubviews() {
@@ -490,13 +507,16 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
     /// A mouse or trackpad drives the Mac's own cursor in either pointer mode: its position,
     /// buttons and scrolling go to the Mac as they are, and the local pointer hides over the stream.
     private func installPointer() {
-        addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(handleHover)))
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover))
+        // Not a hovering Apple Pencil: it is a finger here, not a mouse.
+        hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        addGestureRecognizer(hover)
         addGestureRecognizer(PointerButtonRecognizer(target: self, action: #selector(handlePointerButton)))
         pointerScroll.addTarget(self, action: #selector(handlePointerScroll))
         pointerScroll.allowedScrollTypesMask = .all
         pointerScroll.delegate = self
         addGestureRecognizer(pointerScroll)
-        addInteraction(UIPointerInteraction(delegate: self))
+        addInteraction(pointerInteraction)
     }
 
     @objc private func handleHover(_ g: UIHoverGestureRecognizer) {
@@ -538,9 +558,7 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
     }
 
     func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
-        // Only over a live stream, where the Mac draws its own cursor.
-        guard case .streaming? = session?.connectionState else { return nil }
-        return .hidden()
+        hidesPointer ? .hidden() : nil
     }
 
     // MARK: Hardware keyboard
@@ -1090,10 +1108,10 @@ private enum HardwareKeyboard {
                 continue
             }
             if let modifier = modifierKeys[code] {
-                if isDown { heldModifierKeys.insert(code) } else { heldModifierKeys.remove(code) }
+                if isDown { session.heldModifierKeys.insert(code) } else { session.heldModifierKeys.remove(code) }
                 // UIKit still reports a modifier as held while its own key comes up.
                 var mods = modifiers(key.modifierFlags)
-                if !isDown, !heldModifierKeys.contains(where: { modifierKeys[$0] == modifier }) { mods.remove(modifier) }
+                if !isDown, !session.heldModifierKeys.contains(where: { modifierKeys[$0] == modifier }) { mods.remove(modifier) }
                 session.sendInput(.key(keyCode: code, isDown: isDown, modifiers: mods))
             } else {
                 let mods = modifiers(key.modifierFlags).union(session.latchedModifiers)
@@ -1110,15 +1128,13 @@ private enum HardwareKeyboard {
     private static let modifierKeys: [UInt16: KeyModifiers] = [
         54: .command, 55: .command, 56: .shift, 60: .shift, 58: .option, 61: .option, 59: .control, 62: .control,
     ]
-    /// Modifier keys the remote Mac currently holds down on our behalf.
-    private static var heldModifierKeys: Set<UInt16> = []
-
     /// Lets go of modifiers whose release will never arrive: iPadOS keeps the rest of a ⌘-Tab.
     static func releaseModifiers(to session: ClientSession?) {
-        for keyCode in heldModifierKeys {
-            session?.sendInput(.key(keyCode: keyCode, isDown: false, modifiers: []))
+        guard let session else { return }
+        for keyCode in session.heldModifierKeys {
+            session.sendInput(.key(keyCode: keyCode, isDown: false, modifiers: []))
         }
-        heldModifierKeys = []
+        session.heldModifierKeys = []
     }
 
     private static func modifiers(_ flags: UIKeyModifierFlags) -> KeyModifiers {

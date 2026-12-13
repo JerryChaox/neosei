@@ -40,6 +40,8 @@ final class ClientSession {
     private(set) var activeDisplay: DisplaySpec?
     /// Sticky modifiers from the on-screen modifier row, applied to the next key or character.
     var latchedModifiers: KeyModifiers = []
+    /// Hardware modifier keys the Mac currently holds down on our behalf.
+    @ObservationIgnored var heldModifierKeys: Set<UInt16> = []
     /// Remote resolution relative to the viewport: below 1 enlarges macOS UI, above 1 fits more on screen.
     private(set) var displayScaleFactor = 1.0
     private(set) var displayScaleOptions: [DisplayScaleOption] = []

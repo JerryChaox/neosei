@@ -128,6 +128,7 @@ struct StreamView: View {
                     mode: mode.wrappedValue,
                     softKeyboard: keyboardActive,
                     capturesKeyboard: !isPairing,
+                    hidesPointer: isStreaming,
                     obscuredBottom: layout.obscuredBottom,
                     resetZoomToken: resetZoomToken,
                     onMetrics: { session.updateViewport($0) },
