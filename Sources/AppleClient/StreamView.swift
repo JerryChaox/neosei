@@ -227,6 +227,7 @@ struct StreamView: View {
                 hostID: session.resolvedHostID ?? mac.hostID,
                 hostName: hostName.isEmpty ? mac.name : hostName,
                 isLocked: session.hostIsLocked,
+                promptsUnasked: !session.lockedFromHere,
                 isEntering: $enteringPassword,
                 isHovered: $hoveringChrome,
                 onPassword: { session.sendUnlock(password: $0) }
@@ -621,6 +622,7 @@ private struct UnlockPill: View {
     let hostID: String?
     let hostName: String
     let isLocked: Bool
+    let promptsUnasked: Bool
     @Binding var isEntering: Bool
     @Binding var isHovered: Bool
     let onPassword: (String) -> Void
@@ -657,7 +659,8 @@ private struct UnlockPill: View {
             if isVisible {
                 content
                     .font(.subheadline.weight(.medium))
-                    .glassEffect(.regular.interactive(), in: .capsule)
+                    // It outlives the lock screen, onto whatever the Mac shows: clear glass over a white page loses the label.
+                    .glassEffect(.regular.tint(.black.opacity(0.35)).interactive(), in: .capsule)
                     .modifier(Shake(phase: CGFloat(rejections)))
                     .onHover { isHovered = $0 }
                     .onDisappear { isHovered = false }
@@ -701,8 +704,9 @@ private struct UnlockPill: View {
     }
 
     private func pill(_ symbol: String, _ title: String, busy: Bool = false, action: (() -> Void)? = nil) -> some View {
+        // Never let a tap through to the Mac underneath, even with nothing to do.
         Button {
-            action?()
+            if !busy { action?() }
         } label: {
             HStack(spacing: 10) {
                 if busy {
@@ -717,7 +721,6 @@ private struct UnlockPill: View {
             .contentShape(.capsule)
         }
         .buttonStyle(.plain)
-        .allowsHitTesting(action != nil && !busy)
     }
 
     private var field: some View {
@@ -733,6 +736,10 @@ private struct UnlockPill: View {
                 .focused($focused)
                 .onSubmit(submit)
                 .onAppear { focused = true }
+                // Focus gone elsewhere (a click on the Mac, the keyboard dismissed): hand the keyboard back.
+                .onChange(of: focused) { was, now in
+                    if was, !now, phase == .entering { phase = .resting }
+                }
             Button(
                 password.isEmpty ? "Cancel" : "Unlock",
                 systemImage: password.isEmpty ? "xmark.circle.fill" : "arrow.right.circle.fill"
@@ -771,8 +778,10 @@ private struct UnlockPill: View {
     }
 
     /// Once per lock, and only in front of the user: the prompt itself takes the app out of `.active`.
+    /// Without biometry it would be a passcode dialog nobody asked for.
     private func promptIfDue() {
-        guard isLocked, scenePhase == .active, phase == .resting, usesSaved, !promptedThisLock else { return }
+        guard isLocked, promptsUnasked, hasBiometry, scenePhase == .active, phase == .resting, usesSaved,
+              !promptedThisLock else { return }
         unlockWithSaved(askedByUser: false)
     }
 
