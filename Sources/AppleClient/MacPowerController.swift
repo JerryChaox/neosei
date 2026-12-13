@@ -15,6 +15,8 @@ final class MacPowerController {
     enum VaultError: LocalizedError, Sendable {
         case emptyPassword
         case biometryFailed(String)
+        /// The user, the system or the app dismissed the prompt.
+        case cancelled
         case itemNotFound
         case keychainError(OSStatus)
 
@@ -22,6 +24,7 @@ final class MacPowerController {
             switch self {
             case .emptyPassword: "Password is empty."
             case let .biometryFailed(reason): reason
+            case .cancelled: "Cancelled."
             case .itemNotFound: "No saved password."
             case let .keychainError(status): SecCopyErrorMessageString(status, nil) as String? ?? "Keychain error \(status)."
             }
@@ -43,6 +46,11 @@ final class MacPowerController {
         default: return ("Password", "key.fill")
         }
     }()
+
+    /// Whether a prompt right now would be Face ID / Touch ID rather than the device passcode.
+    static var biometryIsReady: Bool {
+        LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+    }
 
     private static let vaultService = "com.jerrychaox.neosei.mac-unlock"
     private static let vaultIndexKey = "neosei.biometricVaultHostIDs"
@@ -192,6 +200,8 @@ final class MacPowerController {
                 biometric ? .deviceOwnerAuthenticationWithBiometrics : .deviceOwnerAuthentication,
                 localizedReason: reason
             )
+        } catch let error as LAError where [.userCancel, .systemCancel, .appCancel].contains(error.code) {
+            throw VaultError.cancelled
         } catch {
             throw VaultError.biometryFailed(error.localizedDescription)
         }

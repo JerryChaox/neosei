@@ -49,6 +49,8 @@ final class ClientSession {
         didSet { audioPlayer.isMuted = isMuted }
     }
     private(set) var hostIsLocked = false
+    /// The lock was asked for from this device: unlocking it unasked would undo that. Outlives a reconnect.
+    private(set) var lockedFromHere = false
     private(set) var hostKeepAwake = false
     private(set) var hostMacAddress: String?
     private(set) var resolvedHostID: String?
@@ -186,6 +188,7 @@ final class ClientSession {
 
     func sendPowerAction(_ action: PowerAction) {
         guard helloSent else { return }
+        if [.lock, .displaySleep, .sleep].contains(action) { lockedFromHere = true }
         control?.send(.powerAction(action))
     }
 
@@ -488,6 +491,7 @@ final class ClientSession {
             syncLocalClipboardToHost()
             startClipboardMonitoring()
         case let .hostState(isLocked, keepAwake, macAddress):
+            if hostIsLocked, !isLocked { lockedFromHere = false }
             hostIsLocked = isLocked
             hostKeepAwake = keepAwake
             learn(macAddress: macAddress)
