@@ -41,12 +41,26 @@ final class HostServer {
     @ObservationIgnored private var lastPublishedTXTKey = ""
     /// Display/pipeline reconfiguration awaits across suspension points; chaining keeps hello → resize → resize ordered.
     @ObservationIgnored private var reconfiguration: Task<Void, Never>?
+    @ObservationIgnored private var resizeGeneration = 0
+    /// The client's choice outlives a pipeline, which is rebuilt on every resize.
+    @ObservationIgnored private var cursorVisible = true
+    @ObservationIgnored private var captureRestarts: [ContinuousClock.Instant] = []
 
     init() {
         if EmbeddedTailscale.shared.isEnabled { startEmbeddedTailscale() }
         power.onStateChanged = { [weak self] in
             guard let self else { return }
             self.session?.send(self.hostState)
+        }
+        // The mirror is configured for the login session, so it outlives the app: quitting mid-stream has to
+        // undo it here or the Mac's own display keeps the client's resolution.
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.input?.releaseAll()
+                self.displayMirror?.stop()
+                self.display?.invalidate()
+            }
         }
     }
 
@@ -73,6 +87,9 @@ final class HostServer {
                     },
                     onFrameDropped: { [weak self] in
                         DispatchQueue.main.async { MainActor.assumeIsolated { self?.pipeline?.notifyCongestion() } }
+                    },
+                    onKeyframeNeeded: { [weak self] in
+                        DispatchQueue.main.async { MainActor.assumeIsolated { self?.pipeline?.recoverFromDrop() } }
                     }
                 )
                 let lanIPv4 = Self.primaryLANIPv4()
@@ -168,18 +185,19 @@ final class HostServer {
         while let current = ptr {
             let flags = Int32(current.pointee.ifa_flags)
             let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0 && (flags & IFF_LOOPBACK) == 0
-            if isUp, let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
-                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
-                    let ip = String(cString: host)
-                    if EmbeddedTailscale.isTailscaleAddress(ip), !ips.contains(ip) {
-                        ips.append(ip)
-                    }
-                }
+            if isUp, let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET),
+               let ip = Self.numericHost(addr), EmbeddedTailscale.isTailscaleAddress(ip), !ips.contains(ip) {
+                ips.append(ip)
             }
             ptr = current.pointee.ifa_next
         }
         return ips
+    }
+
+    private static func numericHost(_ addr: UnsafePointer<sockaddr>) -> String? {
+        var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { return nil }
+        return String(decoding: host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
 
     /// Returns this Mac's primary physical Wi-Fi/Ethernet IPv4 (e.g. `en0` = `192.168.5.19`),
@@ -195,19 +213,14 @@ final class HostServer {
             let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0 && (flags & IFF_LOOPBACK) == 0
             if isUp, let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
                 let name = String(cString: current.pointee.ifa_name)
-                if name.hasPrefix("en") {
-                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                    if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
-                        let ip = String(cString: host)
-                        if !ip.hasPrefix("169.254.") && !EmbeddedTailscale.isTailscaleAddress(ip) {
-                            candidates.append((name, ip))
-                        }
-                    }
+                if name.hasPrefix("en"), let ip = Self.numericHost(addr),
+                   !ip.hasPrefix("169.254."), !EmbeddedTailscale.isTailscaleAddress(ip) {
+                    candidates.append((name, ip))
                 }
             }
             ptr = current.pointee.ifa_next
         }
-        return candidates.sorted { $0.iface < $1.iface }.first?.ip
+        return candidates.min { $0.iface.compare($1.iface, options: .numeric) == .orderedAscending }?.ip
     }
 
     // MARK: - Session
@@ -233,11 +246,12 @@ final class HostServer {
             nonce: pending.nonce,
             ephemeralPublicKey: pending.hostEphemeral.publicKey.rawRepresentation
         )
-        Task { [weak self] in
+        // Weak, so a connection that closes meanwhile isn't kept alive for the rest of the timeout.
+        Task { [weak self, weak pending, weak newSession] in
             try? await Task.sleep(for: Self.authTimeout)
-            guard let self, self.pendingConnections[id] === pending, !pending.authenticated else { return }
+            guard let self, let pending, self.pendingConnections[id] === pending, !pending.authenticated else { return }
             self.pendingConnections[id] = nil
-            newSession.close()
+            newSession?.close()
         }
         // Main-queue hops (not Tasks) keep control messages strictly FIFO, which input down/up pairs rely on.
         newSession.start(
@@ -263,22 +277,27 @@ final class HostServer {
             return
         }
         switch message {
-        case let .hello(version, clientName, spec, mediaPort, _):
-            guard version == NeoseiProtocol.version, let clientHost = source.remoteHostString else {
-                source.send(.bye(reason: "Unsupported protocol"))
-                endSession()
+        case let .hello(version, clientName, spec, _, _):
+            guard version == NeoseiProtocol.version else {
+                endSession(reason: "Unsupported protocol")
                 return
             }
             connectedClientName = clientName
             clipboard.start { [weak self] text in self?.session?.send(.clipboard(text: text)) }
-            reconfigure { await $0.beginStreaming(spec: spec, clientHost: clientHost, mediaPort: mediaPort, for: source) }
+            reconfigure { await $0.beginStreaming(spec: spec.sanitized, for: source) }
         case let .displayResize(spec):
-            reconfigure { await $0.resize(to: spec) }
+            // Of a burst (rotating back and forth), only the newest is worth rebuilding the display for.
+            resizeGeneration &+= 1
+            let generation = resizeGeneration
+            reconfigure { server in
+                guard generation == server.resizeGeneration else { return }
+                await server.resize(to: spec.sanitized)
+            }
         case let .input(event):
             input?.inject(event)
             if power.isScreenLocked {
                 // If macOS dismissed an idle screen saver or unlocked without delivering a notification, sync promptly.
-                power.refreshLockState()
+                power.reconcileLockStateAfterInput()
             }
         case let .clipboard(text):
             clipboard.applyRemote(text)
@@ -287,6 +306,7 @@ final class HostServer {
         case let .unlockSession(password):
             power.unlockSession(password: password)
         case let .setCursorVisible(visible):
+            cursorVisible = visible
             pipeline?.setCursorVisible(visible)
         case .requestIDR:
             pipeline?.requestKeyframe()
@@ -310,11 +330,7 @@ final class HostServer {
     private func finishPowerRequest(from source: ControlSession) {
         pendingConnections[ObjectIdentifier(source)] = nil
         power.refreshLockState()
-        source.send(hostState)
-        Task {
-            try? await Task.sleep(for: .milliseconds(250))
-            source.close()
-        }
+        source.close(afterSending: hostState)
     }
 
     private func handleFirst(_ message: ControlMessage, from source: ControlSession) {
@@ -340,8 +356,8 @@ final class HostServer {
                 return
             }
             pendingConnections[id] = nil
-            let displacedBy = (session != nil && activeClientID != pending.clientID) ? clientName : nil
-            endSession(displacedBy: displacedBy)
+            let displaced = session != nil && activeClientID != pending.clientID
+            endSession(reason: displaced ? "Taken over by \(clientName)" : nil)
             // Set before the pipeline exists so no media frame ever leaves unencrypted.
             mediaServer?.setCipher(pending.mediaCipher)
             session = source
@@ -470,53 +486,53 @@ final class HostServer {
 
     private func reject(_ pending: PendingConnection, reason: String) {
         pendingConnections[ObjectIdentifier(pending.session)] = nil
-        pending.session.send(.authResult(accepted: false, reason: reason))
-        Task {
-            // close() cancels outright; let the result flush first.
-            try? await Task.sleep(for: .seconds(1))
-            pending.session.close()
-        }
+        pending.session.close(afterSending: .authResult(accepted: false, reason: reason))
     }
 
-    private func endSession(displacedBy: String? = nil) {
+    /// - Parameter reason: told to the client in a `bye` before its connection closes; nil just closes it.
+    private func endSession(reason: String? = nil) {
         clipboard.stop()
         power.setStreamingActive(false)
-        // Invalidating the display under a live SCStream makes it fail with "no displays to capture".
+        input?.releaseAll()
+        input = nil
+        cursorVisible = true
+        captureRestarts = []
         let stopping = stopPipeline()
         let oldDisplay = display
         let oldMirror = displayMirror
-        let oldSession = session
         display = nil
         displayMirror = nil
-        Task {
-            await stopping?.value
-            oldMirror?.stop()
-            oldDisplay?.invalidate()
+        if stopping != nil || oldDisplay != nil || oldMirror != nil {
+            // Chained, so it runs after any display work still in flight and before the next session builds its
+            // display. Run loose, it raced a reconnect or takeover: the new session saved the still-mirrored
+            // modes as the ones to restore, then had its own mirror undone by this teardown.
+            reconfigure { _ in
+                // Invalidating the display under a live SCStream makes it fail with "no displays to capture".
+                await stopping?.value
+                oldMirror?.stop()
+                oldDisplay?.invalidate()
+            }
         }
         mediaServer?.closeClient()
-        input = nil
+        let oldSession = session
         session = nil
         activeClientID = nil
         connectedClientName = nil
-        if let oldSession {
-            if let displacedBy {
-                oldSession.send(.bye(reason: "Taken over by \(displacedBy)"))
-                Task {
-                    try? await Task.sleep(for: .milliseconds(250))
-                    oldSession.close()
-                }
-            } else {
-                oldSession.close()
-            }
+        if let reason {
+            oldSession?.close(afterSending: .bye(reason: reason))
+        } else {
+            oldSession?.close()
         }
     }
 
     // MARK: - Preview
 
     private static let previewDefaultWidth = 640
+    /// Wider JPEGs approach the control channel's frame limit.
+    private static let previewMaxWidth = 1920
 
     private func servePreview(maxWidth: Int, requesterClientID: String?, to source: ControlSession, closeAfter: Bool) {
-        let maxWidth = min(max(maxWidth, 64), 3840)
+        let maxWidth = min(max(maxWidth, 64), Self.previewMaxWidth)
         let cached = pipeline?.latestPixelBuffer
         let activeName: String? = (session != nil && activeClientID != requesterClientID) ? connectedClientName : nil
         Task { [hostName] in
@@ -531,19 +547,22 @@ final class HostServer {
                     thumbnail = nil
                 }
             }
-            if let thumbnail {
-                source.send(.previewFrame(
-                    hostName: hostName,
-                    width: thumbnail.width,
-                    height: thumbnail.height,
-                    jpegData: thumbnail.jpeg,
-                    activeClientName: activeName
-                ))
+            guard let thumbnail else {
+                if closeAfter { source.close() }
+                return
             }
-            guard closeAfter else { return }
-            // close() cancels the connection outright; give the frame time to flush unless the client hangs up first.
-            try? await Task.sleep(for: .seconds(2))
-            source.close()
+            let frame = ControlMessage.previewFrame(
+                hostName: hostName,
+                width: thumbnail.width,
+                height: thumbnail.height,
+                jpegData: thumbnail.jpeg,
+                activeClientName: activeName
+            )
+            if closeAfter {
+                source.close(afterSending: frame)
+            } else {
+                source.send(frame)
+            }
         }
     }
 
@@ -558,48 +577,8 @@ final class HostServer {
         }
     }
 
-    private func beginStreaming(spec: DisplaySpec, clientHost: String, mediaPort: UInt16, for source: ControlSession) async {
-        guard source === session else { return }
-        await stopPipeline()?.value
-        displayMirror?.stop()
-        displayMirror = nil
-        display?.invalidate()
-        display = nil
-        guard source === session else { return }
-
-        let physicalDisplays = DisplayMirror.onlinePhysicalDisplays()
-
-        let handle: NSVirtualDisplayHandle
-        do {
-            handle = try NSVirtualDisplayHandle.create(
-                withName: "Neosei",
-                pixelWidth: UInt(spec.pixelWidth),
-                pixelHeight: UInt(spec.pixelHeight),
-                refreshRate: Double(spec.refreshRate),
-                hiDPI: spec.scale >= 2.0
-            )
-        } catch {
-            hostLog.error("Virtual display creation failed: \(error.localizedDescription, privacy: .public)")
-            source.send(.bye(reason: "Display unavailable"))
-            endSession()
-            return
-        }
-        display = handle
-
-        let mirror = DisplayMirror()
-        displayMirror = mirror
-        await mirror.activate(
-            masterDisplayID: handle.displayID,
-            physicalDisplayIDs: physicalDisplays,
-            pixelWidth: Int(handle.pixelWidth),
-            pixelHeight: Int(handle.pixelHeight),
-            hiDPI: spec.scale >= 2.0
-        )
-        guard source === session, display === handle else {
-            mirror.stop()
-            return
-        }
-        input = InputInjector(displayID: handle.displayID)
+    private func beginStreaming(spec: DisplaySpec, for source: ControlSession) async {
+        guard source === session, let handle = await replaceDisplay(with: spec, for: source) else { return }
 
         // Wake the display / dismiss any password-free idle screen saver before reporting initial lock state.
         _ = await power.wakeAndRefreshLockState()
@@ -626,24 +605,72 @@ final class HostServer {
         await startPipeline()
     }
 
-    private func resize(to spec: DisplaySpec) async {
-        guard let handle = display else { return }
+    /// Replaces the virtual display with one built for `spec`, mirroring the physical displays onto it. Nil when
+    /// the session ended meanwhile, or when no display could be created, which ends the session.
+    private func replaceDisplay(with spec: DisplaySpec, for source: ControlSession) async -> NSVirtualDisplayHandle? {
         await stopPipeline()?.value
-        guard display === handle else { return }
-        guard handle.applyPixelWidth(UInt(spec.pixelWidth), pixelHeight: UInt(spec.pixelHeight),
-                                     refreshRate: Double(spec.refreshRate), hiDPI: spec.scale >= 2.0) else {
-            hostLog.error("Virtual display resize to \(spec.pixelWidth)x\(spec.pixelHeight) failed")
-            session?.send(.bye(reason: "Resize failed"))
-            endSession()
-            return
+        input?.releaseAll()
+        input = nil
+        displayMirror?.stop()
+        displayMirror = nil
+        display?.invalidate()
+        display = nil
+        guard source === session else { return nil }
+
+        let physicalDisplays = DisplayMirror.onlinePhysicalDisplays()
+
+        let handle: NSVirtualDisplayHandle
+        do {
+            handle = try NSVirtualDisplayHandle.create(
+                withName: "Neosei",
+                pixelWidth: UInt(spec.pixelWidth),
+                pixelHeight: UInt(spec.pixelHeight),
+                refreshRate: Double(spec.refreshRate),
+                hiDPI: spec.scale >= 2.0
+            )
+        } catch {
+            hostLog.error("Virtual display creation failed: \(error.localizedDescription, privacy: .public)")
+            endSession(reason: "Display unavailable")
+            return nil
         }
-        await displayMirror?.ensureMirrored(
+        display = handle
+
+        let mirror = DisplayMirror()
+        displayMirror = mirror
+        await mirror.activate(
+            masterDisplayID: handle.displayID,
+            physicalDisplayIDs: physicalDisplays,
             pixelWidth: Int(handle.pixelWidth),
             pixelHeight: Int(handle.pixelHeight),
             hiDPI: spec.scale >= 2.0
         )
+        guard source === session, display === handle else {
+            mirror.stop()
+            return nil
+        }
+        input = InputInjector(displayID: handle.displayID)
+        return handle
+    }
+
+    private func resize(to spec: DisplaySpec) async {
+        guard let handle = display, let source = session else { return }
+        await stopPipeline()?.value
         guard display === handle else { return }
-        input?.updateDisplay()
+        let hiDPI = spec.scale >= 2.0
+        if handle.applyPixelWidth(UInt(spec.pixelWidth), pixelHeight: UInt(spec.pixelHeight),
+                                  refreshRate: Double(spec.refreshRate), hiDPI: hiDPI) {
+            await displayMirror?.ensureMirrored(
+                pixelWidth: Int(handle.pixelWidth),
+                pixelHeight: Int(handle.pixelHeight),
+                hiDPI: hiDPI
+            )
+            guard display === handle else { return }
+            input?.updateDisplay()
+        } else {
+            // A display can't grow past the headroom it was created with; a new one can.
+            hostLog.info("Virtual display can't resize in place to \(spec.pixelWidth)x\(spec.pixelHeight); rebuilding it")
+            guard await replaceDisplay(with: spec, for: source) != nil else { return }
+        }
         await startPipeline()
     }
 
@@ -656,12 +683,17 @@ final class HostServer {
                 width: Int(handle.pixelWidth),
                 height: Int(handle.pixelHeight),
                 refreshRate: Int(handle.refreshRate),
+                showsCursor: cursorVisible,
                 sender: mediaServer
             )
         } catch {
             hostLog.error("Encoder setup failed: \(error.localizedDescription, privacy: .public)")
-            endSession()
+            endSession(reason: "Capture failed")
             return
+        }
+        pipeline.setInterruptionHandler { [weak self, weak pipeline] in
+            guard let self, let pipeline else { return }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self.restartPipeline(after: pipeline) } }
         }
         self.pipeline = pipeline
         let capturedDisplayID: CGDirectDisplayID
@@ -670,10 +702,7 @@ final class HostServer {
         } catch {
             hostLog.error("Capture start failed: \(error.localizedDescription, privacy: .public)")
             if self.pipeline === pipeline {
-                let reason = CGPreflightScreenCaptureAccess() ? "Capture failed" : "Screen Recording required"
-                session?.send(.bye(reason: reason))
-                try? await Task.sleep(for: .milliseconds(100))
-                endSession()
+                endSession(reason: CGPreflightScreenCaptureAccess() ? "Capture failed" : "Screen Recording required")
             }
             return
         }
@@ -688,6 +717,28 @@ final class HostServer {
                 self.currentFPS = stats.frames
                 self.currentMbps = Double(stats.bytes) * 8 / 1_000_000
             }
+        }
+    }
+
+    /// Capture stopped underneath the session (a display was plugged in or removed, the lid closed, the mirror set
+    /// changed). Without a restart the session stays up on a frozen frame.
+    private func restartPipeline(after interrupted: StreamPipeline) {
+        reconfigure { server in
+            guard server.pipeline === interrupted else { return }
+            let now = ContinuousClock.now
+            server.captureRestarts = server.captureRestarts.filter { now - $0 < .seconds(30) } + [now]
+            guard server.captureRestarts.count <= 3 else {
+                hostLog.error("Capture keeps stopping; ending the session")
+                server.endSession(reason: "Capture failed")
+                return
+            }
+            hostLog.info("Capture stopped unexpectedly; restarting it")
+            await server.stopPipeline()?.value
+            // Let the display change that stopped it settle.
+            try? await Task.sleep(for: .milliseconds(300))
+            guard server.display != nil else { return }
+            server.input?.updateDisplay()
+            await server.startPipeline()
         }
     }
 

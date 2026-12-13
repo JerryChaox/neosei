@@ -16,6 +16,7 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private let width: Int
     private let height: Int
     private let refreshRate: Int
+    private let showsCursor: Bool
     private let sender: any MediaFrameSink
     private let encoder: VTCompressionSession
     private let captureQueue = DispatchQueue(label: "com.neosei.host.capture", qos: .userInteractive)
@@ -37,6 +38,7 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     /// Last captured frame: re-encoded as a keyframe on demand because SCK delivers nothing while the screen is static.
     private var latestFrame: CVPixelBuffer?
     private var lastPTS = CMTime.invalid
+    private var onInterrupted: (@Sendable () -> Void)?
 
     // ABR state, confined to `captureQueue` (the same queue that submits frames to the encoder).
     private static let bitrateLadder = [8_000_000, 5_000_000, 3_000_000]
@@ -45,12 +47,16 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var lastDropAt: UInt64 = 0
     private var lastStepDownAt: UInt64 = 0
     private var lastBitrateChangeAt: UInt64 = 0
+    private var lastRecoveryKeyframeAt: UInt64 = 0
+    private var recoveryPending = false
 
-    init(displayID: CGDirectDisplayID, width: Int, height: Int, refreshRate: Int, sender: any MediaFrameSink) throws {
+    init(displayID: CGDirectDisplayID, width: Int, height: Int, refreshRate: Int, showsCursor: Bool = true,
+         sender: any MediaFrameSink) throws {
         self.displayID = displayID
         self.width = width
         self.height = height
         self.refreshRate = refreshRate
+        self.showsCursor = showsCursor
         self.sender = sender
         self.maxBitrate = refreshRate >= 120 ? 18_000_000 : 12_000_000
         self.targetBitrate = maxBitrate
@@ -70,7 +76,7 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         config.height = height
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(refreshRate))
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        config.showsCursor = true
+        config.showsCursor = showsCursor
         config.queueDepth = 3
         config.colorSpaceName = CGColorSpace.displayP3
         config.capturesAudio = true
@@ -111,12 +117,35 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
         try? await stream?.stopCapture()
         VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: .invalid)
-        audioQueue.async { [aacEncoder] in aacEncoder?.reset() }
+        audioQueue.async { self.aacEncoder?.reset() }
     }
 
     func requestKeyframe() {
         lock.withLock { forceKeyframe = true }
         captureQueue.async { [weak self] in self?.resendLatestAsKeyframe() }
+    }
+
+    /// Runs, on an arbitrary queue, when capture stops without `stop()` having asked for it. Set before `start()`.
+    func setInterruptionHandler(_ handler: @escaping @Sendable () -> Void) {
+        lock.withLock { onInterrupted = handler }
+    }
+
+    /// The transport shed frames and its backlog has now drained: only a keyframe makes the stream decodable
+    /// again. At most two a second, since a keyframe is the costliest thing to push into a link that just choked.
+    func recoverFromDrop() {
+        captureQueue.async { [weak self] in
+            guard let self, !self.recoveryPending else { return }
+            self.recoveryPending = true
+            let now = DispatchTime.now().uptimeNanoseconds
+            let earliest = self.lastRecoveryKeyframeAt + 500_000_000
+            let delay = earliest > now ? earliest - now : 0
+            self.captureQueue.asyncAfter(deadline: .now() + .nanoseconds(Int(delay))) { [weak self] in
+                guard let self else { return }
+                self.recoveryPending = false
+                self.lastRecoveryKeyframeAt = DispatchTime.now().uptimeNanoseconds
+                self.resendLatestAsKeyframe()
+            }
+        }
     }
 
     /// Dynamically toggles remote cursor capture without restarting SCStream so macOS clients
@@ -237,6 +266,8 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
         hostLog.error("SCStream stopped: \(error.localizedDescription, privacy: .public)")
+        let handler = lock.withLock { stopped ? nil : onInterrupted }
+        handler?()
     }
 
     private func handleAudio(_ sampleBuffer: CMSampleBuffer) {
@@ -365,6 +396,7 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
 
         let length = CMBlockBufferGetDataLength(block)
+        guard length > 0 else { return }
         var payload = Data(count: length)
         let copied = payload.withUnsafeMutableBytes {
             CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: $0.baseAddress!)
@@ -446,6 +478,8 @@ final class DisplayMirror: @unchecked Sendable {
     private var masterDisplayID: CGDirectDisplayID = kCGNullDirectDisplay
     private var mirroredDisplayIDs: [CGDirectDisplayID] = []
     private var originalModes: [CGDirectDisplayID: CGDisplayMode] = [:]
+    /// What each display mirrored before the stream, for users who already mirror their displays.
+    private var originalMasters: [CGDirectDisplayID: CGDirectDisplayID] = [:]
 
     /// Online non-virtual displays present before creating a virtual display.
     /// Returns an empty list on headless Macs (where only macOS's synthetic `unkn/virt` framebuffer or no display exists).
@@ -491,9 +525,14 @@ final class DisplayMirror: @unchecked Sendable {
         // Snapshot each physical display's native mode before mirroring so `stop()` restores exact native bounds
         // immediately while Neosei stays alive in the menu bar.
         var savedModes: [CGDirectDisplayID: CGDisplayMode] = [:]
+        var savedMasters: [CGDirectDisplayID: CGDirectDisplayID] = [:]
         for physID in targets {
             if let mode = CGDisplayCopyDisplayMode(physID) {
                 savedModes[physID] = mode
+            }
+            let master = CGDisplayMirrorsDisplay(physID)
+            if master != kCGNullDirectDisplay, master != masterDisplayID {
+                savedMasters[physID] = master
             }
         }
 
@@ -510,6 +549,7 @@ final class DisplayMirror: @unchecked Sendable {
             self.masterDisplayID = masterDisplayID
             self.mirroredDisplayIDs = targets
             self.originalModes = savedModes
+            self.originalMasters = savedMasters
         }
         // Brief settle so WindowServer finalizes mirror bounds and SCShareableContent sees the mirror set.
         try? await Task.sleep(for: .milliseconds(150))
@@ -544,14 +584,17 @@ final class DisplayMirror: @unchecked Sendable {
 
     /// Explicitly un-mirrors every physical display and restores its pre-mirror native display mode before releasing the virtual display.
     func stop() {
-        let (targets, savedModes): ([CGDirectDisplayID], [CGDirectDisplayID: CGDisplayMode]) = lock.withLock {
-            let current = mirroredDisplayIDs
-            let modes = originalModes
-            mirroredDisplayIDs = []
-            originalModes = [:]
-            masterDisplayID = kCGNullDirectDisplay
-            return (current, modes)
+        let (mirrored, savedModes, savedMasters) = lock.withLock {
+            defer {
+                mirroredDisplayIDs = []
+                originalModes = [:]
+                originalMasters = [:]
+                masterDisplayID = kCGNullDirectDisplay
+            }
+            return (mirroredDisplayIDs, originalModes, originalMasters)
         }
+        // A display unplugged during the stream has nothing to restore.
+        let targets = mirrored.filter { CGDisplayIsOnline($0) != 0 }
         guard !targets.isEmpty else { return }
 
         var config: CGDisplayConfigRef?
@@ -561,14 +604,15 @@ final class DisplayMirror: @unchecked Sendable {
             return
         }
         for physID in targets {
-            CGConfigureDisplayMirrorOfDisplay(config, physID, kCGNullDirectDisplay)
+            let formerMaster = savedMasters[physID].flatMap { CGDisplayIsOnline($0) != 0 ? $0 : nil }
+            CGConfigureDisplayMirrorOfDisplay(config, physID, formerMaster ?? kCGNullDirectDisplay)
             if let nativeMode = savedModes[physID] {
                 CGConfigureDisplayWithDisplayMode(config, physID, nativeMode, nil)
             }
         }
+        // Completing invalidates the configuration whatever the outcome; cancelling it afterwards is a use after free.
         let completeErr = CGCompleteDisplayConfiguration(config, .forSession)
         if completeErr != .success {
-            CGCancelDisplayConfiguration(config)
             hostLog.error("CGCompleteDisplayConfiguration failed on un-mirror: \(completeErr.rawValue, privacy: .public)")
         } else {
             hostLog.info("Restored \(targets.count, privacy: .public) physical display(s) to native geometry")
@@ -599,7 +643,6 @@ final class DisplayMirror: @unchecked Sendable {
         }
         let completeErr = CGCompleteDisplayConfiguration(config, .forSession)
         if completeErr != .success {
-            CGCancelDisplayConfiguration(config)
             hostLog.error("CGCompleteDisplayConfiguration(.forSession) failed: \(completeErr.rawValue, privacy: .public)")
             return false
         }

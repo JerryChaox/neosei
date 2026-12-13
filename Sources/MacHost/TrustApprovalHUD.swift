@@ -78,8 +78,11 @@ final class TrustApprovalHUD {
             model.approved = true
         }
         action?()
+        let generation = model.generation
         Task {
             try? await Task.sleep(for: .milliseconds(650))
+            // Another device may have asked meanwhile; that request owns the card now.
+            guard model.generation == generation else { return }
             self.hide()
         }
     }

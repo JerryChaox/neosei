@@ -17,6 +17,7 @@ final class ClipboardSync {
     func start(onLocalChange: @escaping @MainActor (String) -> Void) {
         stop()
         lastChangeCount = pasteboard.changeCount
+        lastRemoteText = nil
         task = Task { [weak self] in
             while true {
                 try? await Task.sleep(for: Self.pollInterval)
@@ -33,10 +34,14 @@ final class ClipboardSync {
     }
 
     func applyRemote(_ text: String) {
+        // Empty text would only wipe what the Mac holds, and text it already holds would be rewritten as plain
+        // text, discarding the rich, image or file representations copied alongside it.
+        guard !text.isEmpty, text.utf8.count <= Self.maxBytes else { return }
+        lastRemoteText = text
+        guard pasteboard.string(forType: .string) != text else { return }
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
         lastChangeCount = pasteboard.changeCount
-        lastRemoteText = text
     }
 
     func stop() {

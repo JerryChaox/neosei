@@ -1,7 +1,9 @@
+import CryptoKit
 import Testing
 import Foundation
+import Network
 import SharedCore
-import TransportKit
+@testable import TransportKit
 
 @Test func controlAndMediaLoopback() async throws {
     // 1. Control TCP loopback
@@ -110,6 +112,258 @@ import TransportKit
 
     let decoded = try ControlFraming.decodePayload(JSONSerialization.data(withJSONObject: json))
     #expect(decoded == .welcome(protocolVersion: 1, hostName: "Mac mini", activeDisplay: spec, mediaUDPPort: 47911, tailscaleHosts: ["100.64.0.1"]))
+}
+
+// MARK: - Framing & wire values
+
+/// A receiver closes the connection on a frame over the limit, so the sender must refuse to build one.
+@Test func controlFramingRefusesFramesOverTheReceiveLimit() throws {
+    let oversized = ControlMessage.clipboard(text: String(repeating: "a", count: ControlFraming.maxFrameBytes))
+    #expect(throws: ControlFramingError.self) { try ControlFraming.encode(oversized) }
+
+    let frame = try ControlFraming.encode(.clipboard(text: "ok"))
+    let length = frame.prefix(4).reduce(0) { $0 << 8 | Int($1) }
+    #expect(length == frame.count - 4)
+    #expect(try ControlFraming.decodePayload(frame.dropFirst(4)) == .clipboard(text: "ok"))
+}
+
+@Test func displaySpecSanitizedClampsWireValues() {
+    let hostile = DisplaySpec(pixelWidth: -4, pixelHeight: 1_000_000, scale: 2, refreshRate: 0).sanitized
+    #expect(hostile.pixelWidth == DisplaySpec.pixelRange.lowerBound)
+    #expect(hostile.pixelHeight == DisplaySpec.pixelRange.upperBound)
+    #expect(hostile.refreshRate == DisplaySpec.refreshRateRange.lowerBound)
+
+    let iPhone = DisplaySpec(pixelWidth: 1180, pixelHeight: 2556, scale: 3.0, refreshRate: 120)
+    #expect(iPhone.sanitized == iPhone)
+}
+
+/// A datagram claiming a different fragment count than its frame used to index past the frame's chunks.
+@Test func reassemblerIgnoresInconsistentFragmentCount() throws {
+    let payload = Data((0..<2000).map { UInt8($0 & 0xFF) })
+    let packets = MediaPacketizer.fragment(payload: payload, kind: .video, flags: [], frameSeq: 7, timestampUs: 1)
+    #expect(packets.count == 2)
+    let rogue = MediaPacketHeader(kind: .video, flags: [], frameSeq: 7, fragIndex: 5, fragCount: 9, timestampUs: 1, payloadLength: 1)
+        .serialize() + Data([0xFF])
+
+    let reassembler = MediaReassembler()
+    #expect(reassembler.ingest(packets[0]) == nil)
+    #expect(reassembler.ingest(rogue) == nil)
+    #expect(try #require(reassembler.ingest(packets[1])).payload == payload)
+}
+
+@Test func bonjourTXTCarriesMacAddress() {
+    let service = ControlServer.makeService(
+        serviceName: "Mac mini", hostID: "abcd", lanIPv4: "192.168.1.9", tailscaleHosts: ["100.64.0.1", ""], macAddress: "aa:bb:cc:dd:ee:ff"
+    )
+    #expect(service.txtRecordObject?["mac"] == "aa:bb:cc:dd:ee:ff")
+    #expect(service.txtRecordObject?["ip4"] == "192.168.1.9")
+    #expect(service.txtRecordObject?["ts"] == "100.64.0.1")
+
+    let withoutMac = ControlServer.makeService(serviceName: "Mac mini", hostID: "abcd", lanIPv4: nil, tailscaleHosts: [], macAddress: nil)
+    #expect(withoutMac.txtRecordObject?["mac"] == nil)
+}
+
+// MARK: - Backpressure
+
+@Test func backpressureGateShedsEverythingUntilAKeyframe() {
+    var gate = MediaBackpressureGate()
+    #expect(gate.admit(kind: .video, flags: [.config]) == .send)
+    #expect(gate.admit(kind: .video, flags: [.keyframe]) == .send)
+    #expect(gate.admit(kind: .video, flags: []) == .send)
+    #expect(gate.admit(kind: .video, flags: []) == .send)
+    // The socket is backed up: this frame is shed, which breaks the reference chain.
+    #expect(gate.admit(kind: .video, flags: []) == .shedCongested)
+
+    // One of the two leaves; there is room again, but the next frame references the shed one.
+    let drainedAfterFirst = gate.interFrameSent()
+    #expect(!drainedAfterFirst)
+    #expect(gate.admit(kind: .video, flags: []) == .shedUntilKeyframe)
+
+    // The backlog drains: ask the encoder for a keyframe, once.
+    let drainedAfterSecond = gate.interFrameSent()
+    let askedAgain = gate.interFrameSent()
+    #expect(drainedAfterSecond)
+    #expect(!askedAgain)
+    #expect(gate.admit(kind: .video, flags: []) == .shedUntilKeyframe)
+
+    #expect(gate.admit(kind: .video, flags: [.config]) == .send)
+    #expect(gate.admit(kind: .video, flags: [.keyframe]) == .send)
+    #expect(gate.admit(kind: .video, flags: []) == .send)
+}
+
+/// Audio used to count as video backlog, so a burst of audio packets could shed a video frame.
+@Test func backpressureGateNeverCountsAudioOrShedsIt() {
+    var gate = MediaBackpressureGate()
+    for _ in 0..<10 {
+        #expect(gate.admit(kind: .audio, flags: [.audioAAC]) == .send)
+    }
+    #expect(gate.admit(kind: .video, flags: []) == .send)
+    #expect(gate.admit(kind: .video, flags: []) == .send)
+    #expect(gate.admit(kind: .video, flags: []) == .shedCongested)
+    #expect(gate.admit(kind: .audio, flags: [.audioAAC]) == .send)
+    #expect(gate.admit(kind: .video, flags: [.keyframe]) == .send)
+}
+
+// MARK: - Sessions
+
+private func cipherPair() throws -> (host: SessionCipher, client: SessionCipher) {
+    let hostKey = Curve25519.KeyAgreement.PrivateKey()
+    let clientKey = Curve25519.KeyAgreement.PrivateKey()
+    let salt = Data((0..<32).map { UInt8($0) })
+    return (
+        SessionCipher(sharedSecret: try hostKey.sharedSecretFromKeyAgreement(with: clientKey.publicKey), salt: salt, isHost: true),
+        SessionCipher(sharedSecret: try clientKey.sharedSecretFromKeyAgreement(with: hostKey.publicKey), salt: salt, isHost: false)
+    )
+}
+
+private func startServer(_ server: ControlServer, onAccept: @escaping @Sendable (ControlSession) -> Void) async throws -> UInt16 {
+    try await withCheckedThrowingContinuation { cont in
+        do {
+            try server.start(port: 0, onReady: { cont.resume(returning: $0) }, onAccept: onAccept)
+        } catch {
+            cont.resume(throwing: error)
+        }
+    }
+}
+
+private func waitUntil(_ condition: @Sendable () -> Bool) async throws {
+    for _ in 0..<200 where !condition() {
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
+}
+
+@Test func sessionCipherRejectsReplayedAndReorderedFrames() throws {
+    let (host, client) = try cipherPair()
+    let first = try client.seal(Data("first".utf8))
+    let second = try client.seal(Data("second".utf8))
+    #expect(try host.open(second) == Data("second".utf8))
+    #expect(throws: (any Error).self) { try host.open(second) }
+    #expect(throws: (any Error).self) { try host.open(first) }
+}
+
+/// `close()` cancels the connection along with anything just sent; a goodbye has to go out first.
+@Test func closeAfterSendingDeliversTheFinalMessage() async throws {
+    let server = ControlServer()
+    defer { server.stop() }
+    let port = try await startServer(server) { session in
+        session.start(
+            onReady: { session.close(afterSending: .bye(reason: "Taken over by iPad")) },
+            onMessage: { _ in },
+            onClose: { _ in }
+        )
+    }
+
+    let received = LockedBox<ControlMessage>()
+    let closed = LockedBox<Bool>()
+    let client = ControlClient.connect(host: "127.0.0.1", port: port)
+    client.start(onMessage: { received.set($0) }, onClose: { _ in closed.set(true) })
+    try await waitUntil { closed.get() == true }
+
+    #expect(received.get() == .bye(reason: "Taken over by iPad"))
+    #expect(closed.get() == true)
+}
+
+/// `close()` racing the connection's own teardown used to report the close twice.
+@Test func concurrentCloseReportsOnce() async throws {
+    let server = ControlServer()
+    defer { server.stop() }
+    let port = try await startServer(server) { session in
+        session.start(onMessage: { _ in }, onClose: { _ in })
+    }
+
+    let ready = LockedBox<Bool>()
+    let closes = Counter()
+    let client = ControlClient.connect(host: "127.0.0.1", port: port)
+    client.start(onReady: { ready.set(true) }, onMessage: { _ in }, onClose: { _ in closes.increment() })
+    try await waitUntil { ready.get() == true }
+
+    DispatchQueue.concurrentPerform(iterations: 16) { _ in client.close() }
+    try await Task.sleep(nanoseconds: 100_000_000)
+    #expect(closes.value == 1)
+    client.send(.requestIDR) // After the close: must be a no-op, not a crash.
+}
+
+/// Sealing and sending were separate steps, so two threads could put frames on the wire out of counter order
+/// and the receiver discarded the late one as a replay.
+@Test func concurrentEncryptedSendsAllArrive() async throws {
+    let (hostCipher, clientCipher) = try cipherPair()
+    let nonces = NonceSet()
+    let accepted = LockedBox<ControlSession>() // A session lives only as long as its owner holds it.
+    let server = ControlServer()
+    defer { server.stop() }
+    let port = try await startServer(server) { session in
+        accepted.set(session)
+        session.enableEncryption(tx: hostCipher, rx: hostCipher)
+        session.start(onMessage: { message in
+            if case let .ping(nonce, _) = message { nonces.insert(nonce) }
+        }, onClose: { _ in })
+    }
+
+    let ready = LockedBox<Bool>()
+    let client = ControlClient.connect(host: "127.0.0.1", port: port)
+    defer { client.close() }
+    client.enableEncryption(tx: clientCipher, rx: clientCipher)
+    client.start(onReady: { ready.set(true) }, onMessage: { _ in }, onClose: { _ in })
+    try await waitUntil { ready.get() == true }
+
+    let total = 400
+    DispatchQueue.concurrentPerform(iterations: total) { index in
+        client.send(.ping(nonce: UInt64(index), sentAtUs: 0))
+    }
+    try await waitUntil { nonces.count == total }
+    #expect(nonces.count == total)
+}
+
+@Test func encryptedMediaStreamLoopback() async throws {
+    let (hostCipher, clientCipher) = try cipherPair()
+    let connected = LockedBox<Bool>()
+    let server = MediaStreamServer()
+    defer { server.stop() }
+    server.setCipher(hostCipher)
+    try server.start(port: 0, onClientConnected: { connected.set(true) })
+    try await waitUntil { server.boundPort != nil }
+    let port = try #require(server.boundPort)
+
+    let frames = FrameLog()
+    let client = MediaStreamClient(host: "127.0.0.1", port: port, cipher: clientCipher)
+    defer { client.stop() }
+    client.start(onFrame: { frames.append($0) })
+    try await waitUntil { connected.get() == true }
+
+    let key = Data((0..<50_000).map { UInt8($0 & 0xFF) })
+    server.sendFrame(payload: Data([1, 2, 3]), kind: .video, flags: [.config], timestampUs: 10)
+    server.sendFrame(payload: key, kind: .video, flags: [.keyframe], timestampUs: 10)
+    server.sendFrame(payload: Data([4, 5]), kind: .video, flags: [], timestampUs: 20)
+    server.sendFrame(payload: Data([6]), kind: .audio, flags: [.audioAAC], timestampUs: 21)
+    try await waitUntil { frames.all.count == 4 }
+
+    let received = frames.all
+    try #require(received.count == 4)
+    #expect(received.map(\.payload) == [Data([1, 2, 3]), key, Data([4, 5]), Data([6])])
+    #expect(received.map(\.kind) == [.video, .video, .video, .audio])
+    #expect(received.map(\.timestampUs) == [10, 10, 20, 21])
+    #expect(received[0].flags.contains(.config) && received[1].flags.contains(.keyframe) && received[3].flags.contains(.audioAAC))
+}
+
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func increment() { lock.withLock { count += 1 } }
+    var value: Int { lock.withLock { count } }
+}
+
+private final class NonceSet: @unchecked Sendable {
+    private let lock = NSLock()
+    private var nonces: Set<UInt64> = []
+    func insert(_ nonce: UInt64) { lock.withLock { _ = nonces.insert(nonce) } }
+    var count: Int { lock.withLock { nonces.count } }
+}
+
+private final class FrameLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var frames: [MediaReassembler.AssembledFrame] = []
+    func append(_ frame: MediaReassembler.AssembledFrame) { lock.withLock { frames.append(frame) } }
+    var all: [MediaReassembler.AssembledFrame] { lock.withLock { frames } }
 }
 
 private final class LockedBox<T: Sendable>: @unchecked Sendable {

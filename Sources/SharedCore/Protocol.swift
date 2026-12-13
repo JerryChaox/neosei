@@ -36,6 +36,20 @@ public struct DisplaySpec: Codable, Sendable, Equatable {
         self.refreshRate = refreshRate
         self.codec = codec
     }
+
+    public static let pixelRange = 64...8192
+    public static let refreshRateRange = 24...120
+
+    /// A spec arrives off the wire; out-of-range values would otherwise reach display and encoder setup unchecked.
+    public var sanitized: DisplaySpec {
+        DisplaySpec(
+            pixelWidth: min(max(pixelWidth, Self.pixelRange.lowerBound), Self.pixelRange.upperBound),
+            pixelHeight: min(max(pixelHeight, Self.pixelRange.lowerBound), Self.pixelRange.upperBound),
+            scale: scale,
+            refreshRate: min(max(refreshRate, Self.refreshRateRange.lowerBound), Self.refreshRateRange.upperBound),
+            codec: codec
+        )
+    }
 }
 
 public enum VideoCodec: String, Codable, Sendable {
@@ -301,6 +315,8 @@ public final class MediaReassembler: @unchecked Sendable {
             chunks: Array(repeating: nil, count: Int(header.fragCount)),
             receivedCount: 0
         )
+        // A datagram that disagrees with its frame's fragment count would index past the frame's chunks.
+        guard partial.fragCount == Int(header.fragCount) else { return nil }
 
         let idx = Int(header.fragIndex)
         if partial.chunks[idx] == nil {

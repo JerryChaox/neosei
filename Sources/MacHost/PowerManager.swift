@@ -30,6 +30,8 @@ final class PowerManager {
     /// Reused across calls, as IOPMAssertionDeclareUserActivity asks.
     @ObservationIgnored private var userActivityAssertion = IOPMAssertionID(0)
     @ObservationIgnored private var lockObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var lockRecheck: Task<Void, Never>?
+    @ObservationIgnored private var unlockTask: Task<Void, Never>?
 
     private static let keepAwakeKey = "keepAwakeEnabled"
 
@@ -42,8 +44,8 @@ final class PowerManager {
                     guard let self else { return }
                     // Reconcile against live CGSession state rather than blindly latching `true`:
                     // macOS can post `screenIsLocked` for idle screen savers or missed unlock transitions.
-                    let actual = Self.queryScreenLocked()
-                    self.isScreenLocked = locked ? actual : false
+                    self.isScreenLocked = locked ? Self.queryScreenLocked() : false
+                    self.recheckLockState(restart: true)
                 }
             }
         }
@@ -64,10 +66,14 @@ final class PowerManager {
 
     func perform(_ action: PowerAction) {
         switch action {
-        case .lock: lockScreen()
+        case .lock:
+            lockScreen()
+            recheckLockState(restart: true)
         case .displaySleep: Self.pmset("displaysleepnow")
         case .sleep: Self.pmset("sleepnow")
-        case .wake: wakeDisplay()
+        case .wake:
+            wakeDisplay()
+            recheckLockState(restart: true)
         case .setKeepAwakeOn: keepAwakeEnabled = true
         case .setKeepAwakeOff: keepAwakeEnabled = false
         }
@@ -75,13 +81,53 @@ final class PowerManager {
 
     /// The password is only ever handed to the event stream — never logged or stored.
     func unlockSession(password: String) {
+        // A second request while the first is still being typed would land in the same password field.
+        guard unlockTask == nil else { return }
+        let displayWasAsleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
         wakeDisplay()
-        Task {
+        unlockTask = Task {
+            defer { unlockTask = nil }
+            if displayWasAsleep {
+                // A sleeping display takes far longer than a screen saver to bring up the password field, and
+                // keys typed before it is up are lost.
+                for _ in 0..<30 where CGDisplayIsAsleep(CGMainDisplayID()) != 0 {
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+                try? await Task.sleep(for: .milliseconds(600))
+            }
             // The lock screen's password field takes focus a moment after the display wakes.
             try? await Task.sleep(for: .milliseconds(400))
             // Typed into an unlocked session, the password would land in whatever app is frontmost.
             guard Self.queryScreenLocked() else { return }
             InputInjector.unlockWithPassword(password)
+            recheckLockState(restart: true)
+            // loginwindow needs a moment to act on it before another attempt makes sense.
+            try? await Task.sleep(for: .seconds(1))
+        }
+    }
+
+    /// Input reached a Mac believed locked: it may just have dismissed a screen saver or completed the password.
+    func reconcileLockStateAfterInput() {
+        guard lockRecheck == nil else { return }
+        refreshLockState()
+        recheckLockState(restart: false)
+    }
+
+    /// The session dictionary can trail the event that changes it (a lock notification, the input that dismisses
+    /// a screen saver, a typed password) by a second or more, and the matching notification doesn't always come.
+    private func recheckLockState(restart: Bool) {
+        if restart {
+            lockRecheck?.cancel()
+            lockRecheck = nil
+        }
+        guard lockRecheck == nil else { return }
+        lockRecheck = Task { [weak self] in
+            for delay in [300, 1200, 2000] {
+                try? await Task.sleep(for: .milliseconds(delay))
+                guard !Task.isCancelled, let self else { return }
+                self.refreshLockState()
+            }
+            self?.lockRecheck = nil
         }
     }
 
@@ -108,6 +154,7 @@ final class PowerManager {
             return false
         }
         try? await Task.sleep(for: .milliseconds(250))
+        recheckLockState(restart: true)
         return refreshLockState()
     }
 
@@ -194,7 +241,7 @@ final class PowerManager {
                 break
             }
         }
-        let candidates = macs.keys.sorted()
+        let candidates = macs.keys.sorted { $0.compare($1, options: .numeric) == .orderedAscending }
         return (candidates.first(where: lanInterfaces.contains) ?? candidates.first).flatMap { macs[$0] }
     }
 }

@@ -1,12 +1,23 @@
 import Foundation
 import Network
+import OSLog
 import SharedCore
+
+private let transportLog = Logger(subsystem: "com.jerrychaox.neosei.transport", category: "transport")
+
+public enum ControlFramingError: Error {
+    case frameTooLarge(Int)
+}
 
 /// Length-prefixed framing (4-byte big-endian length + JSON or ChaChaPoly-sealed JSON payload) for control channels.
 public enum ControlFraming {
+    /// A receiver closes the connection on a longer frame, so the sender refuses to produce one.
+    public static let maxFrameBytes = 4 * 1024 * 1024
+
     public static func encode(_ message: ControlMessage, cipher: SessionCipher? = nil) throws -> Data {
         let json = try JSONEncoder().encode(message)
         let body = try cipher?.seal(json) ?? json
+        guard body.count <= maxFrameBytes else { throw ControlFramingError.frameTooLarge(body.count) }
         var length = UInt32(body.count).bigEndian
         var frame = Data(capacity: 4 + body.count)
         withUnsafeBytes(of: &length) { frame.append(contentsOf: $0) }
@@ -18,6 +29,21 @@ public enum ControlFraming {
         let plaintext = try cipher?.open(data) ?? data
         return try JSONDecoder().decode(ControlMessage.self, from: plaintext)
     }
+}
+
+/// Low-latency TCP that notices a peer that vanished without closing (network drop, device asleep) in about
+/// 15 s; by default an idle connection to a dead peer stays "ready" indefinitely.
+private func streamParameters(peerToPeer: Bool) -> NWParameters {
+    let tcp = NWProtocolTCP.Options()
+    tcp.noDelay = true
+    tcp.enableKeepalive = true
+    tcp.keepaliveIdle = 5
+    tcp.keepaliveInterval = 2
+    tcp.keepaliveCount = 4
+    tcp.connectionDropTime = 15
+    let params = NWParameters(tls: nil, tcp: tcp)
+    params.includePeerToPeer = peerToPeer
+    return params
 }
 
 public enum ConnectionRoute: String, Codable, Sendable {
@@ -72,21 +98,25 @@ public final class BonjourHostBrowser: @unchecked Sendable {
 
 /// Watches OS network path / VPN / Wi-Fi transitions so clients can re-browse Bonjour & re-probe LAN/Tailscale.
 public final class NetworkPathWatcher: @unchecked Sendable {
+    /// Only the monitor's queue touches it, and each monitor gets its own.
+    private final class Signature: @unchecked Sendable {
+        var value: String?
+    }
+
     private var monitor: NWPathMonitor?
     private let queue = DispatchQueue(label: "com.neosei.netpath")
-    private var lastSignature: String?
 
     public init() {}
 
     public func start(onChange: @escaping @Sendable () -> Void) {
         stop()
         let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [weak self] path in
+        let last = Signature()
+        monitor.pathUpdateHandler = { path in
             let ifaces = path.availableInterfaces.map { "\($0.name):\($0.type)" }.sorted().joined(separator: ",")
             let sig = "\(path.status)|\(path.isExpensive)|\(ifaces)"
-            guard let self else { return }
-            let previous = self.lastSignature
-            self.lastSignature = sig
+            let previous = last.value
+            last.value = sig
             if previous != nil && previous != sig {
                 onChange()
             }
@@ -98,7 +128,6 @@ public final class NetworkPathWatcher: @unchecked Sendable {
     public func stop() {
         monitor?.cancel()
         monitor = nil
-        lastSignature = nil
     }
 }
 
@@ -107,7 +136,11 @@ public final class NetworkPathWatcher: @unchecked Sendable {
 public final class ControlSession: @unchecked Sendable {
     public let connection: NWConnection
     private let queue: DispatchQueue
-    private let cipherLock = NSLock()
+    /// Guards the ciphers, the callbacks and `isStopped`: sends and `close` arrive from any thread, receives on `queue`.
+    private let lock = NSLock()
+    /// Keeps sealed frames on the wire in counter order when two threads send at once; the receiver drops
+    /// anything that arrives below its highest counter.
+    private let sendLock = NSLock()
     private var txCipher: SessionCipher?
     private var rxCipher: SessionCipher?
     private var onMessage: (@Sendable (ControlMessage) -> Void)?
@@ -116,7 +149,7 @@ public final class ControlSession: @unchecked Sendable {
 
     /// Enables end-to-end ChaChaPoly encryption for subsequent outgoing and/or incoming control frames.
     public func enableEncryption(tx: SessionCipher?, rx: SessionCipher?) {
-        cipherLock.withLock {
+        lock.withLock {
             if let tx { self.txCipher = tx }
             if let rx { self.rxCipher = rx }
         }
@@ -167,8 +200,14 @@ public final class ControlSession: @unchecked Sendable {
         onMessage: @escaping @Sendable (ControlMessage) -> Void,
         onClose: @escaping @Sendable (Error?) -> Void
     ) {
-        self.onMessage = onMessage
-        self.onClose = onClose
+        let alreadyClosed = lock.withLock {
+            if !isStopped {
+                self.onMessage = onMessage
+                self.onClose = onClose
+            }
+            return isStopped
+        }
+        guard !alreadyClosed else { return }
         connection.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             switch state {
@@ -187,45 +226,67 @@ public final class ControlSession: @unchecked Sendable {
     }
 
     public func send(_ message: ControlMessage) {
-        let cipher = cipherLock.withLock { txCipher }
-        guard !isStopped, let frame = try? ControlFraming.encode(message, cipher: cipher) else { return }
-        connection.send(content: frame, completion: .contentProcessed { [weak self] err in
-            if let err {
-                self?.finish(err)
-            }
-        })
+        transmit(message, thenClose: false)
     }
 
     public func close() {
         finish(nil)
     }
 
+    /// Sends a final message and closes once the network has taken it. A plain `close()` cancels the connection
+    /// outright, along with anything sent just before it.
+    public func close(afterSending message: ControlMessage) {
+        guard transmit(message, thenClose: true) else {
+            finish(nil)
+            return
+        }
+        // A peer that has stopped reading never lets the send complete.
+        queue.asyncAfter(deadline: .now() + 2) { [weak self] in self?.finish(nil) }
+    }
+
+    @discardableResult
+    private func transmit(_ message: ControlMessage, thenClose: Bool) -> Bool {
+        sendLock.withLock {
+            let (cipher, stopped) = lock.withLock { (txCipher, isStopped) }
+            guard !stopped else { return false }
+            let frame: Data
+            do {
+                frame = try ControlFraming.encode(message, cipher: cipher)
+            } catch {
+                transportLog.error("Dropping unsendable control message: \(String(describing: error), privacy: .public)")
+                return false
+            }
+            connection.send(content: frame, completion: .contentProcessed { [weak self] error in
+                if thenClose || error != nil { self?.finish(error) }
+            })
+            return true
+        }
+    }
+
     private func receiveNextFrame() {
-        guard !isStopped else { return }
-        connection.receive(minimumIncompleteLength: 4, maximumLength: 4) { [weak self] data, _, isComplete, error in
+        guard !lock.withLock({ isStopped }) else { return }
+        connection.receive(minimumIncompleteLength: 4, maximumLength: 4) { [weak self] data, _, _, error in
             guard let self else { return }
-            if let error {
+            // Anything short of a whole length prefix is the end of the stream.
+            guard error == nil, let data, data.count == 4 else {
                 self.finish(error)
                 return
             }
-            guard let data, data.count == 4 else {
-                if isComplete { self.finish(nil) }
-                return
-            }
-            let length = data.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian }
-            guard length > 0, length <= 4 * 1024 * 1024 else {
+            let length = Int(data.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian })
+            guard length > 0, length <= ControlFraming.maxFrameBytes else {
                 self.finish(NSError(domain: "TransportKit", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid control frame length \(length)"]))
                 return
             }
-            self.connection.receive(minimumIncompleteLength: Int(length), maximumLength: Int(length)) { [weak self] payload, _, isComplete, err in
+            self.connection.receive(minimumIncompleteLength: length, maximumLength: length) { [weak self] payload, _, isComplete, err in
                 guard let self else { return }
                 if let err {
                     self.finish(err)
                     return
                 }
-                let cipher = self.cipherLock.withLock { self.rxCipher }
-                if let payload, let message = try? ControlFraming.decodePayload(payload, cipher: cipher) {
-                    self.onMessage?(message)
+                let (cipher, handler) = self.lock.withLock { (self.rxCipher, self.onMessage) }
+                if let payload, payload.count == length,
+                   let message = try? ControlFraming.decodePayload(payload, cipher: cipher) {
+                    handler?(message)
                 }
                 if isComplete {
                     self.finish(nil)
@@ -237,26 +298,35 @@ public final class ControlSession: @unchecked Sendable {
     }
 
     private func finish(_ error: Error?) {
-        guard !isStopped else { return }
-        isStopped = true
-        let cb = onClose
-        onClose = nil
-        onMessage = nil
+        let callback: (@Sendable (Error?) -> Void)?? = lock.withLock {
+            guard !isStopped else { return nil }
+            isStopped = true
+            defer {
+                onClose = nil
+                onMessage = nil
+            }
+            return .some(onClose)
+        }
+        guard let callback else { return }
         connection.cancel()
-        cb?(error)
+        // The handler holds `onReady`, which usually captures this session.
+        connection.stateUpdateHandler = nil
+        callback?(error)
     }
 }
 
 // MARK: - Control Server (Host) & Client
 
 public final class ControlServer: @unchecked Sendable {
-    private var listener: NWListener?
     private let queue = DispatchQueue(label: "com.neosei.control.server")
+    private let lock = NSLock()
+    private var listener: NWListener?
+    private var service: NWListener.Service?
 
     public init() {}
 
     public var boundPort: UInt16? {
-        listener?.port?.rawValue
+        lock.withLock { listener }?.port?.rawValue
     }
 
     public func start(
@@ -269,33 +339,52 @@ public final class ControlServer: @unchecked Sendable {
         onReady: (@Sendable (UInt16) -> Void)? = nil,
         onAccept: @escaping @Sendable (ControlSession) -> Void
     ) throws {
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        params.includePeerToPeer = true
-        if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
-            tcp.noDelay = true
+        let service = serviceName.map {
+            Self.makeService(serviceName: $0, hostID: hostID, lanIPv4: lanIPv4, tailscaleHosts: tailscaleHosts, macAddress: macAddress)
         }
+        lock.withLock { self.service = service }
+        try listen(port: port, onReady: onReady, onAccept: onAccept)
+    }
+
+    private func listen(
+        port: UInt16,
+        onReady: (@Sendable (UInt16) -> Void)?,
+        onAccept: @escaping @Sendable (ControlSession) -> Void
+    ) throws {
+        let params = streamParameters(peerToPeer: true)
+        params.allowLocalEndpointReuse = true
         let nwPort = port == 0 ? NWEndpoint.Port.any : (NWEndpoint.Port(rawValue: port) ?? .any)
         let listener = try NWListener(using: params, on: nwPort)
-        if let serviceName {
-            listener.service = Self.makeService(
-                serviceName: serviceName,
-                hostID: hostID,
-                lanIPv4: lanIPv4,
-                tailscaleHosts: tailscaleHosts,
-                macAddress: macAddress
-            )
-        }
-        listener.stateUpdateHandler = { [weak listener] state in
-            if case .ready = state, let actualPort = listener?.port?.rawValue {
-                onReady?(actualPort)
+        listener.stateUpdateHandler = { [weak self, weak listener] state in
+            switch state {
+            case .ready:
+                if let actualPort = listener?.port?.rawValue { onReady?(actualPort) }
+            case .failed(let error):
+                // A failed listener (mDNSResponder restart, sleep/wake, port briefly taken) never recovers by
+                // itself; without a new one the host stays unreachable until it is relaunched.
+                transportLog.error("Control listener failed: \(error.localizedDescription, privacy: .public); restarting")
+                guard let self, let listener else { return }
+                listener.cancel()
+                self.queue.asyncAfter(deadline: .now() + 2) { [self, listener] in
+                    guard self.lock.withLock({ self.listener === listener }) else { return }
+                    do {
+                        try self.listen(port: port, onReady: nil, onAccept: onAccept)
+                    } catch {
+                        transportLog.error("Control listener restart failed: \(error.localizedDescription, privacy: .public)")
+                    }
+                }
+            default:
+                break
             }
         }
         listener.newConnectionHandler = { conn in
             onAccept(ControlSession(connection: conn))
         }
+        listener.service = lock.withLock {
+            self.listener = listener
+            return service
+        }
         listener.start(queue: queue)
-        self.listener = listener
     }
 
     /// Updates the live Bonjour TXT record (e.g. when the Mac's LAN or Tailscale IP changes) without dropping clients.
@@ -313,12 +402,16 @@ public final class ControlServer: @unchecked Sendable {
             tailscaleHosts: tailscaleHosts,
             macAddress: macAddress
         )
-        queue.async { [weak self] in
-            self?.listener?.service = service
+        let listener = lock.withLock {
+            self.service = service
+            return self.listener
+        }
+        queue.async {
+            listener?.service = service
         }
     }
 
-    private static func makeService(
+    static func makeService(
         serviceName: String,
         hostID: String?,
         lanIPv4: String?,
@@ -343,30 +436,24 @@ public final class ControlServer: @unchecked Sendable {
     }
 
     public func stop() {
+        let listener = lock.withLock {
+            defer { self.listener = nil }
+            return self.listener
+        }
         listener?.cancel()
-        listener = nil
     }
 }
 
 public enum ControlClient {
     public static func connect(host: String, port: UInt16 = NeoseiProtocol.defaultControlPort) -> ControlSession {
-        let params = NWParameters.tcp
-        if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
-            tcp.noDelay = true
-        }
         let nwHost = NWEndpoint.Host(host)
         let nwPort = NWEndpoint.Port(rawValue: port)!
-        let conn = NWConnection(host: nwHost, port: nwPort, using: params)
+        let conn = NWConnection(host: nwHost, port: nwPort, using: streamParameters(peerToPeer: false))
         return ControlSession(connection: conn)
     }
 
     public static func connect(endpoint: NWEndpoint) -> ControlSession {
-        let params = NWParameters.tcp
-        params.includePeerToPeer = true
-        if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
-            tcp.noDelay = true
-        }
-        return ControlSession(connection: NWConnection(to: endpoint, using: params))
+        ControlSession(connection: NWConnection(to: endpoint, using: streamParameters(peerToPeer: true)))
     }
 }
 
@@ -378,19 +465,74 @@ public protocol MediaFrameSink: AnyObject, Sendable {
 
 extension MediaUDPSender: MediaFrameSink {}
 
+/// Sheds stale video when the socket backs up, so latency never accumulates. A dropped inter-frame breaks the
+/// reference chain, so every inter-frame after it is shed as well until a keyframe restarts the stream: sending
+/// them would only decode into garbage. Audio and parameter sets always pass and never count as video backlog.
+struct MediaBackpressureGate {
+    enum Verdict: Equatable {
+        case send
+        /// The socket is backed up.
+        case shedCongested
+        /// The backlog may have cleared, but the frame's reference was shed.
+        case shedUntilKeyframe
+    }
+
+    static let maxInFlightInterFrames = 2
+
+    private var inFlightInterFrames = 0
+    private var isAwaitingKeyframe = false
+    private var keyframeRequested = false
+
+    static func isInterFrame(kind: MediaKind, flags: MediaFlags) -> Bool {
+        kind == .video && !flags.contains(.config) && !flags.contains(.keyframe)
+    }
+
+    mutating func admit(kind: MediaKind, flags: MediaFlags) -> Verdict {
+        guard kind == .video, !flags.contains(.config) else { return .send }
+        if flags.contains(.keyframe) {
+            isAwaitingKeyframe = false
+            keyframeRequested = false
+            return .send
+        }
+        if inFlightInterFrames >= Self.maxInFlightInterFrames {
+            isAwaitingKeyframe = true
+            return .shedCongested
+        }
+        guard !isAwaitingKeyframe else { return .shedUntilKeyframe }
+        inFlightInterFrames += 1
+        return .send
+    }
+
+    /// An admitted inter-frame left for the network. True once per stall, when the backlog has drained with the
+    /// stream still broken: the moment to ask the encoder for a keyframe, rather than queue one behind the backlog.
+    mutating func interFrameSent() -> Bool {
+        inFlightInterFrames = max(0, inFlightInterFrames - 1)
+        guard isAwaitingKeyframe, inFlightInterFrames == 0, !keyframeRequested else { return false }
+        keyframeRequested = true
+        return true
+    }
+}
+
 /// Listens on Host media port (default 47911). Works through Tailscale userspace/proxy, LAN, and NAT
 /// because the client initiates the connection outward instead of the host reverse-dialing the client.
 public final class MediaStreamServer: MediaFrameSink, @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.neosei.media.stream.tx", qos: .userInteractive)
+    // Everything below is confined to `queue`.
     private var listener: NWListener?
     private var activeConnection: NWConnection?
-    private let queue = DispatchQueue(label: "com.neosei.media.stream.tx", qos: .userInteractive)
     private var frameSeq: UInt32 = 0
-    private var inFlightNonKeyframes = 0
+    private var gate = MediaBackpressureGate()
     private var onClientConnected: (@Sendable () -> Void)?
     private var onFrameDropped: (@Sendable () -> Void)?
+    private var onKeyframeNeeded: (@Sendable () -> Void)?
     private var cipher: SessionCipher?
 
     public init() {}
+
+    /// Nil until the listener is ready.
+    var boundPort: UInt16? {
+        queue.sync { listener?.port?.rawValue }.flatMap { $0 == 0 ? nil : $0 }
+    }
 
     public func setCipher(_ cipher: SessionCipher?) {
         queue.async { [weak self] in
@@ -398,65 +540,96 @@ public final class MediaStreamServer: MediaFrameSink, @unchecked Sendable {
         }
     }
 
+    /// - Parameters:
+    ///   - onFrameDropped: a video frame was shed because the socket is backed up.
+    ///   - onKeyframeNeeded: the backlog has drained after shedding; only a keyframe makes the stream decodable again.
     public func start(
         port: UInt16 = NeoseiProtocol.defaultMediaPort,
         onClientConnected: (@Sendable () -> Void)? = nil,
-        onFrameDropped: (@Sendable () -> Void)? = nil
+        onFrameDropped: (@Sendable () -> Void)? = nil,
+        onKeyframeNeeded: (@Sendable () -> Void)? = nil
     ) throws {
-        self.onClientConnected = onClientConnected
-        self.onFrameDropped = onFrameDropped
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        params.includePeerToPeer = true
-        params.serviceClass = .interactiveVideo
-        if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
-            tcp.noDelay = true
+        let listener = try makeListener(port: port)
+        queue.async { [self] in
+            self.onClientConnected = onClientConnected
+            self.onFrameDropped = onFrameDropped
+            self.onKeyframeNeeded = onKeyframeNeeded
+            self.listener = listener
+            listener.start(queue: queue)
         }
+    }
+
+    private func makeListener(port: UInt16) throws -> NWListener {
+        let params = streamParameters(peerToPeer: true)
+        params.allowLocalEndpointReuse = true
+        params.serviceClass = .interactiveVideo
         let nwPort = port == 0 ? NWEndpoint.Port.any : (NWEndpoint.Port(rawValue: port) ?? .any)
         let listener = try NWListener(using: params, on: nwPort)
         listener.newConnectionHandler = { [weak self] conn in
-            guard let self else { return }
-            self.activeConnection?.cancel()
-            self.activeConnection = conn
-            self.inFlightNonKeyframes = 0
-            conn.stateUpdateHandler = { [weak self, weak conn] state in
-                guard let self, let conn else { return }
-                switch state {
-                case .ready:
-                    self.onClientConnected?()
-                case .failed, .cancelled:
-                    if self.activeConnection === conn {
-                        self.activeConnection = nil
-                    }
-                default:
-                    break
-                }
-            }
-            conn.start(queue: self.queue)
+            self?.adopt(conn)
         }
-        listener.start(queue: queue)
-        self.listener = listener
+        listener.stateUpdateHandler = { [weak self, weak listener] state in
+            guard case let .failed(error) = state else { return }
+            // As for the control listener: only a new listener listens again.
+            transportLog.error("Media listener failed: \(error.localizedDescription, privacy: .public); restarting")
+            guard let self, let listener else { return }
+            listener.cancel()
+            self.queue.asyncAfter(deadline: .now() + 2) { [self, listener] in
+                guard self.listener === listener, let replacement = try? self.makeListener(port: port) else { return }
+                self.listener = replacement
+                replacement.start(queue: self.queue)
+            }
+        }
+        return listener
+    }
+
+    private func adopt(_ conn: NWConnection) {
+        activeConnection?.cancel()
+        activeConnection = conn
+        gate = MediaBackpressureGate()
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self, let conn else { return }
+            switch state {
+            case .ready:
+                if self.activeConnection === conn { self.onClientConnected?() }
+            case .failed:
+                conn.cancel()
+                if self.activeConnection === conn { self.activeConnection = nil }
+            case .cancelled:
+                if self.activeConnection === conn { self.activeConnection = nil }
+            default:
+                break
+            }
+        }
+        conn.start(queue: queue)
     }
 
     public func sendFrame(payload: Data, kind: MediaKind, flags: MediaFlags, timestampUs: UInt64) {
         queue.async { [weak self] in
             guard let self, let conn = self.activeConnection else { return }
-            let isCritical = flags.contains(.config) || flags.contains(.keyframe)
-            // Drop stale inter-frames if network backs up so latency never accumulates.
-            if !isCritical && kind == .video && self.inFlightNonKeyframes >= 2 {
+            switch self.gate.admit(kind: kind, flags: flags) {
+            case .send:
+                break
+            case .shedCongested:
                 self.onFrameDropped?()
                 return
+            case .shedUntilKeyframe:
+                return
             }
-            self.frameSeq &+= 1
-            var pktFlags = flags
-            pktFlags.insert(.endOfUnit)
+            let isInterFrame = MediaBackpressureGate.isInterFrame(kind: kind, flags: flags)
             let wirePayload: Data
             if let cipher = self.cipher {
-                guard let sealed = try? cipher.seal(payload) else { return }
+                guard let sealed = try? cipher.seal(payload) else {
+                    if isInterFrame { _ = self.gate.interFrameSent() }
+                    return
+                }
                 wirePayload = sealed
             } else {
                 wirePayload = payload
             }
+            self.frameSeq &+= 1
+            var pktFlags = flags
+            pktFlags.insert(.endOfUnit)
             let header = MediaPacketHeader(
                 kind: kind,
                 flags: pktFlags,
@@ -468,11 +641,10 @@ public final class MediaStreamServer: MediaFrameSink, @unchecked Sendable {
             )
             var frame = header.serialize()
             frame.append(wirePayload)
-            if !isCritical { self.inFlightNonKeyframes += 1 }
-            conn.send(content: frame, completion: .contentProcessed { [weak self] _ in
-                if !isCritical {
-                    self?.inFlightNonKeyframes = max(0, (self?.inFlightNonKeyframes ?? 1) - 1)
-                }
+            conn.send(content: frame, completion: .contentProcessed { [weak self, weak conn] _ in
+                // A completion from a replaced connection says nothing about the current one's backlog.
+                guard isInterFrame, let self, let conn, self.activeConnection === conn else { return }
+                if self.gate.interFrameSent() { self.onKeyframeNeeded?() }
             })
         }
     }
@@ -481,7 +653,7 @@ public final class MediaStreamServer: MediaFrameSink, @unchecked Sendable {
         queue.async { [weak self] in
             self?.activeConnection?.cancel()
             self?.activeConnection = nil
-            self?.inFlightNonKeyframes = 0
+            self?.gate = MediaBackpressureGate()
         }
     }
 
@@ -500,16 +672,14 @@ public final class MediaStreamClient: @unchecked Sendable {
     private let connection: NWConnection
     private let queue = DispatchQueue(label: "com.neosei.media.stream.rx", qos: .userInteractive)
     private let cipher: SessionCipher?
-    private var isStopped = false
+    private let lock = NSLock()
+    private var stopped = false
+    private var isStopped: Bool { lock.withLock { stopped } }
 
     public init(host: String, port: UInt16 = NeoseiProtocol.defaultMediaPort, cipher: SessionCipher? = nil) {
         self.cipher = cipher
-        let params = NWParameters.tcp
-        params.includePeerToPeer = true
+        let params = streamParameters(peerToPeer: true)
         params.serviceClass = .interactiveVideo
-        if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
-            tcp.noDelay = true
-        }
         self.connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!, using: params)
     }
 
@@ -523,8 +693,10 @@ public final class MediaStreamClient: @unchecked Sendable {
             case .ready:
                 onReady?()
                 self.receiveNextFrame(onFrame: onFrame)
-            case .failed, .cancelled:
-                self.isStopped = true
+            case .failed:
+                self.stop()
+            case .cancelled:
+                self.lock.withLock { self.stopped = true }
             default:
                 break
             }
@@ -533,18 +705,19 @@ public final class MediaStreamClient: @unchecked Sendable {
     }
 
     public func stop() {
-        isStopped = true
+        lock.withLock { stopped = true }
         connection.cancel()
     }
 
     private func receiveNextFrame(onFrame: @escaping @Sendable (MediaReassembler.AssembledFrame) -> Void) {
         guard !isStopped else { return }
         let hdrSize = MediaPacketHeader.byteSize
-        connection.receive(minimumIncompleteLength: hdrSize, maximumLength: hdrSize) { [weak self] data, _, isComplete, error in
+        connection.receive(minimumIncompleteLength: hdrSize, maximumLength: hdrSize) { [weak self] data, _, _, error in
             guard let self, !self.isStopped else { return }
+            // End of stream, an error, or a header that isn't one: a byte stream can't be resynchronized.
             guard error == nil, let data, data.count == hdrSize,
                   let header = MediaPacketHeader.deserialize(data) else {
-                if isComplete || error != nil { self.stop() }
+                self.stop()
                 return
             }
             let len = Int(header.payloadLength)
@@ -554,9 +727,8 @@ public final class MediaStreamClient: @unchecked Sendable {
             }
             self.connection.receive(minimumIncompleteLength: len, maximumLength: len) { [weak self] payload, _, isComplete, err in
                 guard let self, !self.isStopped else { return }
-                if let err {
+                guard err == nil else {
                     self.stop()
-                    _ = err
                     return
                 }
                 if let payload, payload.count == len {

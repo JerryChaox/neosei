@@ -43,10 +43,12 @@ enum PreviewCapture {
         let scale = CGFloat(filter.pointPixelScale)
         let fullWidth = filter.contentRect.width * scale
         let fullHeight = filter.contentRect.height * scale
+        // A display with no content rect (asleep or mid-reconfiguration) would divide by zero below.
+        guard fullWidth >= 1, fullHeight >= 1 else { return nil }
         let width = min(CGFloat(maxWidth), fullWidth)
         let config = SCStreamConfiguration()
         config.width = Int(width)
-        config.height = Int((fullHeight * width / fullWidth).rounded())
+        config.height = max(1, Int((fullHeight * width / fullWidth).rounded()))
         config.showsCursor = false
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         return encode(CIImage(cgImage: image), maxWidth: maxWidth)

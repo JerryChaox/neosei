@@ -52,7 +52,7 @@ enum TailscaleTrust {
         }
         if let cached { return cached }
 
-        guard let data = runTailscale(binary: binary, args: ["status", "--self", "--json"]),
+        guard let data = runTailscale(binary: binary, args: ["status", "--self", "--peers=false", "--json"]),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let selfObj = json["Self"] as? [String: Any],
               let uid = selfObj["UserID"] as? Int64 ?? (selfObj["UserID"] as? NSNumber)?.int64Value,
@@ -92,15 +92,27 @@ enum TailscaleTrust {
             return nil
         }
 
-        let deadline = Date().addingTimeInterval(1.5)
-        while process.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.02)
+        // Drain while it runs: output larger than the pipe buffer blocks the CLI until someone reads it, and
+        // reading only after exit would then time out on every large tailnet.
+        let output = Output()
+        let finished = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            output.set(stdout.fileHandleForReading.readDataToEndOfFile())
+            finished.signal()
         }
-        if process.isRunning {
+        guard finished.wait(timeout: .now() + 1.5) == .success else {
             process.terminate()
             return nil
         }
+        process.waitUntilExit()
         guard process.terminationStatus == 0 else { return nil }
-        return stdout.fileHandleForReading.readDataToEndOfFile()
+        return output.get()
+    }
+
+    private final class Output: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+        func set(_ newValue: Data) { lock.withLock { data = newValue } }
+        func get() -> Data { lock.withLock { data } }
     }
 }
