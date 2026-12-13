@@ -583,11 +583,15 @@ struct DeviceListView: View {
         GeometryReader { geo in
             #if os(iOS)
             let metrics = GalleryMetrics(compact: sizeClass == .compact, cornered: geo.safeAreaInsets.top < 20)
+            // Wider than any rounded corner: the window controls of a resizable iPad window, which
+            // needs no title beside them, as on the Mac.
+            let showsTitle = geo.containerCornerInsets.topLeading.width < 44
             #else
             let metrics = GalleryMetrics(compact: false, cornered: false)
+            let showsTitle = false
             #endif
-            stage(metrics, height: geo.size.height)
-                .overlay(alignment: .top) { topChrome(metrics) }
+            stage(metrics, size: geo.size)
+                .overlay(alignment: .top) { topChrome(metrics, showsTitle: showsTitle) }
         }
             .background { AmbientBackdrop(image: focusedMac.flatMap(previews.image(for:))) }
             .overlay(alignment: .bottom) { tailscalePromptPill }
@@ -679,21 +683,21 @@ struct DeviceListView: View {
 
     // MARK: Layout
 
-    private func stage(_ metrics: GalleryMetrics, height: CGFloat) -> some View {
+    private func stage(_ metrics: GalleryMetrics, size: CGSize) -> some View {
         ScrollView {
             Group {
                 if macs.count == 1, let mac = macs.first {
                     card(mac)
                         .frame(maxWidth: 640)
                 } else {
-                    LazyVGrid(columns: metrics.columns, spacing: metrics.spacing) {
+                    LazyVGrid(columns: metrics.columns(for: macs.count, in: size.width), spacing: metrics.spacing) {
                         ForEach(macs, content: card)
                     }
                 }
             }
             .padding(.vertical, metrics.spacing)
             // One or two Macs sit centred like a showcase; more flow down from under the chrome.
-            .frame(maxWidth: .infinity, minHeight: macs.count <= 2 ? height - metrics.chromeHeight : nil)
+            .frame(maxWidth: .infinity, minHeight: macs.count <= 2 ? size.height - metrics.chromeHeight : nil)
             .padding(.top, metrics.chromeHeight)
         }
         .contentMargins(.horizontal, metrics.edge, for: .scrollContent)
@@ -788,13 +792,13 @@ struct DeviceListView: View {
 
     // MARK: Chrome
 
-    private func topChrome(_ metrics: GalleryMetrics) -> some View {
+    private func topChrome(_ metrics: GalleryMetrics, showsTitle: Bool) -> some View {
         GlassEffectContainer(spacing: 12) {
             HStack {
-                #if os(iOS)
-                Text("Neosei")
-                    .font(.title2.weight(.semibold))
-                #endif
+                if showsTitle {
+                    Text("Neosei")
+                        .font(.title2.weight(.semibold))
+                }
                 Spacer()
                 Button { showTailscale = true } label: {
                     TailscaleMark(size: 18)
@@ -919,22 +923,32 @@ private struct GalleryMetrics {
     let edge: CGFloat
     let chromeTop: CGFloat
     let spacing: CGFloat
-    let columns: [GridItem]
+    private let compact: Bool
 
     var chromeHeight: CGFloat { chromeTop + 44 }
 
+    /// As many columns as fit, and never more than there are Macs: a short row sits centred
+    /// instead of flush left beside an empty column.
+    func columns(for count: Int, in width: CGFloat) -> [GridItem] {
+        guard !compact else { return [GridItem(.flexible())] }
+        let fitting = Int((width - edge * 2 + spacing) / (320 + spacing))
+        return Array(
+            repeating: GridItem(.flexible(maximum: 560), spacing: spacing),
+            count: max(1, min(count, fitting))
+        )
+    }
+
     /// `cornered`: no status bar above the page, so the title sits in the screen's own rounded corner.
     init(compact: Bool, cornered: Bool) {
+        self.compact = compact
         if compact {
             edge = 20
             chromeTop = cornered ? 18 : 12
             spacing = 20
-            columns = [GridItem(.flexible())]
         } else {
             edge = cornered ? 36 : 32
             chromeTop = cornered ? 28 : 12
             spacing = 24
-            columns = [GridItem(.adaptive(minimum: 320, maximum: 560), spacing: 24)]
         }
     }
 }
