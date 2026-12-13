@@ -126,7 +126,8 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
     private let twoFingerDoubleTap = UITapGestureRecognizer()
     /// Direct Touch recognizers; Trackpad mode swaps them for `trackpad`'s.
     private var touchRecognizers: [UIGestureRecognizer] = []
-    private var isTouchDragging = false
+    /// Set while a Direct Touch drag holds the left button down: the last point sent.
+    private var touchDragPoint: CGPoint?
     private var lastLayoutSize: CGSize = .zero
     private var lastMetrics: ViewportMetrics?
     private var lastReportedZoomed = false
@@ -199,6 +200,10 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         keyboardProxy.onEndEditing = { [weak self] in self?.softKeyboardEnded() }
         addSubview(keyboardProxy)
         updateGestureRouting()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(releasePointer),
+            name: UIApplication.willResignActiveNotification, object: nil
+        )
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -212,6 +217,17 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         super.didMoveToWindow()
         claimKeyboard()
         reportMetrics()
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil { releasePointer() }
+    }
+
+    /// The remote mouse button must never stay down once our gestures can no longer end it.
+    @objc private func releasePointer() {
+        endTouchDrag()
+        trackpad.cancel()
     }
 
     override func layoutSubviews() {
@@ -291,6 +307,7 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         let zoomed = scrollView.zoomScale > 1.01
         let touch = mode == .touch
         touchRecognizers.forEach { $0.isEnabled = touch }
+        if !touch { endTouchDrag() }
         trackpad.isEnabled = !touch
         trackpad.isScrollEnabled = !zoomed
         remoteScroll.isEnabled = touch && !zoomed
@@ -323,14 +340,15 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
     }
 
     @objc private func handleTwoFingerTap(_ g: UITapGestureRecognizer) {
+        guard !isPinching() else { return }
         let p = g.location(in: videoView)
         absolute(.rightDown, inVideoPoint: p)
         absolute(.rightUp, inVideoPoint: p)
     }
 
-    /// Press-and-hold is a right click.
+    /// Press-and-hold is a right click, unless the finger is the first of a pinch or a scroll.
     @objc private func handleLongPress(_ g: UILongPressGestureRecognizer) {
-        guard g.state == .began else { return }
+        guard g.state == .began, g.numberOfTouches == 1, !isPinching(), !remoteScroll.isActive else { return }
         let p = g.location(in: videoView)
         absolute(.move, inVideoPoint: p)
         absolute(.rightDown, inVideoPoint: p)
@@ -339,31 +357,31 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
 
     @objc private func handlePan(_ g: UIPanGestureRecognizer) {
         if isPinching() || scrollView.isDragging || scrollView.panGestureRecognizer.isActive || remoteScroll.isActive || g.numberOfTouches > 1 {
-            if isTouchDragging {
-                isTouchDragging = false
-                absolute(.up, inVideoPoint: g.location(in: videoView))
-            }
+            endTouchDrag()
             return
         }
         let p = g.location(in: videoView)
         switch g.state {
         case .began:
-            isTouchDragging = true
             let t = g.translation(in: self)
             let start = CGPoint(x: p.x - t.x / scrollView.zoomScale, y: p.y - t.y / scrollView.zoomScale)
             absolute(.move, inVideoPoint: start)
             absolute(.down, inVideoPoint: start)
             absolute(.move, inVideoPoint: p)
+            touchDragPoint = p
         case .changed:
-            if isTouchDragging { absolute(.move, inVideoPoint: p) }
-        case .ended, .cancelled, .failed:
-            if isTouchDragging {
-                isTouchDragging = false
-                absolute(.up, inVideoPoint: p)
-            }
+            guard touchDragPoint != nil else { return }
+            absolute(.move, inVideoPoint: p)
+            touchDragPoint = p
         default:
-            break
+            endTouchDrag()
         }
+    }
+
+    private func endTouchDrag() {
+        guard let point = touchDragPoint else { return }
+        touchDragPoint = nil
+        absolute(.up, inVideoPoint: point)
     }
 
     @objc private func resetZoom() {
@@ -540,6 +558,13 @@ final class TrackpadGestures: NSObject, UIGestureRecognizerDelegate {
         endDrag()
     }
 
+    /// For the host view when its gestures can no longer finish: it is leaving the window, or the
+    /// app is leaving the foreground.
+    func cancel() {
+        holdSample = nil
+        resetDrag()
+    }
+
     // MARK: Guards
 
     private var isMultiFingerGestureActive: Bool { scroll.isActive || swipe.isActive }
@@ -585,18 +610,14 @@ final class TrackpadGestures: NSObject, UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        if g === pan {
-            // A finger joining others is never the cursor finger.
-            guard tracker.isAlone(touch), !isMultiFingerGestureActive else {
-                resetDrag()
-                return false
-            }
-            armDrag(for: touch)
-        } else if g === hold, !isSingleFinger {
-            holdSample = nil
-            endDrag()
+        guard g === pan || g === hold else { return true }
+        // A finger joining others is never the cursor finger. Asked of the touch itself, because
+        // the tracker may not have counted it yet.
+        guard tracker.isAlone(touch), !isMultiFingerGestureActive else {
+            cancel()
             return false
         }
+        if g === pan { armDrag(for: touch) }
         return true
     }
 
@@ -856,28 +877,28 @@ final class TrackpadSurfaceView: UIView {
         chromeTap.numberOfTouchesRequired = 3
         trackpad.attachThreeFingerTap(chromeTap)
         addGestureRecognizer(chromeTap)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(releasePointer),
+            name: UIApplication.willResignActiveNotification, object: nil
+        )
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    override var canBecomeFirstResponder: Bool { true }
-
     override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil { releasePointer() }
+    }
+
+    /// Rotating out of Portrait Split mid-drag removes this view; the button must not stay down.
+    @objc private func releasePointer() {
+        trackpad.cancel()
+    }
 
     @objc private func handleChromeTap() {
         onToggleChrome?()
-    }
-
-    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if !HardwareKeyboard.forward(presses, isDown: true, to: session) { super.pressesBegan(presses, with: event) }
-    }
-
-    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if !HardwareKeyboard.forward(presses, isDown: false, to: session) { super.pressesEnded(presses, with: event) }
-    }
-
-    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if !HardwareKeyboard.forward(presses, isDown: false, to: session) { super.pressesCancelled(presses, with: event) }
     }
 }
 
@@ -1069,6 +1090,8 @@ final class PointerSurfaceView: NSView {
     private var mouseInsideView = false
     private var inLocalEdgeZone = false
     private var lastSentRemoteCursorVisible: Bool?
+    /// Modifier keys the remote Mac currently holds down on our behalf.
+    private var heldModifierKeys: Set<UInt16> = []
     private static let lineScrollPoints = 10.0
     private static let edgeInset: CGFloat = 6.0
     /// Transparent 1x1 cursor hides the local pointer inside the stream canvas so only the remote Mac's
@@ -1123,11 +1146,47 @@ final class PointerSurfaceView: NSView {
         }
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: window)
+        // Leaving with the pointer hidden would strand an invisible cursor over the next screen.
+        if newWindow == nil { windowDidResignKey() }
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        window?.acceptsMouseMovedEvents = true
-        if capturesKeyboard { window?.makeFirstResponder(self) }
-        window?.invalidateCursorRects(for: self)
+        guard let window else { return }
+        window.acceptsMouseMovedEvents = true
+        if capturesKeyboard { window.makeFirstResponder(self) }
+        window.invalidateCursorRects(for: self)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(windowDidResignKey), name: NSWindow.didResignKeyNotification, object: window
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(windowDidBecomeKey), name: NSWindow.didBecomeKeyNotification, object: window
+        )
+    }
+
+    /// A window that is not key hears no mouse moves and no modifier releases: bring the local
+    /// cursor back, and let go of modifiers whose release will never arrive (⌘-Tab away).
+    @objc private func windowDidResignKey() {
+        for keyCode in heldModifierKeys {
+            session?.sendInput(.key(keyCode: keyCode, isDown: false, modifiers: []))
+        }
+        heldModifierKeys = []
+        if mouseInsideView {
+            mouseInsideView = false
+            syncCursorState()
+        }
+    }
+
+    @objc private func windowDidBecomeKey() {
+        guard let window else { return }
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        mouseInsideView = bounds.contains(point)
+        inLocalEdgeZone = isLocalExclusionZone(point)
+        syncCursorState()
     }
 
     override func updateTrackingAreas() {
@@ -1213,7 +1272,11 @@ final class PointerSurfaceView: NSView {
         default: nil
         }
         guard let flag else { return }
-        key(event, isDown: event.modifierFlags.contains(flag))
+        let isDown = event.modifierFlags.contains(flag)
+        if flag != .capsLock {
+            if isDown { heldModifierKeys.insert(event.keyCode) } else { heldModifierKeys.remove(event.keyCode) }
+        }
+        key(event, isDown: isDown)
     }
 
     private func key(_ event: NSEvent, isDown: Bool) {

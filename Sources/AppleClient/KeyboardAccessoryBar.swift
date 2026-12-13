@@ -2,49 +2,23 @@
 import SharedCore
 import SwiftUI
 
-/// Collapsible glass key row for the stream: sticky modifiers, the keys a phone keyboard lacks,
-/// and the keyboard / pointer-mode toggles. Collapses to a small pill.
+/// Glass key row riding the landscape keyboard: sticky modifiers, the keys a phone keyboard
+/// lacks, and the pointer-mode toggle. Its chevron dismisses the keyboard, and the row with it.
 struct KeyboardAccessoryBar: View {
     let session: ClientSession
     @Binding var mode: PointerMode
     @Binding var keyboardActive: Bool
-    @Binding var expanded: Bool
-
-    @Namespace private var glass
 
     var body: some View {
-        GlassEffectContainer(spacing: 8) {
-            if expanded {
-                bar
-                    .glassEffect(.regular.interactive(), in: .capsule)
-                    .glassEffectID("accessory", in: glass)
-            } else {
-                Image(systemName: "chevron.compact.up")
-                    .font(.body.weight(.semibold))
-                    .frame(width: 52, height: 28)
-                    .contentShape(.capsule)
-                    .onTapGesture(perform: toggleExpanded)
-                    .glassEffect(.regular.interactive(), in: .capsule)
-                    .glassEffectID("accessory", in: glass)
-                    .accessibilityLabel("Keys")
-                    .accessibilityAddTraits(.isButton)
-            }
-        }
-    }
-
-    private func toggleExpanded() {
-        withAnimation(.spring(duration: 0.35, bounce: 0.2)) { expanded.toggle() }
-    }
-
-    private var bar: some View {
         HStack(spacing: 2) {
-            Button("Hide", systemImage: "chevron.compact.down", action: toggleExpanded)
+            Button("Hide Keyboard", systemImage: "chevron.compact.down") {
+                withAnimation(.spring(duration: 0.3)) { keyboardActive = false }
+            }
             // Hugs the keys when they fit (landscape, iPad); scrolls them on a narrow iPhone.
             ViewThatFits(in: .horizontal) {
                 AccessoryKeys(session: session)
                 ScrollingAccessoryKeys(session: session)
             }
-            KeyboardToggle(isActive: $keyboardActive)
             Button(
                 mode == .touch ? "Touch" : "Trackpad",
                 systemImage: mode == .touch ? "hand.point.up.left" : "rectangle.and.hand.point.up.left"
@@ -59,6 +33,7 @@ struct KeyboardAccessoryBar: View {
         .font(.body.weight(.medium))
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
+        .glassEffect(.regular.interactive(), in: .capsule)
     }
 }
 
@@ -82,7 +57,10 @@ struct PortraitSplitBar: View {
             divider
             ScrollingAccessoryKeys(session: session)
             divider
-            KeyboardToggle(isActive: $keyboardActive)
+            Button("Keyboard", systemImage: keyboardActive ? "keyboard.chevron.compact.down" : "keyboard") {
+                withAnimation(.spring(duration: 0.3)) { keyboardActive.toggle() }
+            }
+            .foregroundStyle(keyboardActive ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
             menu("Power", systemImage: "power") { PowerMenuItems(session: session) }
             menu("More", systemImage: "ellipsis") { moreItems }
         }
@@ -200,17 +178,6 @@ private struct ScrollingAccessoryKeys: View {
                     endPoint: .trailing
                 )
             }
-    }
-}
-
-private struct KeyboardToggle: View {
-    @Binding var isActive: Bool
-
-    var body: some View {
-        Button("Keyboard", systemImage: isActive ? "keyboard.chevron.compact.down" : "keyboard") {
-            withAnimation(.spring(duration: 0.3)) { isActive.toggle() }
-        }
-        .foregroundStyle(isActive ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
     }
 }
 

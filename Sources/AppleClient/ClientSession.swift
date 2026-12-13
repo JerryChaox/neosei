@@ -159,24 +159,24 @@ final class ClientSession {
         control?.send(.setCursorVisible(visible))
     }
 
+    /// The decoder and the audio engine were starved or stopped while suspended.
     func resumeFromBackground() {
         decoder.resync()
-        syncLocalClipboardToHost()
+        audioPlayer.resumeIfRunning()
     }
 
-    /// Clipboard monitoring only runs while the app is frontmost, so a backgrounded stream costs nothing.
+    /// Clipboard monitoring only runs while the app is frontmost, so a backgrounded stream costs
+    /// nothing; whatever was copied meanwhile is sent on the way back.
     func setAppActive(_ active: Bool) {
         guard active != isAppActive else { return }
         isAppActive = active
         if active {
+            audioPlayer.resumeIfRunning()
+            syncLocalClipboardToHost()
             startClipboardMonitoring()
         } else {
             stopClipboardMonitoring()
         }
-    }
-
-    func syncClipboardNow() {
-        syncLocalClipboardToHost()
     }
 
     // MARK: Power
@@ -259,6 +259,7 @@ final class ClientSession {
         } else if text == "\n" {
             sendKey(MacKeyCode.returnKey)
         } else {
+            if !latchedModifiers.isEmpty { latchedModifiers = [] }
             sendInput(.text(text))
         }
     }
@@ -576,7 +577,12 @@ final class ClientSession {
         stopClipboardMonitoring()
         hostIsLocked = false
         hostKeepAwake = false
+        if !latchedModifiers.isEmpty { latchedModifiers = [] }
         resizeTask?.cancel()
+        // A resize still waiting out its debounce must not be lost: the next hello carries it.
+        if requestedSpec != nil, let viewportMetrics {
+            requestedSpec = Self.displaySpec(for: viewportMetrics, factor: displayScaleFactor)
+        }
         telemetryTask?.cancel()
         probeTask?.cancel()
         probeTask = nil

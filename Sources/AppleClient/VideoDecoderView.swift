@@ -27,9 +27,13 @@ final class VideoStreamDecoder: @unchecked Sendable {
         queue.async { self.process(frame) }
     }
 
-    /// Drops buffered frames and waits for the next keyframe (e.g. after returning to foreground).
+    /// Drops buffered frames and asks for a keyframe right away (returning to the foreground, a
+    /// new connection). Never throttled: a request swallowed here leaves the picture frozen.
     func resync() {
-        queue.async { self.flushAndRequestKeyframe() }
+        queue.async {
+            self.lastFrameSeq = nil
+            self.flushAndRequestKeyframe(force: true)
+        }
     }
 
     /// Frames handed to the renderer since the previous call.
@@ -58,7 +62,7 @@ final class VideoStreamDecoder: @unchecked Sendable {
         let isKeyframe = frame.flags.contains(.keyframe)
         if gap && !isKeyframe { needsKeyframe = true }
         if needsKeyframe && !isKeyframe {
-            requestIDRThrottled()
+            requestIDR()
             return
         }
         guard let formatDescription,
@@ -77,15 +81,16 @@ final class VideoStreamDecoder: @unchecked Sendable {
         formatDescription = format
     }
 
-    private func flushAndRequestKeyframe() {
+    private func flushAndRequestKeyframe(force: Bool = false) {
         renderer?.flush()
         needsKeyframe = true
-        requestIDRThrottled()
+        requestIDR(force: force)
     }
 
-    private func requestIDRThrottled() {
+    /// Loss keeps asking on every dropped frame, so those requests go out at most every 300 ms.
+    private func requestIDR(force: Bool = false) {
         let now = DispatchTime.now()
-        guard now.uptimeNanoseconds &- lastIDRRequest.uptimeNanoseconds > 300_000_000 else { return }
+        guard force || now.uptimeNanoseconds &- lastIDRRequest.uptimeNanoseconds > 300_000_000 else { return }
         lastIDRRequest = now
         onRequestIDR?()
     }
@@ -183,23 +188,9 @@ struct ViewportMetrics: Equatable {
 }
 
 #if os(iOS)
-struct VideoDecoderView: UIViewRepresentable {
-    let decoder: VideoStreamDecoder
-    var zoom: StreamZoom = StreamZoom()
-    let onMetrics: (ViewportMetrics) -> Void
-
-    func makeUIView(context: Context) -> SampleBufferContainerView {
-        let view = SampleBufferContainerView()
-        view.onMetrics = onMetrics
-        decoder.attach(view.videoView.displayLayer.sampleBufferRenderer)
-        return view
-    }
-
-    func updateUIView(_ view: SampleBufferContainerView, context: Context) {
-        view.onMetrics = onMetrics
-        view.applyZoom(zoom)
-    }
-
+/// On iOS the video layer lives inside `StreamCanvasView`'s zooming scroll view, which also
+/// reports the viewport; only the layer-backed view is defined here.
+enum VideoDecoderView {
     final class SampleBufferView: UIView {
         override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
         var displayLayer: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
@@ -212,64 +203,6 @@ struct VideoDecoderView: UIViewRepresentable {
         }
 
         required init?(coder: NSCoder) { fatalError() }
-    }
-
-    /// Non-transformed outer viewport hosting a GPU-transformed `SampleBufferView`, so pinch-to-zoom
-    /// runs directly on CoreAnimation at 120fps without altering `bounds` or triggering host display resize.
-    final class SampleBufferContainerView: UIView {
-        let videoView = SampleBufferView()
-        var onMetrics: ((ViewportMetrics) -> Void)?
-        private var lastMetrics: ViewportMetrics?
-        private var appliedZoom = StreamZoom()
-
-        override init(frame: CGRect) {
-            super.init(frame: frame)
-            backgroundColor = .black
-            clipsToBounds = true
-            isUserInteractionEnabled = false
-            addSubview(videoView)
-        }
-
-        required init?(coder: NSCoder) { fatalError() }
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            videoView.bounds = CGRect(origin: .zero, size: bounds.size)
-            videoView.center = CGPoint(x: bounds.midX, y: bounds.midY)
-            reportMetrics()
-        }
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            reportMetrics()
-        }
-
-        func applyZoom(_ zoom: StreamZoom) {
-            guard zoom != appliedZoom else { return }
-            let resetting = zoom == StreamZoom() && appliedZoom.isZoomed
-            appliedZoom = zoom
-            let transform = CGAffineTransform(translationX: zoom.offset.width, y: zoom.offset.height)
-                .scaledBy(x: zoom.scale, y: zoom.scale)
-            if resetting {
-                UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0) {
-                    self.videoView.transform = transform
-                }
-            } else {
-                videoView.transform = transform
-            }
-        }
-
-        private func reportMetrics() {
-            guard let screen = window?.windowScene?.screen, bounds.width > 0, bounds.height > 0 else { return }
-            let metrics = ViewportMetrics(
-                pointSize: bounds.size,
-                scale: screen.scale,
-                maximumFramesPerSecond: screen.maximumFramesPerSecond
-            )
-            guard metrics != lastMetrics else { return }
-            lastMetrics = metrics
-            onMetrics?(metrics)
-        }
     }
 }
 #elseif os(macOS)

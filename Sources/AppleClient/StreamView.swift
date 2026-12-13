@@ -16,8 +16,10 @@ struct StreamView: View {
     @State private var chromeHidden = false
     @State private var isZoomed = false
     @State private var resetZoomToken = 0
+    @State private var wasBackgrounded = false
+    /// Set by the user's own exit, so the "closed" pill does not flash while the view animates out.
+    @State private var isExiting = false
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.displayScale) private var displayScale
 
     init(
         mac: MacEntry,
@@ -53,8 +55,8 @@ struct StreamView: View {
             let layout = StreamLayout(geo, keyboardActive: keyboardActive)
             ZStack(alignment: .top) {
                 #if os(iOS)
-                // Dropped while the software keyboard leaves it no room.
-                if layout.isSplit, layout.trackpadHeight > 44 {
+                // Only with a stream to drive, and dropped while the software keyboard leaves it no room.
+                if layout.isSplit, isStreaming, layout.trackpadHeight > 44 {
                     let pad = RoundedRectangle(cornerRadius: 28, style: .continuous)
                     IOSTrackpadSurface(session: session, onToggleChrome: toggleChrome)
                         .background(.white.opacity(0.08))
@@ -99,19 +101,14 @@ struct StreamView: View {
             .clipped()
             #endif
             .animation(.spring(duration: 0.3), value: keyboardActive)
-            .onAppear {
-                if layout.canvas.width > 0, layout.canvas.height > 0 {
-                    session.updateViewport(ViewportMetrics(pointSize: layout.canvas, scale: displayScale, maximumFramesPerSecond: 60))
-                }
-            }
-            .onChange(of: layout.canvas) { _, newSize in
+            // The viewport itself is reported by the platform view, which knows the real refresh rate.
+            .onChange(of: layout.canvas) {
                 isZoomed = false
-                if newSize.width > 0, newSize.height > 0 {
-                    session.updateViewport(ViewportMetrics(pointSize: newSize, scale: displayScale, maximumFramesPerSecond: 60))
-                }
             }
             .onChange(of: layout.isSplit, initial: true) { _, split in
                 isSplit = split
+                // Portrait Split has no chrome to hide, so a rotation never comes back to a hidden one.
+                chromeHidden = false
             }
         }
         .ignoresSafeArea(edges: Self.fullBleedEdges)
@@ -119,7 +116,9 @@ struct StreamView: View {
         #if os(iOS)
         .overlay { accessoryBar }
         #endif
-        .overlay { status }
+        .overlay {
+            if !isExiting { status }
+        }
         .overlay {
             if !chromeHidden, !(isSplit && isStreaming) {
                 #if os(iOS)
@@ -155,9 +154,16 @@ struct StreamView: View {
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         #endif
         .task { session.connect() }
+        // Also covers a Mac window closed by its traffic light, which never reaches `exit()`.
+        .onDisappear { session.disconnect() }
         .onChange(of: scenePhase) { _, phase in
             session.setAppActive(phase == .active)
-            if phase == .active { session.resumeFromBackground() }
+            if phase == .background {
+                wasBackgrounded = true
+            } else if phase == .active, wasBackgrounded {
+                wasBackgrounded = false
+                session.resumeFromBackground()
+            }
         }
         .preferredColorScheme(.dark)
     }
@@ -186,12 +192,7 @@ struct StreamView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: keyboardActive ? .bottom : .top)
                 .transition(.opacity)
             } else if isStreaming, keyboardActive {
-                KeyboardAccessoryBar(
-                    session: session,
-                    mode: $mode,
-                    keyboardActive: $keyboardActive,
-                    expanded: keyRowExpanded
-                )
+                KeyboardAccessoryBar(session: session, mode: $mode, keyboardActive: $keyboardActive)
                 .padding(.horizontal, 8)
                 .frame(height: 60)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
@@ -199,14 +200,6 @@ struct StreamView: View {
             }
         }
         .animation(.spring(duration: 0.3), value: keyboardActive)
-    }
-
-    /// The landscape key row lives and dies with the keyboard: its Hide chevron dismisses both.
-    private var keyRowExpanded: Binding<Bool> {
-        Binding(
-            get: { true },
-            set: { if !$0 { withAnimation(.spring(duration: 0.3)) { keyboardActive = false } } }
-        )
     }
     #endif
 
@@ -218,9 +211,9 @@ struct StreamView: View {
                 onPassword: { session.sendUnlock(password: $0) },
                 onTypePassword: { withAnimation(.spring(duration: 0.3)) { keyboardActive = true } }
             )
-                .onHover { hoveringChrome = $0 }
-                .onDisappear { hoveringChrome = false }
-                .transition(.scale(scale: 0.9).combined(with: .opacity))
+            .onHover { hoveringChrome = $0 }
+            .onDisappear { hoveringChrome = false }
+            .transition(.scale(scale: 0.9).combined(with: .opacity))
         }
     }
 
@@ -299,6 +292,7 @@ struct StreamView: View {
     }
 
     private func exit() {
+        isExiting = true
         #if os(iOS)
         OrientationController.shared.set(.portrait)
         #endif
@@ -641,6 +635,28 @@ private struct LandscapeCornerChrome: View {
     @Namespace private var glass
 
     var body: some View {
+        ZStack(alignment: .topTrailing) {
+            if expanded {
+                // A tap anywhere else folds the stack instead of clicking through to the Mac.
+                Color.clear
+                    .contentShape(.rect)
+                    .onTapGesture(perform: toggleExpanded)
+                    .ignoresSafeArea()
+            }
+            stack
+                .padding(.top, 10)
+                .padding(.trailing, 10)
+        }
+        .font(.body.weight(.medium))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .onChange(of: keyboardActive) { _, active in
+            // The keyboard would cover the lower half of the stack.
+            if active { collapse() }
+        }
+        .onChange(of: isSplit) { collapse() }
+    }
+
+    private var stack: some View {
         GlassEffectContainer(spacing: 8) {
             VStack(spacing: 8) {
                 if expanded {
@@ -689,18 +705,15 @@ private struct LandscapeCornerChrome: View {
                 }
             }
         }
-        .font(.body.weight(.medium))
-        .padding(.top, 10)
-        .padding(.trailing, 10)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-        .onChange(of: keyboardActive) { _, active in
-            // The keyboard would cover the lower half of the stack.
-            if active { withAnimation(.spring(duration: 0.35, bounce: 0.2)) { expanded = false } }
-        }
     }
 
     private func toggleExpanded() {
         withAnimation(.spring(duration: 0.35, bounce: 0.2)) { expanded.toggle() }
+    }
+
+    private func collapse() {
+        guard expanded else { return }
+        toggleExpanded()
     }
 
     @ViewBuilder
@@ -951,45 +964,3 @@ private struct ChromeIconButtonStyle: ButtonStyle {
     }
 }
 #endif
-
-/// Local magnification of the stream (iPhone pinch): content point `c` is drawn at
-/// `center + (c - center) * scale + offset`.
-struct StreamZoom: Equatable {
-    static let maxScale: CGFloat = 4
-
-    var scale: CGFloat = 1
-    var offset: CGSize = .zero
-
-    var isZoomed: Bool { scale > 1.001 }
-
-    /// Maps a point on screen back to the unzoomed surface.
-    func contentPoint(_ point: CGPoint, in size: CGSize) -> CGPoint {
-        CGPoint(
-            x: size.width / 2 + (point.x - size.width / 2 - offset.width) / scale,
-            y: size.height / 2 + (point.y - size.height / 2 - offset.height) / scale
-        )
-    }
-
-    /// Scales by `factor`, keeping the content under `from` pinned under `to` (pinch + pan).
-    mutating func pinch(by factor: CGFloat, from: CGPoint, to: CGPoint, in size: CGSize) {
-        let anchor = contentPoint(from, in: size)
-        scale = min(max(scale * factor, 1), Self.maxScale)
-        let maxX = (scale - 1) * size.width / 2
-        let maxY = (scale - 1) * size.height / 2
-        offset = CGSize(
-            width: min(max(to.x - size.width / 2 - (anchor.x - size.width / 2) * scale, -maxX), maxX),
-            height: min(max(to.y - size.height / 2 - (anchor.y - size.height / 2) * scale, -maxY), maxY)
-        )
-    }
-
-    /// Pans the zoomed viewport smoothly without changing scale, clamped to the display edges.
-    mutating func pan(by delta: CGSize, in size: CGSize) {
-        guard isZoomed else { return }
-        let maxX = (scale - 1) * size.width / 2
-        let maxY = (scale - 1) * size.height / 2
-        offset = CGSize(
-            width: min(max(offset.width + delta.width, -maxX), maxX),
-            height: min(max(offset.height + delta.height, -maxY), maxY)
-        )
-    }
-}

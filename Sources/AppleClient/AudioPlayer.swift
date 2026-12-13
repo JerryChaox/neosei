@@ -9,12 +9,13 @@ final class AudioStreamPlayer: @unchecked Sendable {
     private let node = AVAudioPlayerNode()
     private let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
     private let lock = NSLock()
+    /// Playback is wanted; the engine itself may be down (interruption, route change, background).
     private var running = false
     private var muted = false
     private var queuedFrames: AVAudioFrameCount = 0
     /// Bumped whenever the node is stopped, so completions from flushed buffers are ignored.
     private var generation = 0
-    private var configObserver: NSObjectProtocol?
+    private var observers: [NSObjectProtocol] = []
     /// Used only from the media receive queue, which delivers frames serially.
     private lazy var aacDecoder = AACDecoder(output: format)
 
@@ -25,13 +26,26 @@ final class AudioStreamPlayer: @unchecked Sendable {
         engine.attach(node)
         engine.connect(node, to: engine.mainMixerNode, format: format)
         // Route changes (headphones, AirPlay) stop the engine; resume playback when that happens.
-        configObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
-        ) { [weak self] _ in self?.restartIfRunning() }
+        // Delivered on the main queue, where every other engine start and stop happens.
+        observers.append(NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self] _ in self?.resumeIfRunning() })
+        #if os(iOS)
+        // A call or Siri stops the engine too; the system says when playback may come back.
+        observers.append(NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance(), queue: .main
+        ) { [weak self] note in
+            guard let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  type == AVAudioSession.InterruptionType.ended.rawValue,
+                  let options = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt,
+                  AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume) else { return }
+            self?.resumeIfRunning()
+        })
+        #endif
     }
 
     deinit {
-        configObserver.map(NotificationCenter.default.removeObserver)
+        observers.forEach(NotificationCenter.default.removeObserver)
         engine.stop()
     }
 
@@ -45,22 +59,43 @@ final class AudioStreamPlayer: @unchecked Sendable {
 
     func start() {
         guard !lock.withLock({ running }) else { return }
+        lock.withLock { running = true }
+        resumeIfRunning()
+    }
+
+    /// Starts the engine when playback is wanted and it is down: on start, and again after an
+    /// interruption, a route change or a stretch in the background.
+    func resumeIfRunning() {
+        guard lock.withLock({ running }), !engine.isRunning else { return }
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
         try? session.setPreferredIOBufferDuration(0.005)
         try? session.setActive(true)
         #endif
+        lock.withLock {
+            generation &+= 1
+            queuedFrames = 0
+        }
+        node.stop()
         engine.prepare()
+        // Playing a node whose engine failed to start raises an Objective-C exception.
         guard (try? engine.start()) != nil else { return }
         node.play()
-        lock.withLock { running = true }
     }
 
     func stop() {
-        lock.withLock { running = false }
+        let wasRunning = lock.withLock {
+            defer { running = false }
+            return running
+        }
         flush()
         engine.stop()
+        #if os(iOS)
+        if wasRunning {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        #endif
     }
 
     func ingest(_ payload: Data, flags: MediaFlags) {
@@ -89,18 +124,7 @@ final class AudioStreamPlayer: @unchecked Sendable {
             queuedFrames = 0
         }
         node.stop()
-        if lock.withLock({ running }) { node.play() }
-    }
-
-    private func restartIfRunning() {
-        guard lock.withLock({ running }), !engine.isRunning else { return }
-        lock.withLock {
-            generation &+= 1
-            queuedFrames = 0
-        }
-        engine.prepare()
-        try? engine.start()
-        node.play()
+        if lock.withLock({ running }), engine.isRunning { node.play() }
     }
 
     private func makePCMBuffer(_ payload: Data) -> AVAudioPCMBuffer? {
@@ -146,6 +170,8 @@ private final class AACDecoder {
     }
 
     func decode(_ packet: Data) -> AVAudioPCMBuffer? {
+        // A zero-size compressed buffer raises.
+        guard !packet.isEmpty else { return nil }
         let input = AVAudioCompressedBuffer(format: inputFormat, packetCapacity: 1, maximumPacketSize: packet.count)
         packet.copyBytes(to: input.data.assumingMemoryBound(to: UInt8.self), count: packet.count)
         input.byteLength = UInt32(packet.count)
