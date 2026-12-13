@@ -3,7 +3,8 @@ import SharedCore
 import SwiftUI
 
 /// Glass key row riding the landscape keyboard: sticky modifiers, the keys a phone keyboard
-/// lacks, and the pointer-mode toggle. Its chevron dismisses the keyboard, and the row with it.
+/// lacks, and the pointer-mode toggle. Its keyboard button, the one Portrait Split shows, dismisses
+/// the keyboard and the row with it.
 struct KeyboardAccessoryBar: View {
     let session: ClientSession
     @Binding var mode: PointerMode
@@ -11,9 +12,6 @@ struct KeyboardAccessoryBar: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            Button("Hide Keyboard", systemImage: "chevron.compact.down") {
-                withAnimation(.spring(duration: 0.3)) { keyboardActive = false }
-            }
             // Hugs the keys when they fit (landscape, iPad); scrolls them on a narrow iPhone.
             ViewThatFits(in: .horizontal) {
                 AccessoryKeys(session: session)
@@ -27,6 +25,10 @@ struct KeyboardAccessoryBar: View {
             }
             .foregroundStyle(mode == .trackpad ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
             .contentTransition(.symbolEffect(.replace))
+            Button("Hide Keyboard", systemImage: "keyboard.chevron.compact.down") {
+                withAnimation(.spring(duration: 0.3)) { keyboardActive = false }
+            }
+            .foregroundStyle(.tint)
         }
         .labelStyle(.iconOnly)
         .buttonStyle(AccessoryKeyStyle(size: 36))
