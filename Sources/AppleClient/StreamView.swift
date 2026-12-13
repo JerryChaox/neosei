@@ -4,8 +4,6 @@ import SwiftUI
 struct StreamView: View {
     let mac: MacEntry
     let directory: MacDirectory
-    /// Returns the Mac's login password once the user passes Face ID / Touch ID.
-    let onRequestBiometricUnlock: (() async -> String?)?
     let onExit: () -> Void
 
     @State private var session: ClientSession
@@ -14,6 +12,8 @@ struct StreamView: View {
     @State private var fullMode: PointerMode = .touch
     @State private var splitMode: PointerMode = .touch
     @State private var keyboardActive = false
+    /// The unlock pill's own password field has the keyboard.
+    @State private var enteringPassword = false
     /// The bottom safe-area inset as it is without a keyboard, remembered while one is up.
     @State private var restingBottomInset: CGFloat = 0
     @State private var hoveringChrome = false
@@ -28,13 +28,11 @@ struct StreamView: View {
     init(
         mac: MacEntry,
         directory: MacDirectory,
-        onRequestBiometricUnlock: (() async -> String?)? = nil,
         onLearnedMacAddress: ((String, String) -> Void)? = nil,
         onExit: @escaping () -> Void
     ) {
         self.mac = mac
         self.directory = directory
-        self.onRequestBiometricUnlock = onRequestBiometricUnlock
         self.onExit = onExit
         let learnedMacAddress: @MainActor (String, String) -> Void = { hostID, macAddress in
             directory.recordMacAddress(macAddress, for: hostID)
@@ -127,7 +125,7 @@ struct StreamView: View {
                     session: session,
                     mode: mode.wrappedValue,
                     softKeyboard: keyboardActive,
-                    capturesKeyboard: !isPairing,
+                    capturesKeyboard: !isPairing && !enteringPassword,
                     hidesPointer: isStreaming,
                     obscuredBottom: layout.obscuredBottom,
                     resetZoomToken: resetZoomToken,
@@ -141,8 +139,6 @@ struct StreamView: View {
                     onToggleChrome: toggleChrome
                 )
                 .placed(in: layout.canvas)
-                unlockHUD
-                    .placed(in: layout.hud)
                 // Portrait Split docks one unified bar between the Mac screen and the trackpad, riding
                 // the keyboard while it is up; landscape shows its key row only above the keyboard.
                 if splitStream {
@@ -185,6 +181,9 @@ struct StreamView: View {
                     .placed(in: layout.content)
                     .transition(.opacity)
                 }
+                // Above the chrome: expanded, it covers the screen with a layer that swallows the first tap.
+                unlockHUD
+                    .placed(in: layout.hud)
             }
             .frame(width: layout.window.width, height: layout.window.height, alignment: .topLeading)
             .offset(x: -geo.safeAreaInsets.leading, y: -geo.safeAreaInsets.top)
@@ -211,7 +210,7 @@ struct StreamView: View {
             InputSurface(
                 session: session,
                 hideLocalCursor: isStreaming && !hoveringChrome,
-                capturesKeyboard: !isPairing,
+                capturesKeyboard: !isPairing && !enteringPassword,
                 onToggleChrome: toggleChrome
             )
             unlockHUD
@@ -223,24 +222,20 @@ struct StreamView: View {
 
     @ViewBuilder
     private var unlockHUD: some View {
-        if case let .streaming(hostName) = session.connectionState, session.hostIsLocked {
+        if case let .streaming(hostName) = session.connectionState {
             UnlockPill(
-                authenticate: biometricUnlockHandler(hostName: hostName),
-                onPassword: { session.sendUnlock(password: $0) },
-                onTypePassword: { withAnimation(.spring(duration: 0.3)) { keyboardActive = true } }
+                hostID: session.resolvedHostID ?? mac.hostID,
+                hostName: hostName.isEmpty ? mac.name : hostName,
+                isLocked: session.hostIsLocked,
+                isEntering: $enteringPassword,
+                isHovered: $hoveringChrome,
+                onPassword: { session.sendUnlock(password: $0) }
             )
-            .onHover { hoveringChrome = $0 }
-            .onDisappear { hoveringChrome = false }
-            .transition(.scale(scale: 0.9).combined(with: .opacity))
+            // The field replaces the Mac's keyboard for as long as it is up.
+            .onChange(of: enteringPassword) { _, entering in
+                if entering { keyboardActive = false }
+            }
         }
-    }
-
-    private func biometricUnlockHandler(hostName: String) -> (() async -> String?)? {
-        if let onRequestBiometricUnlock { return onRequestBiometricUnlock }
-        guard let hostID = session.resolvedHostID ?? mac.hostID,
-              MacPowerController.shared.hasSavedPassword(for: hostID) else { return nil }
-        let name = hostName.isEmpty ? mac.name : hostName
-        return { try? await MacPowerController.shared.authenticateAndFetchPassword(for: hostID, hostName: name) }
     }
 
     @ViewBuilder
@@ -539,7 +534,9 @@ struct StreamLayout {
 
     /// The part of the Mac screen still in view.
     var hud: CGRect {
-        CGRect(x: canvas.minX, y: canvas.minY, width: canvas.width, height: canvas.height - obscuredBottom)
+        // A keyboard the Mac isn't using (the unlock field's) obscures nothing, yet still covers the screen.
+        let bottom = min(canvas.maxY - obscuredBottom, visible.maxY)
+        return CGRect(x: canvas.minX, y: canvas.minY, width: canvas.width, height: max(bottom - canvas.minY, 0))
     }
 
     /// Upright, a short wide screen already gives the Mac a landscape canvas; a tall narrow one cannot.
@@ -618,60 +615,222 @@ private extension View {
 
 // MARK: - Unlock
 
-/// Shown over a locked Mac: one tap authenticates locally and sends the saved password. With
-/// none saved, a tap on iOS raises the keyboard to type it; a Mac's keyboard is already live.
+/// Floats over a locked Mac. With a saved password it asks for Face ID / Touch ID by itself and sends
+/// it; otherwise a tap turns it into a password field, and a password that unlocked the Mac can be kept.
 private struct UnlockPill: View {
-    let authenticate: (() async -> String?)?
+    let hostID: String?
+    let hostName: String
+    let isLocked: Bool
+    @Binding var isEntering: Bool
+    @Binding var isHovered: Bool
     let onPassword: (String) -> Void
-    let onTypePassword: () -> Void
 
-    @State private var authenticating = false
-
-    private static var symbol: String { MacPowerController.biometry.symbol }
-    private static var title: String {
-        let name = MacPowerController.biometry.name
-        return name == "Password" ? "Unlock" : "Unlock with \(name)"
+    private enum Phase: Equatable {
+        case resting, entering, unlocking, offer, saved
     }
 
+    @State private var phase = Phase.resting
+    @State private var password = ""
+    /// Sent and not yet known to be right: saved only if the Mac then unlocks.
+    @State private var candidate: String?
+    @State private var promptedThisLock = false
+    @State private var authenticating = false
+    /// The saved password was sent and the Mac stayed locked.
+    @State private var savedIsStale = false
+    @State private var rejections = 0
+    /// The one thing in flight: a prompt, an unlock being waited on, a pill about to leave. A lock change cancels it.
+    @State private var pending: Task<Void, Never>?
+    @FocusState private var focused: Bool
+    @Environment(\.scenePhase) private var scenePhase
+
+    private var vault: MacPowerController { .shared }
+    private var biometry: (name: String, symbol: String) { MacPowerController.biometry }
+    private var hasBiometry: Bool { biometry.name != "Password" }
+    private var hasSaved: Bool { hostID.map(vault.hasSavedPassword(for:)) ?? false }
+    private var usesSaved: Bool { hasSaved && !savedIsStale }
+
+    /// The host wakes a sleeping display before it types, and its lock state trails the unlock.
+    private static let unlockTimeout: Duration = .seconds(8)
+
     var body: some View {
-        if let authenticate {
-            Button {
-                guard !authenticating else { return }
-                authenticating = true
-                Task {
-                    let password = await authenticate()
-                    authenticating = false
-                    if let password, !password.isEmpty { onPassword(password) }
-                }
-            } label: {
-                HStack(spacing: 10) {
-                    if authenticating {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: Self.symbol)
-                    }
-                    Text(Self.title)
-                }
-                .font(.subheadline.weight(.medium))
-                .padding(.horizontal, 18)
-                .padding(.vertical, 11)
-                .contentShape(.capsule)
+        ZStack {
+            if isVisible {
+                content
+                    .font(.subheadline.weight(.medium))
+                    .glassEffect(.regular.interactive(), in: .capsule)
+                    .modifier(Shake(phase: CGFloat(rejections)))
+                    .onHover { isHovered = $0 }
+                    .onDisappear { isHovered = false }
+                    .transition(.scale(scale: 0.9).combined(with: .opacity))
             }
-            .buttonStyle(.plain)
-            .glassEffect(.regular.interactive(), in: .capsule)
-        } else {
-            let locked = Label("Locked", systemImage: "lock.fill")
-                .font(.subheadline.weight(.medium))
-                .padding(.horizontal, 18)
-                .padding(.vertical, 11)
-            #if os(iOS)
-            Button(action: onTypePassword) { locked.contentShape(.capsule) }
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .capsule)
-            #else
-            locked.glassEffect(.regular, in: .capsule)
-            #endif
         }
+        .animation(.spring(duration: 0.3), value: phase)
+        .animation(.spring(duration: 0.3), value: isVisible)
+        .animation(.linear(duration: 0.4), value: rejections)
+        .onChange(of: isLocked, initial: true) { _, locked in lockChanged(locked) }
+        .onChange(of: scenePhase) { promptIfDue() }
+        .onChange(of: phase) { _, phase in isEntering = phase == .entering }
+        .onDisappear {
+            pending?.cancel()
+            isEntering = false
+        }
+    }
+
+    private var isVisible: Bool {
+        isLocked || phase == .offer || phase == .saved
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch phase {
+        case .resting where usesSaved:
+            pill(biometry.symbol, hasBiometry ? "Unlock with \(biometry.name)" : "Unlock", busy: authenticating) {
+                unlockWithSaved(askedByUser: true)
+            }
+        case .resting:
+            pill("lock.fill", "Locked") { phase = .entering }
+        case .entering:
+            field
+        case .unlocking:
+            pill("lock.open.fill", "Unlocking", busy: true)
+        case .offer:
+            pill(biometry.symbol, hasBiometry ? "Use \(biometry.name)" : "Save Password", action: save)
+        case .saved:
+            pill("checkmark", "Saved")
+        }
+    }
+
+    private func pill(_ symbol: String, _ title: String, busy: Bool = false, action: (() -> Void)? = nil) -> some View {
+        Button {
+            action?()
+        } label: {
+            HStack(spacing: 10) {
+                if busy {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: symbol)
+                }
+                Text(title)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 11)
+            .contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .allowsHitTesting(action != nil && !busy)
+    }
+
+    private var field: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "lock.fill")
+            SecureField("Mac Password", text: $password)
+                .textFieldStyle(.plain)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .submitLabel(.go)
+                #endif
+                .focused($focused)
+                .onSubmit(submit)
+                .onAppear { focused = true }
+            Button(
+                password.isEmpty ? "Cancel" : "Unlock",
+                systemImage: password.isEmpty ? "xmark.circle.fill" : "arrow.right.circle.fill"
+            ) {
+                if password.isEmpty { phase = .resting } else { submit() }
+            }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.plain)
+            .font(.title3)
+            .foregroundStyle(password.isEmpty ? .secondary : .primary)
+        }
+        .padding(.leading, 18)
+        .padding(.trailing, 10)
+        .padding(.vertical, 8)
+        .frame(width: 260)
+    }
+
+    private func lockChanged(_ locked: Bool) {
+        pending?.cancel()
+        if locked {
+            promptedThisLock = false
+            savedIsStale = false
+            candidate = nil
+            phase = .resting
+            promptIfDue()
+        } else if candidate != nil, hostID != nil {
+            phase = .offer
+            // Declined by being left alone.
+            pending = Task {
+                try? await Task.sleep(for: .seconds(8))
+                if !Task.isCancelled { forget() }
+            }
+        } else {
+            forget()
+        }
+    }
+
+    /// Once per lock, and only in front of the user: the prompt itself takes the app out of `.active`.
+    private func promptIfDue() {
+        guard isLocked, scenePhase == .active, phase == .resting, usesSaved, !promptedThisLock else { return }
+        unlockWithSaved(askedByUser: false)
+    }
+
+    private func unlockWithSaved(askedByUser: Bool) {
+        guard let hostID, !authenticating else { return }
+        promptedThisLock = true
+        authenticating = true
+        pending = Task {
+            defer { authenticating = false }
+            do {
+                let saved = try await vault.authenticateAndFetchPassword(for: hostID, hostName: hostName)
+                if !Task.isCancelled { send(saved, keeping: false) }
+            } catch MacPowerController.VaultError.cancelled {
+            } catch {
+                // Biometry is off, locked out or its item is gone: the password still works.
+                if askedByUser, !Task.isCancelled { phase = .entering }
+            }
+        }
+    }
+
+    private func submit() {
+        guard !password.isEmpty else { return }
+        send(password, keeping: true)
+        password = ""
+    }
+
+    private func send(_ password: String, keeping: Bool) {
+        candidate = keeping ? password : nil
+        onPassword(password)
+        phase = .unlocking
+        pending?.cancel()
+        pending = Task {
+            try? await Task.sleep(for: Self.unlockTimeout)
+            guard !Task.isCancelled else { return }
+            // Still locked: the password was wrong.
+            if !keeping { savedIsStale = true }
+            candidate = nil
+            rejections += 1
+            phase = .entering
+        }
+    }
+
+    private func save() {
+        guard let hostID, let candidate else { return }
+        pending?.cancel()
+        guard (try? vault.savePassword(candidate, for: hostID)) != nil else { return forget() }
+        self.candidate = nil
+        phase = .saved
+        pending = Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            if !Task.isCancelled { forget() }
+        }
+    }
+
+    private func forget() {
+        candidate = nil
+        password = ""
+        phase = .resting
     }
 }
 

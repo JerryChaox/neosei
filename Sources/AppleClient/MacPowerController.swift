@@ -15,6 +15,8 @@ final class MacPowerController {
     enum VaultError: LocalizedError, Sendable {
         case emptyPassword
         case biometryFailed(String)
+        /// The user, the system or the app dismissed the prompt.
+        case cancelled
         case itemNotFound
         case keychainError(OSStatus)
 
@@ -22,6 +24,7 @@ final class MacPowerController {
             switch self {
             case .emptyPassword: "Password is empty."
             case let .biometryFailed(reason): reason
+            case .cancelled: "Cancelled."
             case .itemNotFound: "No saved password."
             case let .keychainError(status): SecCopyErrorMessageString(status, nil) as String? ?? "Keychain error \(status)."
             }
@@ -192,6 +195,8 @@ final class MacPowerController {
                 biometric ? .deviceOwnerAuthenticationWithBiometrics : .deviceOwnerAuthentication,
                 localizedReason: reason
             )
+        } catch let error as LAError where [.userCancel, .systemCancel, .appCancel].contains(error.code) {
+            throw VaultError.cancelled
         } catch {
             throw VaultError.biometryFailed(error.localizedDescription)
         }
