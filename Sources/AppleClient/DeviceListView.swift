@@ -580,11 +580,19 @@ struct DeviceListView: View {
     }
 
     var body: some View {
-        stage
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        GeometryReader { geo in
+            #if os(iOS)
+            let metrics = GalleryMetrics(compact: sizeClass == .compact, cornered: geo.safeAreaInsets.top < 20)
+            #else
+            let metrics = GalleryMetrics(compact: false, cornered: false)
+            #endif
+            stage(metrics, height: geo.size.height)
+                .overlay(alignment: .top) { topChrome(metrics) }
+        }
             .background { AmbientBackdrop(image: focusedMac.flatMap(previews.image(for:))) }
-            .overlay(alignment: .top) { topChrome }
             .overlay(alignment: .bottom) { tailscalePromptPill }
+            // The same dark stage as the stream, so opening a Mac never flashes white.
+            .preferredColorScheme(.dark)
             .sheet(isPresented: $showTailscale) {
                 TailscaleSheet(onlineMacCount: directory.onlineTailnetMacCount)
             }
@@ -671,55 +679,24 @@ struct DeviceListView: View {
 
     // MARK: Layout
 
-    @ViewBuilder
-    private var stage: some View {
-        #if os(iOS)
-        if sizeClass == .compact {
-            verticalStack
-        } else {
-            gallery
-        }
-        #else
-        gallery
-        #endif
-    }
-
-    private var verticalStack: some View {
+    private func stage(_ metrics: GalleryMetrics, height: CGFloat) -> some View {
         ScrollView {
-            if macs.count == 1, let mac = macs.first {
-                card(mac)
-                    .containerRelativeFrame(.vertical)
-            } else {
-                LazyVStack(spacing: 20) {
-                    ForEach(macs, content: card)
+            Group {
+                if macs.count == 1, let mac = macs.first {
+                    card(mac)
+                        .frame(maxWidth: 640)
+                } else {
+                    LazyVGrid(columns: metrics.columns, spacing: metrics.spacing) {
+                        ForEach(macs, content: card)
+                    }
                 }
-                .padding(.top, 76)
-                .padding(.bottom, 32)
             }
+            .padding(.vertical, metrics.spacing)
+            // One or two Macs sit centred like a showcase; more flow down from under the chrome.
+            .frame(maxWidth: .infinity, minHeight: macs.count <= 2 ? height - metrics.chromeHeight : nil)
+            .padding(.top, metrics.chromeHeight)
         }
-        .contentMargins(.horizontal, 20, for: .scrollContent)
-        .scrollIndicators(.hidden)
-        .refreshable {
-            directory.restartBrowsing()
-            previews.refresh(macs)
-            await tailscale.refreshNow()
-        }
-    }
-
-    private var gallery: some View {
-        ScrollView {
-            if macs.count == 1, let mac = macs.first {
-                card(mac)
-                    .frame(maxWidth: 640)
-                    .containerRelativeFrame(.vertical)
-            } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 300, maximum: 560), spacing: 32)], spacing: 32) {
-                    ForEach(macs, content: card)
-                }
-                .padding(.top, 88)
-            }
-        }
-        .contentMargins(.horizontal, 32, for: .scrollContent)
+        .contentMargins(.horizontal, metrics.edge, for: .scrollContent)
         .scrollIndicators(.hidden)
         .refreshable {
             directory.restartBrowsing()
@@ -811,7 +788,7 @@ struct DeviceListView: View {
 
     // MARK: Chrome
 
-    private var topChrome: some View {
+    private func topChrome(_ metrics: GalleryMetrics) -> some View {
         GlassEffectContainer(spacing: 12) {
             HStack {
                 #if os(iOS)
@@ -842,8 +819,8 @@ struct DeviceListView: View {
                     .glassEffect(.regular.interactive(), in: .circle)
             }
         }
-        .padding(.horizontal, 24)
-        .padding(.top, 12)
+        .padding(.horizontal, metrics.edge)
+        .padding(.top, metrics.chromeTop)
     }
 
     /// True when at least one Mac with a Tailscale route has already been probed and is unreachable,
@@ -937,6 +914,31 @@ struct DeviceListView: View {
     }
 }
 
+/// Margins shared by the chrome and the cards, so the title and the Add button line up with the grid.
+private struct GalleryMetrics {
+    let edge: CGFloat
+    let chromeTop: CGFloat
+    let spacing: CGFloat
+    let columns: [GridItem]
+
+    var chromeHeight: CGFloat { chromeTop + 44 }
+
+    /// `cornered`: no status bar above the page, so the title sits in the screen's own rounded corner.
+    init(compact: Bool, cornered: Bool) {
+        if compact {
+            edge = 20
+            chromeTop = cornered ? 18 : 12
+            spacing = 20
+            columns = [GridItem(.flexible())]
+        } else {
+            edge = cornered ? 36 : 32
+            chromeTop = cornered ? 28 : 12
+            spacing = 24
+            columns = [GridItem(.adaptive(minimum: 320, maximum: 560), spacing: 24)]
+        }
+    }
+}
+
 private struct StatusToast: Equatable {
     let title: String
     let succeeded: Bool
@@ -960,11 +962,12 @@ private struct PreviewCard: View {
     let image: PlatformImage?
     let action: () -> Void
 
-    private static let screenShape = RoundedRectangle(cornerRadius: 28, style: .continuous)
+    private static let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
 
     var body: some View {
         Button(action: action) {
-            Color(white: 0.1)
+            // With no picture yet, a sleeping display.
+            LinearGradient(colors: [Color(white: 0.13), Color(white: 0.08)], startPoint: .top, endPoint: .bottom)
                 .frame(maxWidth: .infinity)
                 .aspectRatio(16 / 10, contentMode: .fit)
                 .overlay {
@@ -974,18 +977,19 @@ private struct PreviewCard: View {
                             .scaledToFill()
                             .opacity(isOnline ? 1 : 0.55)
                             .saturation(isOnline ? 1 : 0.6)
-                    } else {
+                            .overlay { legibilityScrim }
+                    } else if !needsPairing {
                         Image(systemName: deviceSymbol)
                             .font(.system(size: 44, weight: .light))
                             .foregroundStyle(.white.opacity(0.25))
                     }
                 }
+                .clipShape(Self.shape)
+                .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+                .overlay { Self.shape.strokeBorder(.white.opacity(0.12), lineWidth: 0.5) }
                 .overlay {
-                    if needsPairing {
-                        trustScrim
-                    }
+                    if needsPairing { connectPill }
                 }
-                .clipShape(Self.screenShape)
                 .overlay(alignment: .topTrailing) {
                     if let activeClientName, !needsPairing, isOnline {
                         HStack(spacing: 6) {
@@ -1004,30 +1008,34 @@ private struct PreviewCard: View {
                     }
                 }
                 .overlay(alignment: .bottomLeading) { caption.padding(12) }
-                .padding(6)
-                .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 34, style: .continuous))
-                .shadow(color: .black.opacity(0.25), radius: 24, y: 12)
+                .contentShape(Self.shape)
         }
         .buttonStyle(PressScaleStyle())
         .accessibilityLabel(name)
     }
 
-    private var trustScrim: some View {
+    /// Keeps the caption readable over a bright wallpaper, and dims a Mac that still needs pairing.
+    private var legibilityScrim: some View {
         ZStack {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .opacity(0.65)
-            HStack(spacing: 6) {
-                Image(systemName: "hand.raised.fill")
-                Text("Connect")
-            }
-            .font(.subheadline.weight(.semibold))
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .fixedSize()
-            .glassEffect(.regular.interactive(), in: .capsule)
-            .shadow(color: .black.opacity(0.25), radius: 14, y: 6)
+            if needsPairing { Color.black.opacity(0.35) }
+            LinearGradient(
+                stops: [.init(color: .clear, location: 0.65), .init(color: .black.opacity(0.28), location: 1)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
         }
+    }
+
+    private var connectPill: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "hand.raised.fill")
+            Text("Connect")
+        }
+        .font(.subheadline.weight(.semibold))
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .fixedSize()
+        .glassEffect(.regular.interactive(), in: .capsule)
     }
 
     private var caption: some View {
@@ -1120,11 +1128,10 @@ private struct PressScaleStyle: ButtonStyle {
 
 private struct AmbientBackdrop: View {
     let image: PlatformImage?
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ZStack {
-            colorScheme == .dark ? Color.black : Color(white: 0.94)
+            Color(red: 10 / 255, green: 10 / 255, blue: 12 / 255)
             if let image {
                 Image(platformImage: image)
                     .resizable()
