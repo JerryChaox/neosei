@@ -500,7 +500,8 @@ final class DisplayMirror: @unchecked Sendable {
         lock.withLock { !mirroredDisplayIDs.isEmpty }
     }
 
-    /// Mirrors `physicalDisplayIDs` onto `masterDisplayID`. No-op when `physicalDisplayIDs` is empty (headless Mac).
+    /// Selects the virtual display's mode and mirrors `physicalDisplayIDs` onto it. A headless Mac has nothing to
+    /// mirror but still needs its mode chosen: left alone, WindowServer does not reliably pick the HiDPI one.
     @discardableResult
     func activate(
         masterDisplayID: CGDirectDisplayID,
@@ -510,7 +511,6 @@ final class DisplayMirror: @unchecked Sendable {
         hiDPI: Bool
     ) async -> Bool {
         let targets = physicalDisplayIDs.filter { $0 != masterDisplayID }
-        guard !targets.isEmpty else { return false }
 
         // WindowServer registers a freshly created CGVirtualDisplay asynchronously.
         for _ in 0..<20 {
@@ -553,14 +553,16 @@ final class DisplayMirror: @unchecked Sendable {
         }
         // Brief settle so WindowServer finalizes mirror bounds and SCShareableContent sees the mirror set.
         try? await Task.sleep(for: .milliseconds(150))
-        hostLog.info("Mirrored \(targets.count, privacy: .public) physical display(s) onto virtual display \(masterDisplayID, privacy: .public)")
+        if !targets.isEmpty {
+            hostLog.info("Mirrored \(targets.count, privacy: .public) physical display(s) onto virtual display \(masterDisplayID, privacy: .public)")
+        }
         return true
     }
 
     /// Re-applies the mirror set and selects the newly applied mode after a virtual display resize.
     func ensureMirrored(pixelWidth: Int, pixelHeight: Int, hiDPI: Bool) async {
         let (master, targets) = lock.withLock { (masterDisplayID, mirroredDisplayIDs) }
-        guard master != kCGNullDirectDisplay, !targets.isEmpty else { return }
+        guard master != kCGNullDirectDisplay else { return }
         // Give CGVirtualDisplay.applySettings a moment to publish the updated mode list.
         var preferredMode: CGDisplayMode?
         for attempt in 0..<8 {
