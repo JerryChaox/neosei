@@ -38,7 +38,13 @@ final class PowerManager {
         updateAssertions()
         lockObservers = [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)].map { name, locked in
             DistributedNotificationCenter.default().addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.isScreenLocked = locked }
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    // Reconcile against live CGSession state rather than blindly latching `true`:
+                    // macOS can post `screenIsLocked` for idle screen savers or missed unlock transitions.
+                    let actual = Self.queryScreenLocked()
+                    self.isScreenLocked = locked ? actual : false
+                }
             }
         }
     }
@@ -79,6 +85,32 @@ final class PowerManager {
         }
     }
 
+    /// Reconciles `isScreenLocked` directly against WindowServer's live `CGSessionCopyCurrentDictionary()`.
+    /// Returns the authoritative current lock state so stale/missed distributed notifications never linger.
+    @discardableResult
+    func refreshLockState() -> Bool {
+        let actual = Self.queryScreenLocked()
+        isScreenLocked = actual
+        return actual
+    }
+
+    /// Declares local user activity to wake the display and dismiss any password-free idle screen saver.
+    func wakeDisplay() {
+        IOPMAssertionDeclareUserActivity("Neosei remote wake" as CFString, kIOPMUserActiveLocal, &userActivityAssertion)
+    }
+
+    /// Wakes the display on client connect and checks whether the session is genuinely password-locked.
+    /// On headless Macs with an idle screen saver (no password required), macOS sets `CGSSessionScreenIsLocked`
+    /// while the screen saver is running and clears it within ~80ms of user activity (`kLWAskForPasswordScreenWasNotLocked`).
+    func wakeAndRefreshLockState() async -> Bool {
+        wakeDisplay()
+        if !refreshLockState() {
+            return false
+        }
+        try? await Task.sleep(for: .milliseconds(250))
+        return refreshLockState()
+    }
+
     private func lockScreen() {
         // What the Apple menu's Lock Screen calls; private, so resolved at runtime with the ⌃⌘Q shortcut as fallback.
         if let login = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/A/login", RTLD_LAZY),
@@ -87,10 +119,6 @@ final class PowerManager {
         } else {
             InputInjector.tap(12, flags: [.maskControl, .maskCommand])
         }
-    }
-
-    private func wakeDisplay() {
-        IOPMAssertionDeclareUserActivity("Neosei remote wake" as CFString, kIOPMUserActiveLocal, &userActivityAssertion)
     }
 
     private static func pmset(_ verb: String) {
@@ -127,8 +155,14 @@ final class PowerManager {
 
     // MARK: - System State
 
-    private static func queryScreenLocked() -> Bool {
-        (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
+    /// Authoritative screen-lock check from `CGSessionCopyCurrentDictionary()`.
+    /// Returns `true` ONLY when an on-console GUI session explicitly reports `CGSSessionScreenIsLocked == true`.
+    static func queryScreenLocked(sessionDictionary: [String: Any]? = CGSessionCopyCurrentDictionary() as? [String: Any]) -> Bool {
+        guard let dict = sessionDictionary else { return false }
+        if let onConsole = (dict["kCGSSessionOnConsoleKey"] as? NSNumber)?.boolValue, !onConsole {
+            return false
+        }
+        return (dict["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue == true
     }
 
     /// The MAC (`aa:bb:cc:dd:ee:ff`) of the `en*` interface carrying the LAN IPv4, else of the lowest active `en*`.

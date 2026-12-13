@@ -276,6 +276,10 @@ final class HostServer {
             reconfigure { await $0.resize(to: spec) }
         case let .input(event):
             input?.inject(event)
+            if power.isScreenLocked {
+                // If macOS dismissed an idle screen saver or unlocked without delivering a notification, sync promptly.
+                power.refreshLockState()
+            }
         case let .clipboard(text):
             clipboard.applyRemote(text)
         case let .powerAction(action):
@@ -305,6 +309,7 @@ final class HostServer {
     /// Answers a one-shot power request (no stream) with the host's state, then closes once that has flushed.
     private func finishPowerRequest(from source: ControlSession) {
         pendingConnections[ObjectIdentifier(source)] = nil
+        power.refreshLockState()
         source.send(hostState)
         Task {
             try? await Task.sleep(for: .milliseconds(250))
@@ -595,6 +600,10 @@ final class HostServer {
             return
         }
         input = InputInjector(displayID: handle.displayID)
+
+        // Wake the display / dismiss any password-free idle screen saver before reporting initial lock state.
+        _ = await power.wakeAndRefreshLockState()
+        guard source === session, display === handle else { return }
 
         let active = DisplaySpec(
             pixelWidth: Int(handle.pixelWidth),

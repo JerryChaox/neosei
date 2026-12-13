@@ -79,24 +79,32 @@ final class InputInjector {
         switch action {
         case .move:
             if leftDown {
-                postMouse(.leftMouseDragged, button: .left, delta: delta)
+                postMouse(.leftMouseDragged, button: .left, clickCount: max(lastClick.count, 1), delta: delta)
             } else if rightDown {
-                postMouse(.rightMouseDragged, button: .right, delta: delta)
+                postMouse(.rightMouseDragged, button: .right, clickCount: 1, delta: delta)
             } else {
-                postMouse(.mouseMoved, button: .left, delta: delta)
+                postMouse(.mouseMoved, button: .left, clickCount: 0, delta: delta)
             }
         case .down:
+            if rightDown {
+                rightDown = false
+                postMouse(.rightMouseUp, button: .right, clickCount: 1)
+            }
             leftDown = true
             postMouse(.leftMouseDown, button: .left, clickCount: registerClick())
         case .up:
             leftDown = false
-            postMouse(.leftMouseUp, button: .left, clickCount: lastClick.count)
+            postMouse(.leftMouseUp, button: .left, clickCount: max(lastClick.count, 1))
         case .rightDown:
+            if leftDown {
+                leftDown = false
+                postMouse(.leftMouseUp, button: .left, clickCount: max(lastClick.count, 1))
+            }
             rightDown = true
-            postMouse(.rightMouseDown, button: .right)
+            postMouse(.rightMouseDown, button: .right, clickCount: 1)
         case .rightUp:
             rightDown = false
-            postMouse(.rightMouseUp, button: .right)
+            postMouse(.rightMouseUp, button: .right, clickCount: 1)
         case .scroll:
             let event = CGEvent(
                 scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
@@ -111,7 +119,9 @@ final class InputInjector {
 
     private func postMouse(_ type: CGEventType, button: CGMouseButton, clickCount: Int64 = 1, delta: CGVector = .zero) {
         let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: cursor, mouseButton: button)
-        event?.setIntegerValueField(.mouseEventClickState, value: clickCount)
+        if clickCount > 0 {
+            event?.setIntegerValueField(.mouseEventClickState, value: clickCount)
+        }
         if delta != .zero {
             let total = CGVector(dx: deltaCarry.dx + delta.dx, dy: deltaCarry.dy + delta.dy)
             let whole = CGVector(dx: total.dx.rounded(.towardZero), dy: total.dy.rounded(.towardZero))
