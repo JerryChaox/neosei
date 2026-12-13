@@ -11,7 +11,6 @@ struct StreamView: View {
     @State private var session: ClientSession
     @State private var mode: PointerMode = .touch
     @State private var keyboardActive = false
-    @State private var accessoryExpanded = false
     @State private var isSplit = false
     @State private var hoveringChrome = false
     @State private var chromeHidden = false
@@ -77,6 +76,9 @@ struct StreamView: View {
                     onZoomStateChanged: { zoomed in
                         withAnimation(.spring(duration: 0.25)) { isZoomed = zoomed }
                     },
+                    onSoftKeyboardChanged: { active in
+                        withAnimation(.spring(duration: 0.3)) { keyboardActive = active }
+                    },
                     onToggleChrome: toggleChrome
                 )
                 .frame(width: layout.canvas.width, height: layout.canvas.height)
@@ -110,7 +112,6 @@ struct StreamView: View {
             }
             .onChange(of: layout.isSplit, initial: true) { _, split in
                 isSplit = split
-                accessoryExpanded = keyboardActive
             }
         }
         .ignoresSafeArea(edges: Self.fullBleedEdges)
@@ -149,9 +150,6 @@ struct StreamView: View {
             UIApplication.shared.isIdleTimerDisabled = false
             OrientationController.shared.set(.portrait)
         }
-        .onChange(of: keyboardActive) { _, active in
-            if active { withAnimation(.spring(duration: 0.3)) { accessoryExpanded = true } }
-        }
         #else
         .toolbar(removing: .title)
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
@@ -165,8 +163,8 @@ struct StreamView: View {
     }
 
     #if os(iOS)
-    /// Portrait Split docks one unified bar between the Mac screen and the trackpad; landscape
-    /// keeps the collapsible key row at the bottom. Either rides the keyboard while it is up.
+    /// Portrait Split docks one unified bar between the Mac screen and the trackpad, riding the
+    /// keyboard while it is up; landscape shows its key row only above the keyboard.
     private var accessoryBar: some View {
         GeometryReader { geo in
             let layout = StreamLayout(geo, keyboardActive: keyboardActive)
@@ -187,12 +185,12 @@ struct StreamView: View {
                 .padding(.top, keyboardActive ? 0 : layout.canvas.height)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: keyboardActive ? .bottom : .top)
                 .transition(.opacity)
-            } else if isStreaming, keyboardActive || (accessoryExpanded && !chromeHidden) {
+            } else if isStreaming, keyboardActive {
                 KeyboardAccessoryBar(
                     session: session,
                     mode: $mode,
                     keyboardActive: $keyboardActive,
-                    expanded: $accessoryExpanded
+                    expanded: keyRowExpanded
                 )
                 .padding(.horizontal, 8)
                 .frame(height: 60)
@@ -201,6 +199,14 @@ struct StreamView: View {
             }
         }
         .animation(.spring(duration: 0.3), value: keyboardActive)
+    }
+
+    /// The landscape key row lives and dies with the keyboard: its Hide chevron dismisses both.
+    private var keyRowExpanded: Binding<Bool> {
+        Binding(
+            get: { true },
+            set: { if !$0 { withAnimation(.spring(duration: 0.3)) { keyboardActive = false } } }
+        )
     }
     #endif
 

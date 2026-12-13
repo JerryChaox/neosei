@@ -1,5 +1,8 @@
 import SharedCore
 import SwiftUI
+#if os(iOS)
+import UIKit.UIGestureRecognizerSubclass
+#endif
 
 enum PointerMode {
     case touch
@@ -76,6 +79,7 @@ struct IOSStreamCanvas: UIViewRepresentable {
     let resetZoomToken: Int
     let onMetrics: (ViewportMetrics) -> Void
     let onZoomStateChanged: (Bool) -> Void
+    let onSoftKeyboardChanged: (Bool) -> Void
     let onToggleChrome: () -> Void
 
     func makeUIView(context: Context) -> StreamCanvasView {
@@ -90,6 +94,7 @@ struct IOSStreamCanvas: UIViewRepresentable {
         view.softKeyboard = softKeyboard
         view.onMetrics = onMetrics
         view.onZoomStateChanged = onZoomStateChanged
+        view.onSoftKeyboardChanged = onSoftKeyboardChanged
         view.onToggleChrome = onToggleChrome
         view.applyResetToken(resetZoomToken)
     }
@@ -102,9 +107,14 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
     }
     var onMetrics: ((ViewportMetrics) -> Void)?
     var onZoomStateChanged: ((Bool) -> Void)?
+    var onSoftKeyboardChanged: ((Bool) -> Void)?
     var onToggleChrome: (() -> Void)?
     var softKeyboard = false {
-        didSet { if softKeyboard != oldValue { claimKeyboard() } }
+        didSet {
+            guard softKeyboard != oldValue else { return }
+            // Take the keyboard back only from our own proxy, never from a field that took it over.
+            if softKeyboard || keyboardProxy.isFirstResponder { claimKeyboard() }
+        }
     }
 
     private let scrollView = UIScrollView()
@@ -112,6 +122,8 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
     private let keyboardProxy = KeyboardProxyView()
     private let trackpad = TrackpadGestures()
     private let remoteScroll = UIPanGestureRecognizer()
+    /// Resets the zoom, so it only competes with the two-finger right click while zoomed.
+    private let twoFingerDoubleTap = UITapGestureRecognizer()
     /// Direct Touch recognizers; Trackpad mode swaps them for `trackpad`'s.
     private var touchRecognizers: [UIGestureRecognizer] = []
     private var isTouchDragging = false
@@ -146,7 +158,7 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
         let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleTwoFingerTap))
         twoFingerTap.numberOfTouchesRequired = 2
-        let twoFingerDoubleTap = UITapGestureRecognizer(target: self, action: #selector(resetZoom))
+        twoFingerDoubleTap.addTarget(self, action: #selector(resetZoom))
         twoFingerDoubleTap.numberOfTouchesRequired = 2
         twoFingerDoubleTap.numberOfTapsRequired = 2
         twoFingerTap.require(toFail: twoFingerDoubleTap)
@@ -160,6 +172,12 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         remoteScroll.minimumNumberOfTouches = 2
         remoteScroll.maximumNumberOfTouches = 2
         remoteScroll.delegate = self
+        // Fingers land a few milliseconds apart: a tap waits for every gesture with more fingers to fail.
+        tap.require(toFail: twoFingerTap)
+        tap.require(toFail: threeFingerTap)
+        tap.require(toFail: remoteScroll)
+        twoFingerTap.require(toFail: threeFingerTap)
+        twoFingerTap.require(toFail: remoteScroll)
         touchRecognizers = [tap, twoFingerTap, longPress, pan]
         [tap, twoFingerTap, twoFingerDoubleTap, threeFingerTap, longPress, pan, remoteScroll].forEach(addGestureRecognizer)
 
@@ -170,7 +188,7 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         }
         trackpad.install(on: self)
         trackpad.secondaryTap.require(toFail: twoFingerDoubleTap)
-        threeFingerTap.require(toFail: trackpad.swipe)
+        trackpad.attachThreeFingerTap(threeFingerTap)
         if let pinch = scrollView.pinchGestureRecognizer {
             remoteScroll.require(toFail: pinch)
             trackpad.scroll.require(toFail: pinch)
@@ -178,6 +196,7 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         }
 
         keyboardProxy.session = { [weak self] in self?.session }
+        keyboardProxy.onEndEditing = { [weak self] in self?.softKeyboardEnded() }
         addSubview(keyboardProxy)
         updateGestureRouting()
     }
@@ -228,6 +247,16 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         }
     }
 
+    /// The system took the keyboard away while we still wanted it (iPad's dismiss key, another
+    /// field taking focus). A hardware keyboard hiding it leaves the proxy editing, so is not this.
+    private func softKeyboardEnded() {
+        Task { @MainActor [weak self] in
+            guard let self, self.softKeyboard, self.window != nil, !self.keyboardProxy.isFirstResponder else { return }
+            self.softKeyboard = false
+            self.onSoftKeyboardChanged?(false)
+        }
+    }
+
     private func reportMetrics() {
         guard let screen = window?.windowScene?.screen, bounds.width > 0, bounds.height > 0 else { return }
         let metrics = ViewportMetrics(
@@ -265,6 +294,7 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         trackpad.isEnabled = !touch
         trackpad.isScrollEnabled = !zoomed
         remoteScroll.isEnabled = touch && !zoomed
+        twoFingerDoubleTap.isEnabled = zoomed
         scrollView.panGestureRecognizer.isEnabled = zoomed
         if zoomed != lastReportedZoomed {
             lastReportedZoomed = zoomed
@@ -399,6 +429,9 @@ final class TrackpadGestures: NSObject, UIGestureRecognizerDelegate {
     let pan = UIPanGestureRecognizer()
     let scroll = UIPanGestureRecognizer()
     let swipe = UIPanGestureRecognizer()
+    /// Tells a lone finger from the trailing finger of a two- or three-finger gesture: fingers
+    /// land and lift tens of milliseconds apart, and that stray must not click, move or drag.
+    private let tracker = TouchClusterTracker()
 
     private var lastTapUp: (time: TimeInterval, location: CGPoint)?
     /// A finger landed right after a tap, on the same spot: if it moves, it drags.
@@ -407,10 +440,17 @@ final class TrackpadGestures: NSObject, UIGestureRecognizerDelegate {
     private var holdSample: (time: TimeInterval, location: CGPoint)?
     private var scrollRemainder: CGPoint = .zero
     private var swipeFired = false
+    private var lastRightClickTime: TimeInterval = 0
+    private var lastScrollOrSwipeEndTime: TimeInterval = 0
 
     private static let tapDragInterval: TimeInterval = 0.30
     private static let tapDragRadius: CGFloat = 44
     private static let swipeDistance: CGFloat = 44
+    // Quiet periods after a multi-finger gesture before one finger may act again.
+    private static let leftClickAfterMultiTouch: TimeInterval = 0.14
+    private static let leftClickAfterRightClick: TimeInterval = 0.18
+    private static let rightClickAfterScroll: TimeInterval = 0.12
+    private static let dragAfterMultiTouch: TimeInterval = 0.25
 
     override init() {
         super.init()
@@ -418,32 +458,48 @@ final class TrackpadGestures: NSObject, UIGestureRecognizerDelegate {
         secondaryTap.numberOfTouchesRequired = 2
         secondaryTap.addTarget(self, action: #selector(handleSecondaryTap))
         hold.minimumPressDuration = 0.45
+        hold.numberOfTouchesRequired = 1
         hold.addTarget(self, action: #selector(handleHold))
         pan.maximumNumberOfTouches = 1
         pan.addTarget(self, action: #selector(handlePan))
-        pan.delegate = self
         scroll.minimumNumberOfTouches = 2
         scroll.maximumNumberOfTouches = 2
         scroll.addTarget(self, action: #selector(handleScroll))
-        scroll.delegate = self
         swipe.minimumNumberOfTouches = 3
         swipe.maximumNumberOfTouches = 3
         swipe.addTarget(self, action: #selector(handleSwipe))
+        recognizers.forEach { $0.delegate = self }
+
+        // A tap waits for every gesture with more fingers to fail; each fails as its touches lift,
+        // so a plain tap is not delayed.
+        tap.require(toFail: secondaryTap)
+        tap.require(toFail: scroll)
+        tap.require(toFail: swipe)
+        secondaryTap.require(toFail: scroll)
+        secondaryTap.require(toFail: swipe)
+        tracker.onMultiTouchDetected = { [weak self] in self?.resetDrag() }
     }
 
     func install(on view: UIView) {
         recognizers.forEach(view.addGestureRecognizer)
     }
 
-    private var recognizers: [UIGestureRecognizer] { [tap, secondaryTap, hold, pan, scroll, swipe] }
+    /// The host's three-finger tap yields to a swipe and outranks the one- and two-finger taps.
+    func attachThreeFingerTap(_ chromeTap: UITapGestureRecognizer) {
+        chromeTap.require(toFail: swipe)
+        tap.require(toFail: chromeTap)
+        secondaryTap.require(toFail: chromeTap)
+    }
+
+    private var recognizers: [UIGestureRecognizer] { [tracker, tap, secondaryTap, hold, pan, scroll, swipe] }
 
     private func applyEnabled() {
         recognizers.forEach { $0.isEnabled = isEnabled }
         scroll.isEnabled = isEnabled && isScrollEnabled
         if !isEnabled {
-            dragArmed = false
-            lastTapUp = nil
-            endDrag()
+            lastRightClickTime = 0
+            lastScrollOrSwipeEndTime = 0
+            resetDrag()
         }
     }
 
@@ -477,10 +533,81 @@ final class TrackpadGestures: NSObject, UIGestureRecognizerDelegate {
         send(.up)
     }
 
+    /// Releases the left button and forgets any tap-and-drag in the making.
+    private func resetDrag() {
+        dragArmed = false
+        lastTapUp = nil
+        endDrag()
+    }
+
+    // MARK: Guards
+
+    private var isMultiFingerGestureActive: Bool { scroll.isActive || swipe.isActive }
+
+    /// One finger, alone in its touch cluster, with no multi-finger gesture running.
+    private var isSingleFinger: Bool {
+        tracker.activeTouchCount <= 1 && tracker.peakTouchesInCluster <= 1
+            && !isMultiFingerGestureActive && isAvailable()
+    }
+
+    private var canLeftClick: Bool {
+        let now = Self.now
+        return isAvailable() && tracker.activeTouchCount == 0 && tracker.effectivePeakTouches == 1
+            && !isMultiFingerGestureActive
+            && now - tracker.lastMultiTouchEndTime >= Self.leftClickAfterMultiTouch
+            && now - lastRightClickTime >= Self.leftClickAfterRightClick
+    }
+
+    private var canRightClick: Bool {
+        isAvailable() && tracker.effectivePeakTouches == 2 && !isMultiFingerGestureActive
+            && Self.now - lastScrollOrSwipeEndTime >= Self.rightClickAfterScroll
+    }
+
+    private var canScroll: Bool {
+        tracker.peakTouchesInCluster <= 2 && !swipe.isActive && isAvailable() && scroll.numberOfTouches == 2
+    }
+
+    func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
+        if g === tap { return canLeftClick }
+        if g === secondaryTap { return canRightClick }
+        if g === scroll { return canScroll }
+        if g === pan, !(pan.numberOfTouches == 1 && isSingleFinger) {
+            dragArmed = false
+            endDrag()
+            return false
+        }
+        if g === hold, !(hold.numberOfTouches == 1 && isSingleFinger) {
+            holdSample = nil
+            endDrag()
+            return false
+        }
+        return true
+    }
+
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if g === pan {
+            // A finger joining others is never the cursor finger.
+            guard tracker.isAlone(touch), !isMultiFingerGestureActive else {
+                resetDrag()
+                return false
+            }
+            armDrag(for: touch)
+        } else if g === hold, !isSingleFinger {
+            holdSample = nil
+            endDrag()
+            return false
+        }
+        return true
+    }
+
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        g === tracker || other === tracker || (g === scroll && other === simultaneousPartner)
+    }
+
     // MARK: One finger
 
     @objc private func handleTap(_ g: UITapGestureRecognizer) {
-        guard isAvailable() else { return }
+        guard canLeftClick else { return }
         send(.down)
         send(.up)
         dragArmed = false
@@ -488,17 +615,18 @@ final class TrackpadGestures: NSObject, UIGestureRecognizerDelegate {
     }
 
     /// Arms tap-and-drag from the touch-down time, so a slow start to the drag still counts.
-    func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        guard g === pan else { return true }
-        if let last = lastTapUp {
-            let location = touch.location(in: g.view)
-            dragArmed = Self.now - last.time <= Self.tapDragInterval
-                && hypot(location.x - last.location.x, location.y - last.location.y) <= Self.tapDragRadius
-            lastTapUp = nil
-        } else {
+    private func armDrag(for touch: UITouch) {
+        guard let last = lastTapUp else {
             dragArmed = false
+            return
         }
-        return true
+        let now = Self.now
+        let location = touch.location(in: pan.view)
+        dragArmed = now - last.time <= Self.tapDragInterval
+            && hypot(location.x - last.location.x, location.y - last.location.y) <= Self.tapDragRadius
+            && now - tracker.lastMultiTouchEndTime >= Self.dragAfterMultiTouch
+            && now - lastRightClickTime >= Self.dragAfterMultiTouch
+        lastTapUp = nil
     }
 
     @objc private func handlePan(_ g: UIPanGestureRecognizer) {
@@ -506,7 +634,7 @@ final class TrackpadGestures: NSObject, UIGestureRecognizerDelegate {
         case .began, .changed:
             let t = g.translation(in: g.view)
             g.setTranslation(.zero, in: g.view)
-            guard isAvailable() else {
+            guard g.numberOfTouches == 1, isSingleFinger else {
                 dragArmed = false
                 endDrag()
                 return
@@ -526,11 +654,15 @@ final class TrackpadGestures: NSObject, UIGestureRecognizerDelegate {
         let location = g.location(in: g.view)
         let now = Self.now
         switch g.state {
-        case .began:
-            guard isAvailable() else { return }
-            beginDrag()
-        case .changed:
-            if isDragging, let last = holdSample {
+        case .began, .changed:
+            guard g.numberOfTouches == 1, isSingleFinger else {
+                holdSample = nil
+                endDrag()
+                return
+            }
+            if g.state == .began {
+                beginDrag()
+            } else if isDragging, let last = holdSample {
                 let dx = location.x - last.location.x
                 let dy = location.y - last.location.y
                 move(dx: dx, dy: dy, speed: hypot(dx, dy) / max(now - last.time, 1.0 / 240))
@@ -546,35 +678,37 @@ final class TrackpadGestures: NSObject, UIGestureRecognizerDelegate {
     // MARK: Two fingers
 
     @objc private func handleSecondaryTap() {
-        guard isAvailable() else { return }
+        guard canRightClick else { return }
+        resetDrag()
+        lastRightClickTime = Self.now
         send(.rightDown)
         send(.rightUp)
     }
 
     /// Natural scrolling; the host scrolls in whole pixels, so fractions carry over to the next event.
     @objc private func handleScroll(_ g: UIPanGestureRecognizer) {
-        guard g.state == .began || g.state == .changed else { return }
-        if g.state == .began {
-            endDrag()
+        switch g.state {
+        case .began:
+            resetDrag()
             scrollRemainder = .zero
+            fallthrough
+        case .changed:
+            let t = g.translation(in: g.view)
+            g.setTranslation(.zero, in: g.view)
+            guard canScroll else { return }
+            let v = g.velocity(in: g.view)
+            let gain = Self.gain(forSpeed: hypot(v.x, v.y))
+            scrollRemainder.x += t.x * gain
+            scrollRemainder.y += t.y * gain
+            let dx = scrollRemainder.x.rounded(.towardZero)
+            let dy = scrollRemainder.y.rounded(.towardZero)
+            guard dx != 0 || dy != 0 else { return }
+            scrollRemainder.x -= dx
+            scrollRemainder.y -= dy
+            send(.scroll, dx: dx, dy: dy)
+        default:
+            lastScrollOrSwipeEndTime = Self.now
         }
-        let t = g.translation(in: g.view)
-        g.setTranslation(.zero, in: g.view)
-        guard isAvailable() else { return }
-        let v = g.velocity(in: g.view)
-        let gain = Self.gain(forSpeed: hypot(v.x, v.y))
-        scrollRemainder.x += t.x * gain
-        scrollRemainder.y += t.y * gain
-        let dx = scrollRemainder.x.rounded(.towardZero)
-        let dy = scrollRemainder.y.rounded(.towardZero)
-        guard dx != 0 || dy != 0 else { return }
-        scrollRemainder.x -= dx
-        scrollRemainder.y -= dy
-        send(.scroll, dx: dx, dy: dy)
-    }
-
-    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        g === scroll && other === simultaneousPartner
     }
 
     // MARK: Three fingers
@@ -583,7 +717,7 @@ final class TrackpadGestures: NSObject, UIGestureRecognizerDelegate {
     @objc private func handleSwipe(_ g: UIPanGestureRecognizer) {
         switch g.state {
         case .began:
-            endDrag()
+            resetDrag()
             swipeFired = false
             fallthrough
         case .changed:
@@ -598,9 +732,93 @@ final class TrackpadGestures: NSObject, UIGestureRecognizerDelegate {
             }
             session()?.sendSystemGesture(action)
         default:
-            break
+            if swipeFired { lastScrollOrSwipeEndTime = Self.now }
         }
     }
+}
+
+/// Passive observer of every finger on a trackpad surface. It never blocks or delays another
+/// recognizer; it only knows how many fingers are down and how many the current touch cluster
+/// (first finger down until the last one lifts) peaked at.
+private final class TouchClusterTracker: UIGestureRecognizer {
+    var onMultiTouchDetected: (() -> Void)?
+    private(set) var peakTouchesInCluster = 0
+    private(set) var lastCompletedClusterPeak = 0
+    /// Uptime at which the last cluster of two or more fingers lifted.
+    private(set) var lastMultiTouchEndTime: TimeInterval = 0
+    private var activeTouches: Set<UITouch> = []
+
+    init() {
+        super.init(target: nil, action: nil)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+    }
+
+    var activeTouchCount: Int {
+        prune()
+        return activeTouches.count
+    }
+
+    /// The peak of the cluster in progress, or of the one that just ended.
+    var effectivePeakTouches: Int {
+        activeTouchCount > 0 ? peakTouchesInCluster : lastCompletedClusterPeak
+    }
+
+    func isAlone(_ touch: UITouch) -> Bool {
+        prune()
+        return activeTouches.subtracting([touch]).isEmpty
+    }
+
+    /// Recognizers hear about a lifted finger in no guaranteed order; the touch's own phase is
+    /// already final, so a query made before our callback still sees the truth.
+    private func prune() {
+        guard !activeTouches.isEmpty else { return }
+        activeTouches = activeTouches.filter { $0.phase != .ended && $0.phase != .cancelled }
+        if activeTouches.isEmpty { completeCluster() }
+    }
+
+    private func completeCluster() {
+        guard peakTouchesInCluster > 0 else { return }
+        lastCompletedClusterPeak = peakTouchesInCluster
+        if peakTouchesInCluster >= 2 { lastMultiTouchEndTime = ProcessInfo.processInfo.systemUptime }
+        peakTouchesInCluster = 0
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        prune()
+        activeTouches.formUnion(touches)
+        let wasMultiTouch = peakTouchesInCluster >= 2
+        peakTouchesInCluster = max(peakTouchesInCluster, activeTouches.count)
+        if !wasMultiTouch, peakTouchesInCluster >= 2 { onMultiTouchDetected?() }
+        state = state == .possible ? .began : .changed
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        finish(touches, as: .ended)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        finish(touches, as: .cancelled)
+    }
+
+    private func finish(_ touches: Set<UITouch>, as finalState: UIGestureRecognizer.State) {
+        activeTouches.subtract(touches)
+        prune()
+        guard activeTouches.isEmpty else { return }
+        completeCluster()
+        state = finalState
+    }
+
+    override func reset() {
+        super.reset()
+        activeTouches.removeAll()
+        completeCluster()
+    }
+
+    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
 }
 
 /// Dedicated trackpad for the lower half of iPhone Portrait Split.
@@ -636,7 +854,7 @@ final class TrackpadSurfaceView: UIView {
         trackpad.install(on: self)
         let chromeTap = UITapGestureRecognizer(target: self, action: #selector(handleChromeTap))
         chromeTap.numberOfTouchesRequired = 3
-        chromeTap.require(toFail: trackpad.swipe)
+        trackpad.attachThreeFingerTap(chromeTap)
         addGestureRecognizer(chromeTap)
     }
 
@@ -703,6 +921,7 @@ private enum HardwareKeyboard {
 /// IMEs (Pinyin, emoji, dictation) compose normally; only committed text is sent to the host.
 private final class KeyboardProxyView: UITextView, UITextViewDelegate {
     var session: () -> ClientSession? = { nil }
+    var onEndEditing: (() -> Void)?
     private var dictationFlush: Task<Void, Never>?
 
     init() {
@@ -767,6 +986,10 @@ private final class KeyboardProxyView: UITextView, UITextViewDelegate {
     override func resignFirstResponder() -> Bool {
         flush()
         return super.resignFirstResponder()
+    }
+
+    func textViewDidEndEditing(_ textView: UITextView) {
+        onEndEditing?()
     }
 
     func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText: String) -> Bool {
