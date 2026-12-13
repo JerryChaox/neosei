@@ -47,6 +47,11 @@ final class MacPowerController {
         }
     }()
 
+    /// Whether a prompt right now would be Face ID / Touch ID rather than the device passcode.
+    static var biometryIsReady: Bool {
+        LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+    }
+
     private static let vaultService = "com.jerrychaox.neosei.mac-unlock"
     private static let vaultIndexKey = "neosei.biometricVaultHostIDs"
     private nonisolated static let timeout: Duration = .seconds(3)

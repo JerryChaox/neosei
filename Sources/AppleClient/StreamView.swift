@@ -736,10 +736,13 @@ private struct UnlockPill: View {
                 .focused($focused)
                 .onSubmit(submit)
                 .onAppear { focused = true }
-                // Focus gone elsewhere (a click on the Mac, the keyboard dismissed): hand the keyboard back.
+                #if os(macOS)
+                // A click on the Mac takes focus away: hand the keyboard back with it. Not on iOS, where
+                // the system's own password sheet takes focus too.
                 .onChange(of: focused) { was, now in
                     if was, !now, phase == .entering { phase = .resting }
                 }
+                #endif
             Button(
                 password.isEmpty ? "Cancel" : "Unlock",
                 systemImage: password.isEmpty ? "xmark.circle.fill" : "arrow.right.circle.fill"
@@ -780,8 +783,8 @@ private struct UnlockPill: View {
     /// Once per lock, and only in front of the user: the prompt itself takes the app out of `.active`.
     /// Without biometry it would be a passcode dialog nobody asked for.
     private func promptIfDue() {
-        guard isLocked, promptsUnasked, hasBiometry, scenePhase == .active, phase == .resting, usesSaved,
-              !promptedThisLock else { return }
+        guard isLocked, promptsUnasked, scenePhase == .active, phase == .resting, usesSaved, !promptedThisLock,
+              MacPowerController.biometryIsReady else { return }
         unlockWithSaved(askedByUser: false)
     }
 

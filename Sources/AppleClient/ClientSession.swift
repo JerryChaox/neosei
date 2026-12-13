@@ -49,7 +49,7 @@ final class ClientSession {
         didSet { audioPlayer.isMuted = isMuted }
     }
     private(set) var hostIsLocked = false
-    /// The lock was asked for from this device: unlocking it unasked would undo that.
+    /// The lock was asked for from this device: unlocking it unasked would undo that. Outlives a reconnect.
     private(set) var lockedFromHere = false
     private(set) var hostKeepAwake = false
     private(set) var hostMacAddress: String?
@@ -595,7 +595,6 @@ final class ClientSession {
     private func teardown() {
         stopClipboardMonitoring()
         hostIsLocked = false
-        lockedFromHere = false
         hostKeepAwake = false
         if !latchedModifiers.isEmpty { latchedModifiers = [] }
         resizeTask?.cancel()
