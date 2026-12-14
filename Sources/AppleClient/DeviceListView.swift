@@ -821,10 +821,10 @@ struct DeviceListView: View {
         .padding(.top, metrics.chromeTop)
     }
 
-    /// True when at least one Mac with a Tailscale route has already been probed and is unreachable,
-    /// indicating the device has no active system/Clash Tailscale VPN and could benefit from built-in tsnet.
-    private var hasUnreachableTailscaleMac: Bool {
-        macs.contains { mac in
+    /// True with no Mac at all, or once one with a Tailscale route has been probed and is unreachable:
+    /// the device has no active system/Clash Tailscale VPN and could benefit from built-in tsnet.
+    private var couldUseTailscale: Bool {
+        macs.isEmpty || macs.contains { mac in
             previews.online[mac.id] == false && mac.candidates.contains { $0.route == .tailscale }
         }
     }
@@ -875,7 +875,7 @@ struct DeviceListView: View {
             .shadow(color: .black.opacity(0.28), radius: 20, y: 10)
             .padding(.bottom, 24)
             .transition(.move(edge: .bottom).combined(with: .opacity))
-        } else if tailscale.state == .stopped, !dismissedTailscalePrompt, directory.discovered.isEmpty, hasUnreachableTailscaleMac {
+        } else if tailscale.state == .stopped, !dismissedTailscalePrompt, directory.discovered.isEmpty, couldUseTailscale {
             HStack(spacing: 10) {
                 TailscaleMark(size: 15)
                 Text("Tailscale")
@@ -1169,7 +1169,8 @@ private struct EmptyStage: View {
                     .contentShape(PreviewCard.shape)
             }
             .buttonStyle(PressScaleStyle())
-            .accessibilityLabel("Add Mac")
+            .accessibilityLabel("Looking for Macs")
+            .accessibilityHint("Add Mac")
             ShareLink(item: Self.macApp) {
                 Label("Neosei for Mac", systemImage: "square.and.arrow.up")
                     .font(.subheadline.weight(.medium))
