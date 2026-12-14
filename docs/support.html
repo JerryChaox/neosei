@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Support — Neosei</title>
+  <meta name="description" content="Setup guide, troubleshooting, and contact support for Neosei on iPhone, iPad, and Mac.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <a class="brand" href="./">Neosei</a>
+      <nav aria-label="Primary">
+        <a href="support.html" aria-current="page">Support</a>
+        <a href="privacy.html">Privacy</a>
+        <a href="https://github.com/JerryChaox/neosei">GitHub</a>
+      </nav>
+    </header>
+
+    <main>
+      <h1>Support</h1>
+      <p class="lead">Everything you need to pair your Mac and connect from iPhone or iPad.</p>
+
+      <h2>Quick Setup</h2>
+      <ol>
+        <li>
+          <strong>Install Neosei on your Mac:</strong> Download the signed and Apple-notarized
+          <a href="https://github.com/JerryChaox/neosei/releases/latest/download/Neosei.dmg">Neosei.dmg</a>
+          (requires Apple Silicon, macOS 26 or later), drag Neosei to Applications, and open it.
+        </li>
+        <li>
+          <strong>Grant Mac permissions:</strong> When prompted on your Mac, enable <em>Screen Recording</em> and <em>Accessibility</em> so Neosei can stream your display and forward pointer and keyboard input.
+        </li>
+        <li>
+          <strong>Connect on Wi-Fi:</strong> Open Neosei on iPhone or iPad on the same network. Your Mac appears automatically—tap its card and approve the pairing prompt on your Mac.
+        </li>
+        <li>
+          <strong>Connect away from home (optional):</strong> Tap the Tailscale button in Neosei on both your Mac and iPhone/iPad and sign in to your own Tailscale account to connect over cellular or remote Wi-Fi.
+        </li>
+      </ol>
+
+      <h2>Face ID &amp; Touch ID Unlock</h2>
+      <p>
+        Long-press a Mac card on the home screen and choose <strong>Set Face ID Unlock</strong> (or <strong>Touch ID Unlock</strong>), or tap the <strong>Locked</strong> pill when connecting to a locked Mac. Your Mac password stays encrypted in your device Keychain.
+      </p>
+
+      <h2>Troubleshooting</h2>
+      <ul>
+        <li><strong>Mac not showing up on Wi-Fi:</strong> Confirm Local Network permission is enabled for Neosei in iOS Settings and that Neosei is running in your Mac's menu bar. You can also tap <strong>+</strong> to add your Mac's IP address directly.</li>
+        <li><strong>Input not responding:</strong> On your Mac, open <em>System Settings → Privacy &amp; Security → Accessibility</em> and verify Neosei is enabled.</li>
+        <li><strong>Wake-on-LAN:</strong> Make sure <em>Wake for network access</em> is enabled in your Mac's Energy/Battery settings.</li>
+      </ul>
+
+      <h2>Contact</h2>
+      <p>
+        Need help or want to report a bug? Open an issue on
+        <a href="https://github.com/JerryChaox/neosei/issues">GitHub Issues</a>
+        or email <a href="mailto:jerrychaox8406@gmail.com">jerrychaox8406@gmail.com</a>.
+      </p>
+    </main>
+
+    <footer>
+      <span>© 2026 Jiawei Chen</span>
+      <span>
+        <a href="./">Home</a> ·
+        <a href="privacy.html">Privacy Policy</a>
+      </span>
+    </footer>
+  </div>
+</body>
+</html>

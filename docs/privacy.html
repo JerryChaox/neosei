@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Privacy Policy — Neosei</title>
+  <meta name="description" content="Neosei Privacy Policy. Neosei does not collect, track, or transmit personal data to any developer server.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <a class="brand" href="./">Neosei</a>
+      <nav aria-label="Primary">
+        <a href="support.html">Support</a>
+        <a href="privacy.html" aria-current="page">Privacy</a>
+        <a href="https://github.com/JerryChaox/neosei">GitHub</a>
+      </nav>
+    </header>
+
+    <main>
+      <h1>Privacy Policy</h1>
+      <p class="meta">Effective Date: December 14, 2026</p>
+
+      <p>
+        Neosei is built to give you direct, private access to your own Macs.
+        <strong>We do not collect, store, sell, or share any personal data, usage analytics, or crash telemetry.</strong>
+      </p>
+
+      <h2>1. Direct Connections Only</h2>
+      <p>
+        All screen video, audio, clipboard contents, and keyboard/mouse input flow directly between your Apple devices over your local network or your personal Tailscale tailnet. Neosei operates no cloud relay servers, no user accounts, and no central backend.
+      </p>
+
+      <h2>2. End-to-End Encryption &amp; Device Pairing</h2>
+      <p>
+        Sessions are authenticated using cryptographic device keys generated locally on your devices and encrypted in transit. Pairing codes and trust decisions are stored solely on your own Mac and iOS/iPadOS devices.
+      </p>
+
+      <h2>3. Face ID / Touch ID &amp; Mac Passwords</h2>
+      <p>
+        If you choose to enable biometric unlock for a Mac, your Mac login password is stored exclusively in your iPhone or iPad's local Apple Keychain protected by Face ID or Touch ID (<code>WhenUnlockedThisDeviceOnly</code>). It is never synced to external servers, never logged, and only sent directly over an encrypted session to the Mac you explicitly unlock.
+      </p>
+
+      <h2>4. Optional Tailscale Integration</h2>
+      <p>
+        Remote access outside your local Wi-Fi uses Tailscale's embedded networking library (<code>tsnet</code>) only if you explicitly sign in with your own Tailscale account. That connection is governed by <a href="https://tailscale.com/privacy-policy">Tailscale's Privacy Policy</a>. Neosei never receives your Tailscale credentials or traffic.
+      </p>
+
+      <h2>5. Permissions Used</h2>
+      <ul>
+        <li><strong>Local Network (Bonjour):</strong> Used solely to discover your own Macs running Neosei on the same Wi-Fi network.</li>
+        <li><strong>Face ID / Touch ID:</strong> Used solely to authorize retrieving your locally saved Mac unlock password from Keychain.</li>
+      </ul>
+
+      <h2>6. Contact</h2>
+      <p>
+        If you have questions about this Privacy Policy, email <a href="mailto:jerrychaox8406@gmail.com">jerrychaox8406@gmail.com</a> or open an issue on <a href="https://github.com/JerryChaox/neosei/issues">GitHub</a>.
+      </p>
+    </main>
+
+    <footer>
+      <span>© 2026 Jiawei Chen</span>
+      <span>
+        <a href="./">Home</a> ·
+        <a href="support.html">Support</a>
+      </span>
+    </footer>
+  </div>
+</body>
+</html>
