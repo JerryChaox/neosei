@@ -5,59 +5,127 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Neosei — Your Mac, from anywhere</title>
-  <meta name="description" content="Native Apple-ecosystem remote desktop for iPhone, iPad, and Mac. Hardware-accelerated video, adaptive virtual displays, trackpad gestures, and end-to-end encrypted direct connections.">
+  <meta name="description" content="Open your Mac on iPhone or iPad and pick up right where you left off. Direct, private, and free.">
+  <link rel="icon" href="assets/icon-64.png">
+  <link rel="apple-touch-icon" href="assets/icon-180.png">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <div class="wrap">
-    <header>
+  <header class="bar">
+    <div class="bar-in">
       <a class="brand" href="./">Neosei</a>
       <nav aria-label="Primary">
         <a href="support.html">Support</a>
         <a href="privacy.html">Privacy</a>
         <a href="https://github.com/JerryChaox/neosei">GitHub</a>
       </nav>
-    </header>
+    </div>
+  </header>
 
-    <main>
+  <main>
+    <section class="hero">
       <h1>Your Mac,<br>from anywhere.</h1>
-      <p class="lead">
-        A native remote desktop built exclusively for Apple Silicon, iPhone, and iPad.
-        Zero accounts, zero relay servers, pure direct speed.
-      </p>
-
+      <p class="lead">Open your Mac on iPhone or iPad and pick up right where you left off.</p>
       <div class="actions">
         <a class="btn btn-primary" href="https://github.com/JerryChaox/neosei/releases/latest/download/Neosei.dmg">Download for Mac</a>
         <a class="btn btn-secondary" href="support.html">Setup Guide</a>
       </div>
+      <p class="note">Apple Silicon · macOS 26+ · Free<span class="sep"> · </span>iOS &amp; iPadOS coming to the App Store</p>
 
-      <ul class="list-clean">
+      <div class="stage">
+        <figure class="device ipad">
+          <img src="assets/ipad-02-stream-clean-1100.webp"
+               srcset="assets/ipad-02-stream-clean-1100.webp 1100w, assets/ipad-02-stream-clean-2000.webp 2000w"
+               sizes="min(980px, 85vw)" width="2000" height="1500" fetchpriority="high"
+               alt="A Mac desktop filling the whole iPad screen">
+        </figure>
+        <figure class="device iphone">
+          <img src="assets/iphone-02-portrait-split.webp" width="720" height="1565"
+               alt="The same Mac on iPhone, with a trackpad below the screen">
+        </figure>
+      </div>
+    </section>
+
+    <section class="feature split">
+      <div class="copy">
+        <p class="eyebrow">iPhone</p>
+        <h2>One hand is all it takes.</h2>
+        <p class="body">Hold iPhone upright and your Mac sits on top, with a trackpad under your thumb. Move, scroll, and pinch the way you do on a MacBook. Your Mac shortcuts are one tap away.</p>
+      </div>
+      <div class="duo">
+        <figure class="device iphone">
+          <img src="assets/iphone-02-portrait-split.webp" width="720" height="1565" loading="lazy"
+               alt="Mac screen on the top half of iPhone, trackpad on the bottom half">
+        </figure>
+        <figure class="device iphone">
+          <img src="assets/iphone-03-portrait-keyboard.webp" width="720" height="1565" loading="lazy"
+               alt="Mac modifier keys in a row above the iPhone keyboard">
+        </figure>
+      </div>
+    </section>
+
+    <section class="feature center">
+      <p class="eyebrow">iPad</p>
+      <h2>Your Mac, edge to edge.</h2>
+      <p class="body">Your Mac reshapes itself to fit iPad exactly. No black bars, nothing scaled down. Controls stay tucked in a corner until you reach for them.</p>
+      <figure class="device ipad">
+        <img src="assets/ipad-03-controls-expanded-1100.webp"
+             srcset="assets/ipad-03-controls-expanded-1100.webp 1100w, assets/ipad-03-controls-expanded-2000.webp 2000w"
+             sizes="min(1024px, 90vw)" width="2000" height="1500" loading="lazy"
+             alt="Mac desktop on iPad with the corner controls open">
+      </figure>
+    </section>
+
+    <section class="feature split flip">
+      <div class="copy">
+        <p class="eyebrow">Connect</p>
+        <h2>It finds your Mac. Face ID opens it.</h2>
+        <p class="body">Your Macs appear the moment you open Neosei. Wake one, unlock it with a glance, then lock it or put it to sleep when you’re done.</p>
+      </div>
+      <div class="duo">
+        <figure class="device iphone">
+          <img src="assets/iphone-01-gallery.webp" width="720" height="1565" loading="lazy"
+               alt="Neosei home screen showing the Macs it found">
+        </figure>
+        <figure class="device iphone">
+          <img src="assets/iphone-04-context-power.webp" width="720" height="1565" loading="lazy"
+               alt="Menu for a Mac with Face ID unlock, lock, and sleep">
+        </figure>
+      </div>
+    </section>
+
+    <section class="feature center close">
+      <p class="eyebrow">Private</p>
+      <h2>Just you and your Mac.</h2>
+      <ul class="facts">
         <li>
-          <strong>Adaptive display</strong>
-          <span>Creates a native virtual display sized to your iPhone or iPad, mirroring your Mac cleanly and restoring your screen on disconnect.</span>
+          <strong>Direct</strong>
+          <span>Over Wi-Fi at home. Over your own Tailscale network when you’re away.</span>
         </li>
         <li>
-          <strong>Built for touch</strong>
-          <span>Use direct touch in landscape, or hold your iPhone upright for a split view with a dedicated multi-touch trackpad and keyboard row.</span>
+          <strong>Encrypted</strong>
+          <span>End to end, between your devices. Nothing sits in the middle.</span>
         </li>
         <li>
-          <strong>Instant unlock</strong>
-          <span>Wake, lock, sleep, and unlock your Mac with Face ID or Touch ID. Credentials stay encrypted inside your device's Keychain.</span>
-        </li>
-        <li>
-          <strong>Private by design</strong>
-          <span>Discovers Macs automatically on local Wi-Fi and connects remotely over your own Tailscale tailnet with end-to-end encryption.</span>
+          <strong>Yours</strong>
+          <span>No Neosei account. No relay servers. No tracking.</span>
         </li>
       </ul>
-    </main>
+      <div class="actions">
+        <a class="btn btn-primary" href="https://github.com/JerryChaox/neosei/releases/latest/download/Neosei.dmg">Download for Mac</a>
+      </div>
+      <p class="note">Apple Silicon · macOS 26+ · Free</p>
+    </section>
+  </main>
 
-    <footer>
+  <footer class="foot">
+    <div class="foot-in">
       <span>© 2026 Jiawei Chen</span>
-      <span>
-        <a href="support.html">Support</a> ·
+      <nav aria-label="Footer">
+        <a href="support.html">Support</a>
         <a href="privacy.html">Privacy Policy</a>
-      </span>
-    </footer>
-  </div>
+      </nav>
+    </div>
+  </footer>
 </body>
 </html>
