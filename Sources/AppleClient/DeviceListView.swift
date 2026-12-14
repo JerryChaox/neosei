@@ -72,17 +72,8 @@ final class MacDirectory {
         learnedTailscaleByHostID = (UserDefaults.standard.dictionary(forKey: Self.learnedTSMapKey) as? [String: [String]]) ?? [:]
         macAddressByHostID = (UserDefaults.standard.dictionary(forKey: Self.macAddressMapKey) as? [String: String]) ?? [:]
         lanHostByHostID = (UserDefaults.standard.dictionary(forKey: Self.lanHostMapKey) as? [String: String]) ?? [:]
-        if let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
-           let decoded = try? JSONDecoder().decode([SavedMac].self, from: data) {
-            saved = decoded
-        } else {
-            #if os(macOS)
-            let isMacMini = (Host.current().localizedName ?? "").lowercased().contains("mac mini")
-            saved = isMacMini ? [] : [SavedMac(name: "Mac mini", host: "100.75.204.89")]
-            #else
-            saved = [SavedMac(name: "Mac mini", host: "100.75.204.89")]
-            #endif
-        }
+        saved = UserDefaults.standard.data(forKey: Self.defaultsKey)
+            .flatMap { try? JSONDecoder().decode([SavedMac].self, from: $0) } ?? []
     }
 
     /// Idempotent: `BonjourHostBrowser.start` doesn't cancel a browser that is already running, so a second
@@ -686,7 +677,10 @@ struct DeviceListView: View {
     private func stage(_ metrics: GalleryMetrics, size: CGSize) -> some View {
         ScrollView {
             Group {
-                if macs.count == 1, let mac = macs.first {
+                if macs.isEmpty {
+                    EmptyStage { showAddSheet = true }
+                        .frame(maxWidth: 640)
+                } else if macs.count == 1, let mac = macs.first {
                     card(mac)
                         .frame(maxWidth: 640)
                 } else {
@@ -976,7 +970,7 @@ private struct PreviewCard: View {
     let image: PlatformImage?
     let action: () -> Void
 
-    private static let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+    static let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
 
     var body: some View {
         Button(action: action) {
@@ -1137,6 +1131,55 @@ private struct PressScaleStyle: ButtonStyle {
         configuration.label
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
             .animation(.spring(duration: 0.3, bounce: 0.3), value: configuration.isPressed)
+    }
+}
+
+/// No Mac yet: the display the first one will light up, and the app to put on that Mac.
+private struct EmptyStage: View {
+    let onAdd: () -> Void
+
+    private static let macApp = URL(string: "https://github.com/JerryChaox/neosei/releases/latest/download/Neosei.dmg")!
+
+    var body: some View {
+        VStack(spacing: 20) {
+            Button(action: onAdd) {
+                LinearGradient(colors: [Color(white: 0.13), Color(white: 0.08)], startPoint: .top, endPoint: .bottom)
+                    .frame(maxWidth: .infinity)
+                    .aspectRatio(16 / 10, contentMode: .fit)
+                    .overlay {
+                        Image(systemName: "desktopcomputer")
+                            .font(.system(size: 44, weight: .light))
+                            .foregroundStyle(.white.opacity(0.25))
+                    }
+                    .clipShape(PreviewCard.shape)
+                    .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+                    .overlay { PreviewCard.shape.strokeBorder(.white.opacity(0.12), lineWidth: 0.5) }
+                    .overlay(alignment: .bottomLeading) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "dot.radiowaves.left.and.right")
+                                .symbolEffect(.variableColor.iterative, options: .repeating)
+                            Text("Looking for Macs")
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .glassEffect(.regular, in: .capsule)
+                        .padding(12)
+                    }
+                    .contentShape(PreviewCard.shape)
+            }
+            .buttonStyle(PressScaleStyle())
+            .accessibilityLabel("Add Mac")
+            ShareLink(item: Self.macApp) {
+                Label("Neosei for Mac", systemImage: "square.and.arrow.up")
+                    .font(.subheadline.weight(.medium))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .contentShape(.capsule)
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: .capsule)
+        }
     }
 }
 
