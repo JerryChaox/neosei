@@ -83,16 +83,13 @@ final class PowerManager {
     func unlockSession(password: String) {
         // A second request while the first is still being typed would land in the same password field.
         guard unlockTask == nil else { return }
-        let displayWasAsleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
-        wakeDisplay()
+        let displayWasAsleep = Self.isDisplayAsleep
         unlockTask = Task {
             defer { unlockTask = nil }
+            await wakeDisplayAndWait()
             if displayWasAsleep {
                 // A sleeping display takes far longer than a screen saver to bring up the password field, and
                 // keys typed before it is up are lost.
-                for _ in 0..<30 where CGDisplayIsAsleep(CGMainDisplayID()) != 0 {
-                    try? await Task.sleep(for: .milliseconds(100))
-                }
                 try? await Task.sleep(for: .milliseconds(600))
             }
             // Otherwise the password's first character does it, and without a lock the rest goes to the frontmost app.
@@ -145,6 +142,17 @@ final class PowerManager {
     /// Declares local user activity to wake the display.
     func wakeDisplay() {
         IOPMAssertionDeclareUserActivity("Neosei remote wake" as CFString, kIOPMUserActiveLocal, &userActivityAssertion)
+    }
+
+    /// Not simply nonzero: a display that can't be queried reads -1.
+    private static var isDisplayAsleep: Bool { CGDisplayIsAsleep(CGMainDisplayID()) == 1 }
+
+    /// No virtual display can be created while the display sleeps.
+    func wakeDisplayAndWait() async {
+        wakeDisplay()
+        for _ in 0..<30 where Self.isDisplayAsleep {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
     }
 
     /// Wakes the display on client connect and checks whether the session is genuinely password-locked.

@@ -154,13 +154,16 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         didSet { if obscuredBottom != oldValue { slideClearOfKeyboard(animated: true) } }
     }
 
-    private let scrollView = UIScrollView()
+    private let scrollView = ZoomScrollView()
     private let videoView = VideoDecoderView.SampleBufferView()
     private let keyboardProxy = KeyboardProxyView()
     private let trackpad = TrackpadGestures()
     private let remoteScroll = UIPanGestureRecognizer()
+    /// Tells a pinch from a two-finger scroll, in either pointer mode.
+    private let fingers = TouchClusterTracker()
     /// Resets the zoom, so it only competes with the two-finger right click while zoomed.
     private let twoFingerDoubleTap = UITapGestureRecognizer()
+    private let touchPan = UIPanGestureRecognizer()
     /// Direct Touch recognizers; Trackpad mode swaps them for `trackpad`'s.
     private var touchRecognizers: [UIGestureRecognizer] = []
     /// Set while a Direct Touch drag holds the left button down: the last point sent.
@@ -213,8 +216,8 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         threeFingerTap.numberOfTouchesRequired = 3
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress))
         longPress.minimumPressDuration = 0.45
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan))
-        pan.maximumNumberOfTouches = 1
+        touchPan.addTarget(self, action: #selector(handlePan))
+        touchPan.maximumNumberOfTouches = 1
         remoteScroll.addTarget(self, action: #selector(handleScroll))
         remoteScroll.minimumNumberOfTouches = 2
         remoteScroll.maximumNumberOfTouches = 2
@@ -225,8 +228,8 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         tap.require(toFail: remoteScroll)
         twoFingerTap.require(toFail: threeFingerTap)
         twoFingerTap.require(toFail: remoteScroll)
-        touchRecognizers = [tap, twoFingerTap, longPress, pan]
-        let fingerRecognizers = [tap, twoFingerTap, twoFingerDoubleTap, threeFingerTap, longPress, pan, remoteScroll]
+        touchRecognizers = [tap, twoFingerTap, longPress, touchPan]
+        let fingerRecognizers = [tap, twoFingerTap, twoFingerDoubleTap, threeFingerTap, longPress, touchPan, remoteScroll, fingers]
         fingerRecognizers.forEach { $0.allowedTouchTypes = fingerTouchTypes }
         fingerRecognizers.forEach(addGestureRecognizer)
         installPointer()
@@ -239,11 +242,13 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         trackpad.install(on: self)
         trackpad.secondaryTap.require(toFail: twoFingerDoubleTap)
         trackpad.attachThreeFingerTap(threeFingerTap)
-        if let pinch = scrollView.pinchGestureRecognizer {
-            remoteScroll.require(toFail: pinch)
-            trackpad.scroll.require(toFail: pinch)
-            trackpad.simultaneousPartner = pinch
+        // Pinch and scroll each begin only on their own kind of movement. Neither may wait for the other to
+        // fail: a pinch doesn't fail until the fingers lift.
+        scrollView.canPinch = { [weak self] in
+            guard let self else { return false }
+            return self.scrollView.zoomScale > 1.01 || self.fingers.isPairSpreading() != false
         }
+        trackpad.canBeginScroll = { [weak self] in self?.fingers.isPairSpreading() != true }
 
         keyboardProxy.session = { [weak self] in self?.session }
         keyboardProxy.onEndEditing = { [weak self] in self?.softKeyboardEnded() }
@@ -484,9 +489,12 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
     }
 
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        // Allow remoteScroll to co-exist only with scrollView's pinch recognizer (failed via require(toFail:)).
-        if g === remoteScroll && other === scrollView.pinchGestureRecognizer { return true }
-        return false
+        // A finger that moved before the second one landed is already dragging: the scroll takes over.
+        g === remoteScroll && other === touchPan
+    }
+
+    override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
+        g !== remoteScroll || fingers.isPairSpreading() != true
     }
 
     /// `pointerScroll` is for scroll wheels and trackpad scrolling only; touches have recognizers of their own.
@@ -497,6 +505,7 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
     /// Two-finger drag scrolls the remote Mac at 1x (at > 1x, scrollView's built-in 2-finger pan takes over).
     @objc private func handleScroll(_ g: UIPanGestureRecognizer) {
         guard g.state == .began || g.state == .changed, !isPinching(), scrollView.zoomScale <= 1.01 else { return }
+        if g.state == .began { endTouchDrag() }
         let t = g.translation(in: self)
         g.setTranslation(.zero, in: self)
         absolute(.scroll, inVideoPoint: g.location(in: videoView), dx: t.x, dy: t.y)
@@ -576,6 +585,15 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
     }
 }
 
+private final class ZoomScrollView: UIScrollView {
+    var canPinch: () -> Bool = { true }
+
+    override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
+        if g === pinchGestureRecognizer, !canPinch() { return false }
+        return super.gestureRecognizerShouldBegin(g)
+    }
+}
+
 /// A mouse or trackpad button, down for exactly as long as it is held, so a click, a double click
 /// and a drag reach the Mac as they are made.
 private final class PointerButtonRecognizer: UIGestureRecognizer {
@@ -616,8 +634,8 @@ final class TrackpadGestures: NSObject, UIGestureRecognizerDelegate {
     var session: () -> ClientSession? = { nil }
     /// False while the hosting view is busy with a gesture of its own (pinch-zoom).
     var isAvailable: () -> Bool = { true }
-    /// A host recognizer (pinch) that `scroll` may run alongside.
-    weak var simultaneousPartner: UIGestureRecognizer?
+    /// False while two fingers are pinching the hosting view.
+    var canBeginScroll: () -> Bool = { true }
     var isEnabled = true {
         didSet { applyEnabled() }
     }
@@ -783,7 +801,7 @@ final class TrackpadGestures: NSObject, UIGestureRecognizerDelegate {
     func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
         if g === tap { return canLeftClick }
         if g === secondaryTap { return canRightClick }
-        if g === scroll { return canScroll }
+        if g === scroll { return canScroll && canBeginScroll() }
         if g === pan, !(pan.numberOfTouches == 1 && isSingleFinger) {
             dragArmed = false
             endDrag()
@@ -810,7 +828,7 @@ final class TrackpadGestures: NSObject, UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        g === tracker || other === tracker || (g === scroll && other === simultaneousPartner)
+        g === tracker || other === tracker
     }
 
     // MARK: One finger
@@ -957,6 +975,11 @@ private final class TouchClusterTracker: UIGestureRecognizer {
     /// Uptime at which the last cluster of two or more fingers lifted.
     private(set) var lastMultiTouchEndTime: TimeInterval = 0
     private var activeTouches: Set<UITouch> = []
+    /// Where the first two fingers were when the second one landed.
+    private var pairStart: [(touch: UITouch, point: CGPoint)] = [] {
+        didSet { pairSpreads = nil }
+    }
+    private var pairSpreads: Bool?
 
     init() {
         super.init(target: nil, action: nil)
@@ -973,6 +996,19 @@ private final class TouchClusterTracker: UIGestureRecognizer {
     /// The peak of the cluster in progress, or of the one that just ended.
     var effectivePeakTouches: Int {
         activeTouchCount > 0 ? peakTouchesInCluster : lastCompletedClusterPeak
+    }
+
+    /// Whether the first two fingers changed their distance more than they travelled together. Settled the first
+    /// time it is asked, so pinch and scroll can't both be refused. Nil without two fingers, as for a pinch on
+    /// an iPad's trackpad.
+    func isPairSpreading() -> Bool? {
+        guard pairSpreads == nil, pairStart.count == 2 else { return pairSpreads }
+        let (a, b) = (pairStart[0].point, pairStart[1].point)
+        let (c, d) = (pairStart[0].touch.location(in: view), pairStart[1].touch.location(in: view))
+        let spread = abs(hypot(c.x - d.x, c.y - d.y) - hypot(a.x - b.x, a.y - b.y))
+        let travel = hypot(c.x + d.x - a.x - b.x, c.y + d.y - a.y - b.y) / 2
+        pairSpreads = spread > travel
+        return pairSpreads
     }
 
     func isAlone(_ touch: UITouch) -> Bool {
@@ -993,6 +1029,7 @@ private final class TouchClusterTracker: UIGestureRecognizer {
         lastCompletedClusterPeak = peakTouchesInCluster
         if peakTouchesInCluster >= 2 { lastMultiTouchEndTime = ProcessInfo.processInfo.systemUptime }
         peakTouchesInCluster = 0
+        pairStart = []
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
@@ -1000,6 +1037,7 @@ private final class TouchClusterTracker: UIGestureRecognizer {
         activeTouches.formUnion(touches)
         let wasMultiTouch = peakTouchesInCluster >= 2
         peakTouchesInCluster = max(peakTouchesInCluster, activeTouches.count)
+        if activeTouches.count == 2 { pairStart = activeTouches.map { ($0, $0.location(in: view)) } }
         if !wasMultiTouch, peakTouchesInCluster >= 2 { onMultiTouchDetected?() }
         state = state == .possible ? .began : .changed
     }
