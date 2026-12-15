@@ -96,11 +96,11 @@ final class PowerManager {
                 try? await Task.sleep(for: .milliseconds(600))
             }
             // Otherwise the password's first character does it, and without a lock the rest goes to the frontmost app.
-            InputInjector.endScreenSaver()
+            if refreshLockState() { InputInjector.endScreenSaver() }
             // The lock screen's password field takes focus a moment after the display wakes.
             try? await Task.sleep(for: .milliseconds(400))
             // Typed into an unlocked session, the password would land in whatever app is frontmost.
-            guard Self.queryScreenLocked() else { return }
+            guard refreshLockState() else { return }
             InputInjector.unlockWithPassword(password)
             recheckLockState(restart: true)
             // loginwindow needs a moment to act on it before another attempt makes sense.
