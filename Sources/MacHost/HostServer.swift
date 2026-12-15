@@ -578,9 +578,11 @@ final class HostServer {
     }
 
     private func beginStreaming(spec: DisplaySpec, for source: ControlSession) async {
+        guard source === session else { return }
+        await power.wakeDisplayAndWait()
         guard source === session, let handle = await replaceDisplay(with: spec, for: source) else { return }
 
-        // Wake the display / dismiss any password-free idle screen saver before reporting initial lock state.
+        // End any password-free idle screen saver before reporting initial lock state.
         _ = await power.wakeAndRefreshLockState()
         guard source === session, display === handle else { return }
 
