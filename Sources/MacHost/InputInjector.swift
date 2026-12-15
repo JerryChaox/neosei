@@ -57,13 +57,19 @@ final class InputInjector {
                 pointer(action, delta: delta)
             }
         case let .key(keyCode, isDown, modifiers):
+            if Self.modifierFlag(of: keyCode) != nil {
+                // With both Shifts down, the Mac client reports the first one's release as another press.
+                let current = Self.flags(modifiers)
+                keysDown = keysDown.filter { Self.modifierFlag(of: $0).map(current.contains) ?? true }
+            }
             if isDown {
                 keysDown.insert(keyCode)
             } else {
                 keysDown.remove(keyCode)
             }
             let event = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: isDown)
-            event?.flags = Self.flags(modifiers).union(Self.intrinsicFlags(of: keyCode))
+            // A modifier latched on the client never gets a key-up of its own, so the key's must not carry it.
+            event?.flags = (isDown ? Self.flags(modifiers) : heldModifiers).union(Self.intrinsicFlags(of: keyCode))
             event?.post(tap: .cghidEventTap)
         case let .text(text):
             Self.typeText(text, source: source)
@@ -84,7 +90,9 @@ final class InputInjector {
             postMouse(.rightMouseUp, button: .right, clickCount: 1)
         }
         for key in keysDown {
-            CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false)?.post(tap: .cghidEventTap)
+            let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false)
+            event?.flags = []
+            event?.post(tap: .cghidEventTap)
         }
         keysDown.removeAll()
     }
@@ -96,10 +104,17 @@ final class InputInjector {
         tap(returnKey, source: source)
     }
 
+    /// Pointer movement doesn't end a screen saver; a key press does, and Shift alone types nothing.
+    static func endScreenSaver() {
+        tap(shiftKey, flags: .maskShift)
+    }
+
     static func tap(_ key: CGKeyCode, flags: CGEventFlags = [], source: CGEventSource? = CGEventSource(stateID: .hidSystemState)) {
         for isDown in [true, false] {
             let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: isDown)
-            event?.flags = flags
+            // macOS keeps the flags of the last key event as its modifier state: a key-up carrying ⌃ leaves it
+            // held, and every later click is a right click.
+            event?.flags = isDown ? flags : []
             event?.post(tap: .cghidEventTap)
         }
     }
@@ -144,6 +159,7 @@ final class InputInjector {
                 wheel1: Int32(whole.dy), wheel2: Int32(whole.dx), wheel3: 0
             )
             event?.location = cursor
+            event?.flags = heldModifiers
             event?.post(tap: .cghidEventTap)
         case .pinch:
             break // macOS has no public API to synthesize magnify gestures.
@@ -152,6 +168,7 @@ final class InputInjector {
 
     private func postMouse(_ type: CGEventType, button: CGMouseButton, clickCount: Int64 = 1, delta: CGVector = .zero) {
         let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: cursor, mouseButton: button)
+        event?.flags = heldModifiers
         if clickCount > 0 {
             event?.setIntegerValueField(.mouseEventClickState, value: clickCount)
         }
@@ -175,6 +192,7 @@ final class InputInjector {
 
     private static let returnKey: CGKeyCode = 0x24
     private static let tabKey: CGKeyCode = 0x30
+    private static let shiftKey: CGKeyCode = 0x38
     /// CGEvent carries at most 20 UTF-16 units per keyboard event.
     private static let maxUnitsPerEvent = 20
 
@@ -248,6 +266,21 @@ final class InputInjector {
     /// Deltas come off the wire and end up in fixed-width integer event fields, which trap out of range.
     private static func bounded(_ delta: Double) -> Double {
         min(max(delta, -10_000), 10_000)
+    }
+
+    /// The modifiers the client is physically holding, whatever the system's own state says.
+    private var heldModifiers: CGEventFlags {
+        keysDown.reduce(into: []) { $0.formUnion(Self.modifierFlag(of: $1) ?? []) }
+    }
+
+    private static func modifierFlag(of key: CGKeyCode) -> CGEventFlags? {
+        switch key {
+        case 54, 55: .maskCommand
+        case 56, 60: .maskShift
+        case 58, 61: .maskAlternate
+        case 59, 62: .maskControl
+        default: nil
+        }
     }
 
     private static func flags(_ modifiers: KeyModifiers) -> CGEventFlags {

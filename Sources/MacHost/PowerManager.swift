@@ -95,6 +95,8 @@ final class PowerManager {
                 }
                 try? await Task.sleep(for: .milliseconds(600))
             }
+            // Otherwise the password's first character does it, and without a lock the rest goes to the frontmost app.
+            InputInjector.endScreenSaver()
             // The lock screen's password field takes focus a moment after the display wakes.
             try? await Task.sleep(for: .milliseconds(400))
             // Typed into an unlocked session, the password would land in whatever app is frontmost.
@@ -140,22 +142,24 @@ final class PowerManager {
         return actual
     }
 
-    /// Declares local user activity to wake the display and dismiss any password-free idle screen saver.
+    /// Declares local user activity to wake the display.
     func wakeDisplay() {
         IOPMAssertionDeclareUserActivity("Neosei remote wake" as CFString, kIOPMUserActiveLocal, &userActivityAssertion)
     }
 
     /// Wakes the display on client connect and checks whether the session is genuinely password-locked.
-    /// On headless Macs with an idle screen saver (no password required), macOS sets `CGSSessionScreenIsLocked`
-    /// while the screen saver is running and clears it within ~80ms of user activity (`kLWAskForPasswordScreenWasNotLocked`).
+    /// macOS reports `CGSSessionScreenIsLocked` for an idle screen saver even when no password is required, and
+    /// declared user activity doesn't end the saver: only a key press or click does, within ~50ms.
     func wakeAndRefreshLockState() async -> Bool {
         wakeDisplay()
-        if !refreshLockState() {
-            return false
+        guard refreshLockState() else { return false }
+        InputInjector.endScreenSaver()
+        for _ in 0..<5 {
+            try? await Task.sleep(for: .milliseconds(100))
+            if !refreshLockState() { return false }
         }
-        try? await Task.sleep(for: .milliseconds(250))
         recheckLockState(restart: true)
-        return refreshLockState()
+        return true
     }
 
     private func lockScreen() {
