@@ -350,21 +350,8 @@ p {
   z-index: 1;
 }
 
-/* A device the Mac is not open on is a pale silhouette */
-.relay::after {
-  content: "";
-  position: absolute;
-  inset: calc(var(--rim) * -1);
-  border-radius: var(--r);
-  background: #ededf0;
-  box-shadow: inset 0 0 0 1px #dedee3;
-}
-
+/* A device the Mac is not open on has its screen off */
 .relay .screen img {
-  opacity: 0;
-}
-
-.relay.first::after {
   opacity: 0;
 }
 
@@ -387,11 +374,6 @@ p {
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .relay::after,
-  .relay.first::after {
-    animation: relay-veil 10.5s calc(var(--i) * 3.5s) infinite both;
-  }
-
   .relay .screen img,
   .relay.first .screen img {
     animation: relay-screen 10.5s calc(var(--i) * 3.5s) infinite both;
@@ -401,29 +383,22 @@ p {
     animation: relay-tap 10.5s calc(var(--i) * 3.5s) infinite both;
   }
 
-  .lineup.paused .relay::after,
   .lineup.paused .relay .screen img,
   .lineup.paused .relay .screen::after {
     animation-play-state: paused;
   }
 }
 
-@keyframes relay-veil {
-  0% { opacity: 1; }
-  3%, 33.3% { opacity: 0; }
-  37%, 100% { opacity: 1; }
-}
-
 @keyframes relay-screen {
-  0%, 5% { opacity: 0; scale: 1.04; }
-  10%, 33.3% { opacity: 1; scale: 1; }
+  0%, 3% { opacity: 0; scale: 1.04; }
+  8%, 33.3% { opacity: 1; scale: 1; }
   36%, 100% { opacity: 0; scale: 1; }
 }
 
 @keyframes relay-tap {
-  0%, 2.5% { opacity: 0; scale: 0.4; }
-  4.5% { opacity: 1; scale: 1; }
-  8%, 100% { opacity: 0; scale: 2.2; }
+  0% { opacity: 0; scale: 0.4; }
+  2% { opacity: 1; scale: 1; }
+  6%, 100% { opacity: 0; scale: 2.2; }
 }
 
 .pause {
