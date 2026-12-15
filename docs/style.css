@@ -1,75 +1,17 @@
 :root {
-  --bg-light: #ffffff;
-  --bg-dark: #08080a;
-  --fg-light: #1d1d1f;
-  --fg-dark: #f5f5f7;
-  --muted-light: #6e6e73;
-  --muted-dark: #a1a1a6;
-  --surface-light: #f5f5f7;
-  --surface-dark: #1c1c1f;
-  --rule-light: rgba(0, 0, 0, 0.1);
-  --rule-dark: rgba(255, 255, 255, 0.12);
-  --bar-light: rgba(255, 255, 255, 0.72);
-  --bar-dark: rgba(8, 8, 10, 0.72);
-  --btn-bg-light: #1d1d1f;
-  --btn-bg-dark: #f5f5f7;
-  --btn-fg-light: #ffffff;
-  --btn-fg-dark: #08080a;
-  --edge-light: #3a3a3d;
-  --edge-dark: #3d3d42;
-  --shadow-light: rgba(0, 0, 0, 0.2);
-  --shadow-dark: rgba(0, 0, 0, 0.7);
-  --ambient-light: rgba(0, 0, 0, 0.13);
-  --ambient-dark: rgba(0, 0, 0, 0);
-
-  --bg: var(--bg-light);
-  --fg: var(--fg-light);
-  --muted: var(--muted-light);
-  --surface: var(--surface-light);
-  --rule: var(--rule-light);
-  --bar: var(--bar-light);
-  --btn-bg: var(--btn-bg-light);
-  --btn-fg: var(--btn-fg-light);
-  --edge: var(--edge-light);
-  --shadow: var(--shadow-light);
-  --ambient: var(--ambient-light);
+  --bg: #ffffff;
+  --fg: #1d1d1f;
+  --muted: #6e6e73;
+  --surface: #f5f5f7;
+  --rule: rgba(0, 0, 0, 0.1);
+  --bar: rgba(255, 255, 255, 0.72);
+  --btn-bg: #1d1d1f;
+  --btn-fg: #ffffff;
 
   --gutter: clamp(20px, 5vw, 48px);
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Helvetica Neue", Helvetica, Arial, sans-serif;
 
-  color-scheme: light dark;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: var(--bg-dark);
-    --fg: var(--fg-dark);
-    --muted: var(--muted-dark);
-    --surface: var(--surface-dark);
-    --rule: var(--rule-dark);
-    --bar: var(--bar-dark);
-    --btn-bg: var(--btn-bg-dark);
-    --btn-fg: var(--btn-fg-dark);
-    --edge: var(--edge-dark);
-    --shadow: var(--shadow-dark);
-    --ambient: var(--ambient-dark);
-  }
-}
-
-@supports (color: light-dark(white, black)) {
-  :root {
-    --bg: light-dark(var(--bg-light), var(--bg-dark));
-    --fg: light-dark(var(--fg-light), var(--fg-dark));
-    --muted: light-dark(var(--muted-light), var(--muted-dark));
-    --surface: light-dark(var(--surface-light), var(--surface-dark));
-    --rule: light-dark(var(--rule-light), var(--rule-dark));
-    --bar: light-dark(var(--bar-light), var(--bar-dark));
-    --btn-bg: light-dark(var(--btn-bg-light), var(--btn-bg-dark));
-    --btn-fg: light-dark(var(--btn-fg-light), var(--btn-fg-dark));
-    --edge: light-dark(var(--edge-light), var(--edge-dark));
-    --shadow: light-dark(var(--shadow-light), var(--shadow-dark));
-    --ambient: light-dark(var(--ambient-light), var(--ambient-dark));
-  }
+  color-scheme: light;
 }
 
 *,
@@ -229,119 +171,294 @@ p {
 /* Hero */
 
 .hero {
-  padding: clamp(56px, 9vw, 104px) var(--gutter) 0;
+  padding: clamp(28px, 3.4vw, 44px) var(--gutter) 0;
   text-align: center;
 }
 
 .hero h1 {
-  font-size: clamp(46px, 8.2vw, 104px);
-  line-height: 1.02;
-  letter-spacing: -0.045em;
+  font-size: clamp(40px, 5.6vw, 72px);
+  line-height: 1.05;
+  letter-spacing: -0.04em;
 }
 
 .lead {
-  max-width: 26em;
-  margin: clamp(18px, 2.2vw, 28px) auto 0;
-  font-size: clamp(19px, 1.9vw, 26px);
+  max-width: 40em;
+  margin: clamp(12px, 1.4vw, 18px) auto 0;
+  font-size: clamp(18px, 1.6vw, 22px);
   line-height: 1.35;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.018em;
   color: var(--muted);
 }
 
 .hero .actions {
-  margin-top: clamp(28px, 3vw, 40px);
+  margin-top: clamp(22px, 2.4vw, 30px);
 }
 
 .hero .note {
-  margin-top: 20px;
+  margin-top: 16px;
 }
 
-/* Devices */
+/* Devices: every size derives from --w, the device's width */
 
-.device {
+.dev {
+  --u: var(--w);
+  --rim: max(1px, calc(var(--u) * 0.007));
+  position: relative;
   margin: 0;
   flex: none;
   width: var(--w);
-  background: #0a0a0b;
+  padding: var(--bezel);
+  border: var(--rim) solid transparent;
+  border-radius: var(--r);
+  background:
+    linear-gradient(#060607, #060607) padding-box,
+    linear-gradient(155deg, #dcdce0, #7d7d82 32%, #b4b4b9 58%, #66666b) border-box;
   box-shadow:
-    0 0 0 1px var(--edge),
-    0 calc(var(--w) * 0.012) calc(var(--w) * 0.03) var(--shadow),
-    0 calc(var(--w) * 0.06) calc(var(--w) * 0.12) calc(var(--w) * -0.03) var(--ambient);
+    0 calc(var(--u) * 0.015) calc(var(--u) * 0.04) rgba(0, 0, 0, 0.14),
+    0 calc(var(--u) * 0.09) calc(var(--u) * 0.16) calc(var(--u) * -0.06) rgba(0, 0, 0, 0.3);
 }
 
-.device img {
+.screen {
+  position: relative;
+  overflow: hidden;
+  border-radius: calc(var(--r) - var(--bezel) - var(--rim));
+  background: linear-gradient(125deg, #1b1b1e, #050506 40%);
+}
+
+.screen img {
   display: block;
   width: 100%;
-  height: auto;
-}
-
-.ipad {
-  padding: calc(var(--w) * 0.024);
-  border-radius: calc(var(--w) * 0.04);
-}
-
-.ipad img {
-  border-radius: calc(var(--w) * 0.016);
+  height: 100%;
+  object-fit: cover;
 }
 
 .iphone {
-  padding: calc(var(--w) * 0.034);
-  border-radius: calc(var(--w) * 0.165);
+  --bezel: calc(var(--u) * 0.026);
+  --r: calc(var(--u) * 0.168);
 }
 
-.iphone {
-  position: relative;
+.iphone .screen {
+  aspect-ratio: 1320 / 2868;
 }
 
-.iphone img {
-  border-radius: calc(var(--w) * 0.131);
+.iphone.landscape {
+  --u: calc(var(--w) * 0.46);
 }
 
-.iphone::after {
-  content: "";
-  position: absolute;
-  top: calc(var(--w) * 0.064);
-  left: 50%;
-  width: calc(var(--w) * 0.267);
-  height: calc(var(--w) * 0.078);
-  border-radius: 999px;
-  background: #000;
-  translate: -50%;
-}
-
-.stage {
-  --ipad: min(980px, 100vw - 2 * var(--gutter) - 6vw);
-  position: relative;
-  width: var(--ipad);
-  margin: clamp(56px, 7vw, 96px) auto 0;
-  padding-bottom: calc(var(--ipad) * 0.07);
-  translate: calc(var(--ipad) * -0.02);
-}
-
-.stage .ipad {
-  --w: var(--ipad);
-}
-
-.stage .iphone {
-  --w: calc(var(--ipad) * 0.235);
-  position: absolute;
-  right: calc(var(--ipad) * -0.045);
-  bottom: 0;
+.iphone.landscape .screen {
+  aspect-ratio: 2868 / 1320;
 }
 
 .duo {
-  display: flex;
-  justify-content: center;
-  align-items: flex-start;
-  gap: clamp(16px, 2.6vw, 36px);
+  --bezel: calc(var(--u) * 0.012);
+  --r: calc(var(--u) * 0.074);
 }
 
-.duo .iphone {
-  --w: clamp(140px, 19vw, 252px);
+.duo .screen {
+  aspect-ratio: 2853 / 2007;
 }
 
-.duo .iphone + .iphone {
-  margin-top: 14%;
+/* The hinge, where it meets the frame */
+.duo::before {
+  content: "";
+  position: absolute;
+  inset: calc(var(--rim) * -1) auto;
+  left: 50%;
+  width: calc(var(--u) * 0.02);
+  background: linear-gradient(#4a4a4f, #4a4a4f) top / 100% var(--rim) no-repeat,
+    linear-gradient(#4a4a4f, #4a4a4f) bottom / 100% var(--rim) no-repeat;
+  translate: -50%;
+}
+
+.ipad {
+  --bezel: calc(var(--u) * 0.022);
+  --r: calc(var(--u) * 0.05);
+}
+
+.ipad .screen {
+  aspect-ratio: 2752 / 2064;
+}
+
+.macbook {
+  --bezel: calc(var(--u) * 0.013);
+  --r: calc(var(--u) * 0.024);
+  --base: calc(var(--u) * 0.02);
+  margin-bottom: var(--base);
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+  box-shadow: none;
+}
+
+.macbook .screen {
+  aspect-ratio: 16 / 10;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.macbook::after {
+  content: "";
+  position: absolute;
+  top: calc(100% + var(--rim));
+  left: -9%;
+  width: 118%;
+  height: var(--base);
+  border-radius: calc(var(--u) * 0.004) calc(var(--u) * 0.004) calc(var(--u) * 0.024) calc(var(--u) * 0.024);
+  background:
+    radial-gradient(ellipse 9% 46% at 50% 0, #9a9aa0 98%, transparent) no-repeat,
+    linear-gradient(#e9e9ec, #c9c9ce 45%, #98989e);
+  box-shadow: 0 calc(var(--u) * 0.03) calc(var(--u) * 0.05) calc(var(--u) * -0.012) rgba(0, 0, 0, 0.35);
+}
+
+/* Lineup: one Mac, and the device it is open on right now */
+
+.stage {
+  --s: min(1024px, 100vw - 2 * var(--gutter));
+  width: var(--s);
+  margin: clamp(28px, 3.4vw, 44px) auto 0;
+}
+
+.lineup {
+  position: relative;
+  height: calc(var(--s) * 0.358);
+}
+
+.lineup .dev {
+  position: absolute;
+  bottom: 0;
+}
+
+.lineup .macbook {
+  --w: calc(var(--s) * 0.5);
+  left: calc(var(--s) * 0.262);
+}
+
+.lineup .iphone {
+  --w: calc(var(--s) * 0.094);
+  left: 0;
+  z-index: 2;
+}
+
+.lineup .duo {
+  --w: calc(var(--s) * 0.226);
+  left: calc(var(--s) * 0.116);
+  z-index: 1;
+}
+
+.lineup .ipad {
+  --w: calc(var(--s) * 0.33);
+  right: 0;
+  z-index: 1;
+}
+
+/* A device the Mac is not open on is a pale silhouette */
+.relay::after {
+  content: "";
+  position: absolute;
+  inset: calc(var(--rim) * -1);
+  border-radius: var(--r);
+  background: #ededf0;
+  box-shadow: inset 0 0 0 1px #dedee3;
+}
+
+.relay .screen img {
+  opacity: 0;
+}
+
+.relay.first::after {
+  opacity: 0;
+}
+
+.relay.first .screen img {
+  opacity: 1;
+}
+
+/* The touch that opens the Mac on this device */
+.relay .screen::after {
+  content: "";
+  position: absolute;
+  top: 44%;
+  left: 50%;
+  width: calc(var(--u) * 0.16);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.55);
+  translate: -50% -50%;
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .relay::after,
+  .relay.first::after {
+    animation: relay-veil 10.5s calc(var(--i) * 3.5s) infinite both;
+  }
+
+  .relay .screen img,
+  .relay.first .screen img {
+    animation: relay-screen 10.5s calc(var(--i) * 3.5s) infinite both;
+  }
+
+  .relay .screen::after {
+    animation: relay-tap 10.5s calc(var(--i) * 3.5s) infinite both;
+  }
+
+  .lineup.paused .relay::after,
+  .lineup.paused .relay .screen img,
+  .lineup.paused .relay .screen::after {
+    animation-play-state: paused;
+  }
+}
+
+@keyframes relay-veil {
+  0% { opacity: 1; }
+  3%, 33.3% { opacity: 0; }
+  37%, 100% { opacity: 1; }
+}
+
+@keyframes relay-screen {
+  0%, 5% { opacity: 0; scale: 1.04; }
+  10%, 33.3% { opacity: 1; scale: 1; }
+  36%, 100% { opacity: 0; scale: 1; }
+}
+
+@keyframes relay-tap {
+  0%, 2.5% { opacity: 0; scale: 0.4; }
+  4.5% { opacity: 1; scale: 1; }
+  8%, 100% { opacity: 0; scale: 2.2; }
+}
+
+.pause {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  margin: 18px 0 0 auto;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.pause::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  border-inline: 3px solid var(--muted);
+}
+
+.pause[aria-label^="Play"]::before {
+  width: 0;
+  height: 0;
+  margin-left: 3px;
+  border-block: 6px solid transparent;
+  border-inline: 0;
+  border-left: 9px solid var(--muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pause {
+    display: none;
+  }
 }
 
 /* Feature sections */
@@ -349,7 +466,7 @@ p {
 .feature {
   max-width: 1120px;
   margin: 0 auto;
-  padding: clamp(104px, 15vw, 208px) var(--gutter) 0;
+  padding: clamp(104px, 14vw, 192px) var(--gutter) 0;
 }
 
 .feature h2 {
@@ -386,6 +503,20 @@ p {
   order: 2;
 }
 
+.visual {
+  display: flex;
+  justify-content: center;
+  container-type: inline-size;
+}
+
+.visual .iphone {
+  --w: clamp(220px, 25vw, 320px);
+}
+
+.visual .iphone.landscape {
+  --w: min(100cqi, 560px);
+}
+
 .center {
   text-align: center;
 }
@@ -395,9 +526,30 @@ p {
   margin-inline: auto;
 }
 
+.center .dev {
+  margin: clamp(48px, 6vw, 80px) auto 0;
+}
+
+.center .duo {
+  --w: min(860px, 100vw - 2 * var(--gutter));
+}
+
 .center .ipad {
   --w: min(1024px, 100vw - 2 * var(--gutter));
-  margin: clamp(48px, 6vw, 80px) auto 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @supports (animation-timeline: view()) {
+    .feature .dev {
+      animation: rise linear both;
+      animation-timeline: view();
+      animation-range: entry 0% entry 70%;
+    }
+  }
+}
+
+@keyframes rise {
+  from { opacity: 0; translate: 0 56px; scale: 0.97; }
 }
 
 .facts {
@@ -571,20 +723,6 @@ p {
   .split .body {
     margin-inline: auto;
     text-wrap: balance;
-  }
-
-  .duo .iphone {
-    --w: min(40vw, 230px);
-  }
-
-  .stage {
-    --ipad: calc(100vw - 2 * var(--gutter) - 5vw);
-    padding-bottom: calc(var(--ipad) * 0.16);
-  }
-
-  .stage .iphone {
-    --w: calc(var(--ipad) * 0.3);
-    right: calc(var(--ipad) * -0.06);
   }
 
   .facts {
