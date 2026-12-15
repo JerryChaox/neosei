@@ -83,7 +83,7 @@ final class PowerManager {
     func unlockSession(password: String) {
         // A second request while the first is still being typed would land in the same password field.
         guard unlockTask == nil else { return }
-        let displayWasAsleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
+        let displayWasAsleep = Self.isDisplayAsleep
         unlockTask = Task {
             defer { unlockTask = nil }
             await wakeDisplayAndWait()
@@ -144,10 +144,13 @@ final class PowerManager {
         IOPMAssertionDeclareUserActivity("Neosei remote wake" as CFString, kIOPMUserActiveLocal, &userActivityAssertion)
     }
 
+    /// Not simply nonzero: a display that can't be queried reads -1.
+    private static var isDisplayAsleep: Bool { CGDisplayIsAsleep(CGMainDisplayID()) == 1 }
+
     /// No virtual display can be created while the display sleeps.
     func wakeDisplayAndWait() async {
         wakeDisplay()
-        for _ in 0..<30 where CGDisplayIsAsleep(CGMainDisplayID()) != 0 {
+        for _ in 0..<30 where Self.isDisplayAsleep {
             try? await Task.sleep(for: .milliseconds(100))
         }
     }

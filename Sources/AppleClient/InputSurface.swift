@@ -246,9 +246,9 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         // fail: a pinch doesn't fail until the fingers lift.
         scrollView.canPinch = { [weak self] in
             guard let self else { return false }
-            return self.scrollView.zoomScale > 1.01 || self.fingers.isPairSpreading
+            return self.scrollView.zoomScale > 1.01 || self.fingers.isPairSpreading() != false
         }
-        trackpad.canBeginScroll = { [weak self] in self?.fingers.isPairSpreading == false }
+        trackpad.canBeginScroll = { [weak self] in self?.fingers.isPairSpreading() != true }
 
         keyboardProxy.session = { [weak self] in self?.session }
         keyboardProxy.onEndEditing = { [weak self] in self?.softKeyboardEnded() }
@@ -494,7 +494,7 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
     }
 
     override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
-        g !== remoteScroll || !fingers.isPairSpreading
+        g !== remoteScroll || fingers.isPairSpreading() != true
     }
 
     /// `pointerScroll` is for scroll wheels and trackpad scrolling only; touches have recognizers of their own.
@@ -976,7 +976,10 @@ private final class TouchClusterTracker: UIGestureRecognizer {
     private(set) var lastMultiTouchEndTime: TimeInterval = 0
     private var activeTouches: Set<UITouch> = []
     /// Where the first two fingers were when the second one landed.
-    private var pairStart: [(touch: UITouch, point: CGPoint)] = []
+    private var pairStart: [(touch: UITouch, point: CGPoint)] = [] {
+        didSet { pairSpreads = nil }
+    }
+    private var pairSpreads: Bool?
 
     init() {
         super.init(target: nil, action: nil)
@@ -995,14 +998,17 @@ private final class TouchClusterTracker: UIGestureRecognizer {
         activeTouchCount > 0 ? peakTouchesInCluster : lastCompletedClusterPeak
     }
 
-    /// The first two fingers changed their distance more than they travelled together.
-    var isPairSpreading: Bool {
-        guard pairStart.count == 2 else { return false }
+    /// Whether the first two fingers changed their distance more than they travelled together. Settled the first
+    /// time it is asked, so pinch and scroll can't both be refused. Nil without two fingers, as for a pinch on
+    /// an iPad's trackpad.
+    func isPairSpreading() -> Bool? {
+        guard pairSpreads == nil, pairStart.count == 2 else { return pairSpreads }
         let (a, b) = (pairStart[0].point, pairStart[1].point)
         let (c, d) = (pairStart[0].touch.location(in: view), pairStart[1].touch.location(in: view))
         let spread = abs(hypot(c.x - d.x, c.y - d.y) - hypot(a.x - b.x, a.y - b.y))
         let travel = hypot(c.x + d.x - a.x - b.x, c.y + d.y - a.y - b.y) / 2
-        return spread > travel
+        pairSpreads = spread > travel
+        return pairSpreads
     }
 
     func isAlone(_ touch: UITouch) -> Bool {
