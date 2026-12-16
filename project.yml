@@ -18,11 +18,28 @@ settings:
     CODE_SIGN_STYLE: Automatic
     GENERATE_INFOPLIST_FILE: YES
     ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-    MARKETING_VERSION: "1.1.9"
-    CURRENT_PROJECT_VERSION: "11"
+    MARKETING_VERSION: "1.2.0"
+    CURRENT_PROJECT_VERSION: "12"
     ENABLE_USER_SCRIPT_SANDBOXING: NO
 
 targets:
+  NeoseiMicrophone:
+    type: bundle
+    platform: macOS
+    sources:
+      - path: Sources/MicDriver
+        excludes: [Info.plist]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jerrychaox.neosei.microphone
+        PRODUCT_NAME: NeoseiMicrophone
+        WRAPPER_EXTENSION: driver
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Sources/MicDriver/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        GCC_SYMBOLS_PRIVATE_EXTERN: YES
+        SKIP_INSTALL: YES
+
   Neosei_macOS:
     type: application
     platform: macOS
@@ -51,6 +68,10 @@ targets:
         product: TransportKit
       - package: NeoseiKit
         product: CVirtualDisplayBridge
+      - target: NeoseiMicrophone
+        embed: true
+        copy:
+          destination: plugins
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.jerrychaox.neosei
@@ -76,6 +97,7 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         NSLocalNetworkUsageDescription: "Discover and connect to your Macs."
         NSFaceIDUsageDescription: "Unlock your Mac with Face ID."
+        NSMicrophoneUsageDescription: "Talk to apps on your Mac."
         NSBonjourServices:
           - _neosei._tcp
         UIApplicationSceneManifest:

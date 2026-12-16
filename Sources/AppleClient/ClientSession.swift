@@ -4,6 +4,7 @@ import Observation
 import SharedCore
 import TransportKit
 #if os(iOS)
+import AVFAudio
 import UIKit
 #elseif os(macOS)
 import AppKit
@@ -53,6 +54,15 @@ final class ClientSession {
     private(set) var lockedFromHere = false
     private(set) var hostKeepAwake = false
     private(set) var hostMacAddress: String?
+    #if os(iOS)
+    /// Nil when the host can't take a microphone, false until its audio driver is installed. Outlives a reconnect:
+    /// a lost connection doesn't uninstall anything.
+    private(set) var hostMicrophoneReady: Bool?
+    private(set) var isTalking = false
+    /// Set when the driver arrives during the session, until the user has been told how to talk.
+    var microphoneJustInstalled = false
+    @ObservationIgnored private let microphone = MicrophoneCapture()
+    #endif
     private(set) var resolvedHostID: String?
 
     @ObservationIgnored let decoder = VideoStreamDecoder()
@@ -196,6 +206,47 @@ final class ClientSession {
         guard helloSent, !password.isEmpty else { return }
         control?.send(.unlockSession(password: password))
     }
+
+    // MARK: Microphone
+
+    #if os(iOS)
+    func startTalking() {
+        guard helloSent, let control, hostMicrophoneReady == true, !isTalking else { return }
+        switch AVAudioApplication.shared.recordPermission {
+        case .granted:
+            break
+        case .undetermined:
+            // The prompt takes the finger off the button, so talking starts as if it had been tapped.
+            AVAudioApplication.requestRecordPermission { [weak self] granted in
+                if granted { Task { @MainActor in self?.startTalking() } }
+            }
+            return
+        default:
+            if let settings = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(settings) }
+            return
+        }
+        isTalking = true
+        microphone.start(
+            prepare: { [audioPlayer] in audioPlayer.setRecording(true) },
+            onChunk: { control.send(.microphone($0)) },
+            onStopped: { [weak self] in Task { @MainActor in self?.stopTalking() } }
+        )
+    }
+
+    func installMicrophone() {
+        guard helloSent else { return }
+        control?.send(.installMicrophone)
+    }
+
+    func stopTalking() {
+        guard isTalking else { return }
+        isTalking = false
+        microphone.stop { [control, audioPlayer] in
+            control?.send(.microphone(Data()))
+            audioPlayer.setRecording(false)
+        }
+    }
+    #endif
 
     // MARK: Viewport
 
@@ -490,7 +541,11 @@ final class ClientSession {
             learn(macAddress: macAddress)
             syncLocalClipboardToHost()
             startClipboardMonitoring()
-        case let .hostState(isLocked, keepAwake, macAddress):
+        case let .hostState(isLocked, keepAwake, macAddress, microphoneReady):
+            #if os(iOS)
+            if hostMicrophoneReady == false, microphoneReady == true { microphoneJustInstalled = true }
+            hostMicrophoneReady = microphoneReady
+            #endif
             if hostIsLocked, !isLocked { lockedFromHere = false }
             hostIsLocked = isLocked
             hostKeepAwake = keepAwake
@@ -515,7 +570,7 @@ final class ClientSession {
             connectionState = .sessionBusy(hostName: hostName, activeClientName: activeClientName)
         case let .ping(nonce, sentAtUs):
             control?.send(.pong(nonce: nonce, clientSentAtUs: sentAtUs, serverReceivedAtUs: Self.nowUs))
-        case .hello, .input, .requestIDR, .requestPreview, .previewFrame, .setCursorVisible, .authChallenge, .authResponse, .authResult, .powerAction, .unlockSession:
+        case .hello, .input, .requestIDR, .requestPreview, .previewFrame, .setCursorVisible, .authChallenge, .authResponse, .authResult, .powerAction, .unlockSession, .microphone, .installMicrophone:
             break
         }
     }
@@ -594,6 +649,9 @@ final class ClientSession {
 
     private func teardown() {
         stopClipboardMonitoring()
+        #if os(iOS)
+        stopTalking()
+        #endif
         hostIsLocked = false
         hostKeepAwake = false
         if !latchedModifiers.isEmpty { latchedModifiers = [] }
