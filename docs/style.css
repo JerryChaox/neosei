@@ -104,10 +104,18 @@ p {
 }
 
 .brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   font-size: 19px;
   font-weight: 600;
   letter-spacing: -0.025em;
   text-decoration: none;
+}
+
+.brand img {
+  border-radius: 22.5%;
+  box-shadow: 0 0 0 0.5px rgb(0 0 0 / 0.16);
 }
 
 .bar nav {
