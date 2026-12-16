@@ -241,14 +241,6 @@ p {
   aspect-ratio: 1320 / 2868;
 }
 
-.iphone.landscape {
-  --u: calc(var(--w) * 0.46);
-}
-
-.iphone.landscape .screen {
-  aspect-ratio: 2868 / 1320;
-}
-
 .duo {
   --bezel: calc(var(--u) * 0.012);
   --r: calc(var(--u) * 0.074);
@@ -486,10 +478,6 @@ p {
 
 .visual .iphone {
   --w: clamp(220px, 25vw, 320px);
-}
-
-.visual .iphone.landscape {
-  --w: min(100cqi, 560px);
 }
 
 .center {
