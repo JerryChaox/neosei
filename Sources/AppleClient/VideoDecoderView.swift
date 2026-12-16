@@ -3,6 +3,7 @@ import CoreMedia
 import os
 import SharedCore
 import SwiftUI
+import VideoToolbox
 
 /// Feeds the locked wire video format (config packet → HVCC length-prefixed NALUs) into an
 /// `AVSampleBufferVideoRenderer`. All decode state lives on one serial queue.
@@ -25,6 +26,14 @@ final class VideoStreamDecoder: @unchecked Sendable {
 
     func attach(_ renderer: AVSampleBufferVideoRenderer) {
         queue.sync { self.renderer = renderer }
+    }
+
+    /// The picture on screen right now, at the Mac's own resolution.
+    func currentImage() -> CGImage? {
+        guard let buffer = queue.sync(execute: { renderer?.displayedPixelBuffer() }) else { return nil }
+        var image: CGImage?
+        VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image)
+        return image
     }
 
     func ingest(_ frame: MediaReassembler.AssembledFrame) {

@@ -30,6 +30,8 @@
 	<string>Discover and connect to your Macs.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Talk to apps on your Mac.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Save screenshots of your Mac.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
