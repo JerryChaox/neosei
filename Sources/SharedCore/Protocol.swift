@@ -101,6 +101,11 @@ public enum PowerAction: String, Codable, Sendable {
     case lock, displaySleep, sleep, wake, setKeepAwakeOn, setKeepAwakeOff
 }
 
+/// What `ControlMessage.microphone` carries: mono Int16 little-endian PCM at a rate speech recognizers use natively.
+public enum MicrophoneFormat {
+    public static let sampleRate = 24_000.0
+}
+
 public enum ControlMessage: Codable, Sendable, Equatable {
     case authChallenge(hostID: String, hostName: String, nonce: Data, ephemeralPublicKey: Data)
     case authResponse(clientID: String, clientName: String, publicKey: Data, ephemeralPublicKey: Data, signature: Data, autoTrustProof: Data?, pairingCode: String?, requestApproval: Bool? = nil)
@@ -120,7 +125,12 @@ public enum ControlMessage: Codable, Sendable, Equatable {
     case bye(reason: String)
     case powerAction(PowerAction)
     case unlockSession(password: String)
-    case hostState(isLocked: Bool, keepAwake: Bool, macAddress: String?)
+    /// `microphoneReady` is nil from a host that can't take a microphone, and false until its audio driver is installed.
+    case hostState(isLocked: Bool, keepAwake: Bool, macAddress: String?, microphoneReady: Bool? = nil)
+    /// A chunk of the client's voice in `MicrophoneFormat`; an empty one ends the utterance.
+    case microphone(Data)
+    /// Asks for the audio driver, which the host installs once an administrator password is typed on its screen.
+    case installMicrophone
 }
 
 // MARK: - Media Packet Header (20 bytes, big-endian)

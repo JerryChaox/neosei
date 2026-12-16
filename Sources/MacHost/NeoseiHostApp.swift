@@ -52,6 +52,7 @@ struct HostPopover: View {
 
             permissionRow("Screen", systemImage: "rectangle.dashed", granted: permissions.screen, action: permissions.requestScreen)
             permissionRow("Control", systemImage: "cursorarrow", granted: permissions.accessibility, action: permissions.requestAccessibility)
+            permissionRow("Microphone", systemImage: "microphone", granted: host.microphoneReady, title: "Install", action: host.installMicrophone)
 
             Divider()
 
@@ -105,6 +106,7 @@ struct HostPopover: View {
         .frame(width: 240)
         .onAppear {
             permissions.refresh()
+            host.refreshMicrophone()
             launchAtLogin = SMAppService.mainApp.status == .enabled
             address = HostAddress.preferred()
             host.updates.checkIfDue()
@@ -277,7 +279,7 @@ struct HostPopover: View {
         return host.connectedClientName == nil ? .orange : .green
     }
 
-    private func permissionRow(_ title: String, systemImage: String, granted: Bool, action: @escaping () -> Void) -> some View {
+    private func permissionRow(_ title: String, systemImage: String, granted: Bool, title buttonTitle: String = "Allow", action: @escaping () -> Void) -> some View {
         HStack {
             Label(title, systemImage: systemImage)
             Spacer()
@@ -285,7 +287,7 @@ struct HostPopover: View {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.green)
             } else {
-                Button("Allow", action: action)
+                Button(buttonTitle, action: action)
                     .buttonStyle(.glass)
                     .controlSize(.small)
             }

@@ -28,6 +28,8 @@
 	<string>Unlock your Mac with Face ID.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Discover and connect to your Macs.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Talk to apps on your Mac.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

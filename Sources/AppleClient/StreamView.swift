@@ -86,6 +86,9 @@ struct StreamView: View {
                 session.setAppActive(phase == .active)
                 if phase == .background {
                     wasBackgrounded = true
+                    #if os(iOS)
+                    session.stopTalking()
+                    #endif
                 } else if phase == .active, wasBackgrounded {
                     wasBackgrounded = false
                     session.resumeFromBackground()
@@ -157,7 +160,7 @@ struct StreamView: View {
                     .placed(in: layout.bar)
                     .transition(.opacity)
                 } else if isStreaming, keyboardActive {
-                    KeyboardAccessoryBar(session: session, mode: mode, keyboardActive: $keyboardActive)
+                    KeyboardAccessoryBar(session: session, keyboardActive: $keyboardActive)
                         .padding(.horizontal, 8)
                         .placed(in: layout.bar)
                         .transition(.opacity)
@@ -166,7 +169,8 @@ struct StreamView: View {
                     status
                         .placed(in: layout.visible)
                 }
-                if !chromeHidden, !splitStream {
+                // A live microphone always shows.
+                if !chromeHidden || session.isTalking, !splitStream {
                     LandscapeCornerChrome(
                         session: session,
                         mode: mode,
@@ -508,13 +512,14 @@ private struct Shake: GeometryEffect {
 
 #if os(iOS)
 /// Where everything sits, in window coordinates: a full-screen canvas everywhere, except an iPhone
-/// held upright, where the Mac screen takes the top 58%, above one slim bar and a dedicated trackpad.
+/// held upright, where the Mac screen takes the top 57%, above one slim bar and a dedicated trackpad:
+/// any more, and the bar riding the keyboard covers its foot.
 /// The canvas never moves or resizes for the keyboard; `obscuredBottom` says how much of it is covered.
 @MainActor
 struct StreamLayout {
     static let barZone: CGFloat = 48
     static let keyRowZone: CGFloat = 60
-    static let splitCanvasRatio: CGFloat = 0.58
+    static let splitCanvasRatio: CGFloat = 0.57
     /// No resting safe-area inset is this tall: a bottom inset beyond it is the keyboard.
     static let keyboardMinimumHeight: CGFloat = 80
 
@@ -542,7 +547,7 @@ struct StreamLayout {
 
     /// Upright, a short wide screen already gives the Mac a landscape canvas; a tall narrow one cannot.
     static func uprightCanvasIsLandscape(short: CGFloat, long: CGFloat, topInset: CGFloat) -> Bool {
-        short >= (long - topInset) * splitCanvasRatio
+        short >= (long - topInset) * 0.58
     }
 
     init(_ geo: GeometryProxy, keyboardActive: Bool, restingBottomInset: CGFloat) {
@@ -570,20 +575,24 @@ struct StreamLayout {
         chromeCornerInset = phone && side == 0 && top == 0 ? 18 : 10
         isSplit = phone && window.height > window.width
         if isSplit {
-            var canvasBottom = top + ((window.height - top) * Self.splitCanvasRatio).rounded()
-            var barTop = canvasBottom
             if let crease = Self.crease(geo, in: window) {
-                canvasBottom = crease.minY
-                barTop = crease.maxY
-            }
-            canvas = CGRect(x: side, y: top, width: width, height: canvasBottom - top)
-            if keyboardActive {
-                // The bar leaves its slot under the Mac screen for the one above the keyboard.
-                bar = CGRect(x: side, y: keyboardTop - Self.barZone, width: width, height: Self.barZone)
-                trackpad = CGRect(x: side, y: barTop, width: width, height: max(bar.minY - barTop, 0))
+                // Half open, the keyboard's inset reaches up to the crease, far above its keys. A bar that rode
+                // it would cover the Mac screen, so it stays above the crease for good.
+                bar = CGRect(x: side, y: crease.minY - Self.barZone, width: width, height: Self.barZone)
+                canvas = CGRect(x: side, y: top, width: width, height: bar.minY - top)
+                let bottom = keyboardActive ? keyboardTop : window.height
+                trackpad = CGRect(x: side, y: crease.maxY, width: width, height: max(bottom - crease.maxY, 0))
             } else {
-                bar = CGRect(x: side, y: barTop, width: width, height: Self.barZone)
-                trackpad = CGRect(x: side, y: bar.maxY, width: width, height: max(window.height - bar.maxY, 0))
+                let canvasBottom = top + ((window.height - top) * Self.splitCanvasRatio).rounded()
+                canvas = CGRect(x: side, y: top, width: width, height: canvasBottom - top)
+                if keyboardActive {
+                    // The bar leaves its slot under the Mac screen for the one above the keyboard.
+                    bar = CGRect(x: side, y: keyboardTop - Self.barZone, width: width, height: Self.barZone)
+                    trackpad = CGRect(x: side, y: canvasBottom, width: width, height: max(bar.minY - canvasBottom, 0))
+                } else {
+                    bar = CGRect(x: side, y: canvasBottom, width: width, height: Self.barZone)
+                    trackpad = CGRect(x: side, y: bar.maxY, width: width, height: max(window.height - bar.maxY, 0))
+                }
             }
         } else {
             canvas = content
@@ -593,8 +602,8 @@ struct StreamLayout {
         obscuredBottom = keyboardActive ? min(max(canvas.maxY - bar.minY, 0), canvas.height) : 0
     }
 
-    /// The fold of a half-open phone, where it lies across the screen: the Mac screen ends above
-    /// it and the controls start below, like a laptop.
+    /// The fold of a half-open phone, where it lies across the screen: the Mac screen and its bar end above
+    /// it and the trackpad starts below, like a laptop.
     private static func crease(_ geo: GeometryProxy, in window: CGSize) -> CGRect? {
         guard #available(iOS 27.1, *) else { return nil }
         let safe = geo.safeAreaInsets
@@ -869,6 +878,81 @@ struct PowerMenuItems: View {
 }
 
 #if os(iOS)
+/// Makes the phone the Mac's microphone: hold to talk, or tap to leave it on until the next tap.
+struct MicrophoneButton: View {
+    let session: ClientSession
+    let size: CGFloat
+
+    private static let holdThreshold: TimeInterval = 0.4
+    @State private var pressedAt: Date?
+    @GestureState private var isTouching = false
+    @State private var wasTalking = false
+    @State private var offersInstall = false
+
+    var body: some View {
+        if session.hostMicrophoneReady != nil {
+            Image(systemName: session.isTalking ? "microphone.fill" : "microphone")
+                .contentTransition(.symbolEffect(.replace))
+                .foregroundStyle(session.isTalking ? AnyShapeStyle(.orange) : AnyShapeStyle(.primary))
+                .frame(width: size, height: size)
+                .contentShape(.circle)
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .updating($isTouching) { _, isTouching, _ in isTouching = true }
+                        .onChanged { _ in if pressedAt == nil { press() } }
+                        .onEnded { _ in release() }
+                )
+                .onChange(of: isTouching) { _, touching in if !touching { cancelPress() } }
+                .onDisappear { cancelPress() }
+                .sensoryFeedback(.impact, trigger: session.isTalking)
+                .opacity(session.connectionState == .reconnecting ? 0.3 : 1)
+                .disabled(session.connectionState == .reconnecting)
+                .accessibilityLabel("Microphone")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction {
+                    press()
+                    if wasTalking { session.stopTalking() }
+                    pressedAt = nil
+                }
+                // macOS words its own password prompt and never says what it is for.
+                .alert("Install Microphone", isPresented: $offersInstall) {
+                    Button("Install") { session.installMicrophone() }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("To hear this \(UIDevice.current.model), your Mac will ask for its password once.")
+                }
+                .alert("Microphone Ready", isPresented: Bindable(session).microphoneJustInstalled) {
+                    Button("OK") {}
+                } message: {
+                    Text("Hold to talk, or tap to keep it on.")
+                }
+        }
+    }
+
+    private func press() {
+        guard session.hostMicrophoneReady == true else {
+            offersInstall = true
+            return
+        }
+        pressedAt = .now
+        wasTalking = session.isTalking
+        session.startTalking()
+    }
+
+    private func release() {
+        let held = pressedAt.map { Date.now.timeIntervalSince($0) >= Self.holdThreshold } ?? false
+        pressedAt = nil
+        if wasTalking || held { session.stopTalking() }
+    }
+
+    /// The system took the touch, or the button went away under it: there is no `onEnded`, and nobody is holding.
+    private func cancelPress() {
+        guard pressedAt != nil else { return }
+        pressedAt = nil
+        session.stopTalking()
+    }
+}
+
 /// Larger Text, Default or More Space, shared by the corner chrome and the Portrait Split bar.
 struct DisplayScalePicker: View {
     let session: ClientSession
@@ -932,6 +1016,7 @@ private struct LandscapeCornerChrome: View {
                 if expanded {
                     button("Collapse", "chevron.up", action: toggleExpanded)
                         .glassEffectID("toggle", in: glass)
+                    microphoneButton
                     button(
                         mode == .touch ? "Touch" : "Trackpad",
                         mode == .touch ? "hand.point.up.left" : "rectangle.and.hand.point.up.left",
@@ -951,14 +1036,12 @@ private struct LandscapeCornerChrome: View {
                             isSplit ? "Landscape" : "Portrait Split",
                             isSplit ? "rectangle.landscape.rotate" : "rectangle.portrait.rotate"
                         ) {
-                            if isSplit {
-                                OrientationController.shared.set(.allButUpsideDown, preferred: .landscapeRight)
-                            } else {
-                                OrientationController.shared.set(.portrait)
-                            }
+                            // Turns the screen once; it goes on following the phone after that.
+                            OrientationController.shared.set(.allButUpsideDown, preferred: isSplit ? .landscapeRight : .portrait)
                         }
                     }
-                    menu("Power", "power") { PowerMenuItems(session: session) }
+                    // A roomy screen has the height for it; elsewhere it is in the menu.
+                    if !steersOrientation { menu("Power", "power") { PowerMenuItems(session: session) } }
                     menu("More", "ellipsis") { moreItems }
                     button("Disconnect", "xmark", action: onDisconnect)
                 } else {
@@ -969,11 +1052,22 @@ private struct LandscapeCornerChrome: View {
                         action: toggleExpanded
                     )
                     .glassEffectID("toggle", in: glass)
+                    microphoneButton
                     if isZoomed {
                         button("Reset Zoom", "arrow.down.right.and.arrow.up.left", action: onResetZoom)
                     }
                 }
             }
+        }
+    }
+
+    /// In reach even when the stack is folded: talking is a hold, and nobody finds it behind another button.
+    @ViewBuilder
+    private var microphoneButton: some View {
+        if session.hostMicrophoneReady != nil {
+            MicrophoneButton(session: session, size: 36)
+                .glassEffect(.regular.interactive(), in: .circle)
+                .glassEffectID("microphone", in: glass)
         }
     }
 
@@ -999,6 +1093,7 @@ private struct LandscapeCornerChrome: View {
             Button("Reset Zoom", systemImage: "arrow.down.right.and.arrow.up.left", action: onResetZoom)
         }
         Button("Refresh Stream", systemImage: "arrow.triangle.2.circlepath") { session.requestIDR() }
+        if steersOrientation { Menu("Power", systemImage: "power") { PowerMenuItems(session: session) } }
         Divider()
         Text("\(session.fps)fps · \(session.rttMs.map { "\($0)ms" } ?? "–")")
     }

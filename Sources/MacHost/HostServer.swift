@@ -24,6 +24,8 @@ final class HostServer {
     let updates = UpdateChecker()
 
     @ObservationIgnored private let clipboard = ClipboardSync()
+    @ObservationIgnored private let microphone = VirtualMicrophone()
+    private(set) var microphoneReady = false
     @ObservationIgnored private let hostName = Host.current().localizedName ?? "Mac"
     @ObservationIgnored private var server: ControlServer?
     @ObservationIgnored private var mediaServer: MediaStreamServer?
@@ -48,6 +50,7 @@ final class HostServer {
 
     init() {
         if EmbeddedTailscale.shared.isEnabled { startEmbeddedTailscale() }
+        refreshMicrophone()
         power.onStateChanged = { [weak self] in
             guard let self else { return }
             self.session?.send(self.hostState)
@@ -58,6 +61,7 @@ final class HostServer {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.input?.releaseAll()
+                self.microphone.endSession()
                 self.displayMirror?.stop()
                 self.display?.invalidate()
             }
@@ -305,6 +309,10 @@ final class HostServer {
             power.perform(action)
         case let .unlockSession(password):
             power.unlockSession(password: password)
+        case let .microphone(pcm):
+            microphone.receive(pcm)
+        case .installMicrophone:
+            installMicrophone()
         case let .setCursorVisible(visible):
             cursorVisible = visible
             pipeline?.setCursorVisible(visible)
@@ -323,7 +331,26 @@ final class HostServer {
     }
 
     private var hostState: ControlMessage {
-        .hostState(isLocked: power.isScreenLocked, keepAwake: power.keepAwakeEnabled, macAddress: power.primaryMACAddress)
+        .hostState(
+            isLocked: power.isScreenLocked,
+            keepAwake: power.keepAwakeEnabled,
+            macAddress: power.primaryMACAddress,
+            microphoneReady: microphoneReady
+        )
+    }
+
+    // MARK: - Microphone
+
+    func refreshMicrophone() {
+        microphoneReady = microphone.isReady
+    }
+
+    func installMicrophone() {
+        Task {
+            await microphone.install()
+            refreshMicrophone()
+            session?.send(hostState)
+        }
     }
 
     /// Answers a one-shot power request (no stream) with the host's state, then closes once that has flushed.
@@ -492,6 +519,7 @@ final class HostServer {
     /// - Parameter reason: told to the client in a `bye` before its connection closes; nil just closes it.
     private func endSession(reason: String? = nil) {
         clipboard.stop()
+        microphone.endSession()
         power.setStreamingActive(false)
         input?.releaseAll()
         input = nil
@@ -602,6 +630,7 @@ final class HostServer {
             tailscaleHosts: tsHosts.isEmpty ? nil : tsHosts,
             macAddress: power.primaryMACAddress
         ))
+        refreshMicrophone()
         source.send(hostState)
         hostLog.info("Streaming \(active.pixelWidth)x\(active.pixelHeight)@\(active.refreshRate)Hz (media port \(NeoseiProtocol.defaultMediaPort))")
         await startPipeline()

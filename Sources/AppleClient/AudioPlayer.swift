@@ -12,6 +12,9 @@ final class AudioStreamPlayer: @unchecked Sendable {
     /// Playback is wanted; the engine itself may be down (interruption, route change, background).
     private var running = false
     private var muted = false
+    #if os(iOS)
+    private var recording = false
+    #endif
     private var queuedFrames: AVAudioFrameCount = 0
     /// Bumped whenever the node is stopped, so completions from flushed buffers are ignored.
     private var generation = 0
@@ -68,10 +71,7 @@ final class AudioStreamPlayer: @unchecked Sendable {
     func resumeIfRunning() {
         guard lock.withLock({ running }), !engine.isRunning else { return }
         #if os(iOS)
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-        try? session.setPreferredIOBufferDuration(0.005)
-        try? session.setActive(true)
+        activateSession()
         #endif
         lock.withLock {
             generation &+= 1
@@ -83,6 +83,26 @@ final class AudioStreamPlayer: @unchecked Sendable {
         guard (try? engine.start()) != nil else { return }
         node.play()
     }
+
+    #if os(iOS)
+    /// The audio session is shared by playback and the microphone, so one place decides what it allows.
+    func setRecording(_ on: Bool) {
+        lock.withLock { recording = on }
+        if lock.withLock({ running }) { activateSession() }
+    }
+
+    private func activateSession() {
+        let session = AVAudioSession.sharedInstance()
+        if lock.withLock({ recording }) {
+            // Headphones stay on A2DP: their own microphone would drop the Mac's sound to call quality.
+            try? session.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP])
+        } else {
+            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        }
+        try? session.setPreferredIOBufferDuration(0.005)
+        try? session.setActive(true)
+    }
+    #endif
 
     func stop() {
         let wasRunning = lock.withLock {

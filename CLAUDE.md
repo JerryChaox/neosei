@@ -15,6 +15,7 @@ neosei/
 │   ├── TransportKit/             # Network.framework (QUIC control + UDP/QUIC media), Bonjour, Tailscale
 │   ├── DisplayProbe/             # CLI probe & benchmark (virtual display + SCK + VT)
 │   ├── MacHost/                  # macOS menu bar host app (owned by claude-host)
+│   ├── MicDriver/                # Core Audio driver: the "Neosei Microphone" input Mac apps record from
 │   └── AppleClient/              # iOS/iPadOS/macOS SwiftUI client (owned by claude-client)
 └── Tests/
     └── SharedCoreTests/
@@ -44,6 +45,7 @@ neosei/
    - `input`: pointer move/down/up (direct touch & relative trackpad), scroll, pinch, key down/up with modifiers.
    - `clipboard`: bidirectional UTF-8 text sync.
    - `requestIDR`: client requests immediate keyframe on packet loss / foreground resume.
+   - `microphone` / `installMicrophone`: the iPhone's or iPad's voice as `MicrophoneFormat` PCM (empty = end of utterance), and the request to install the driver Mac apps hear it through (`hostState.microphoneReady`: nil = unsupported host, false = not installed).
    - `ping` / `pong`: RTT & clock telemetry.
 2. **Media Channel** (low-latency framed HEVC over `MediaUDPSender` / `MediaUDPReceiver` in `TransportKit`):
    - `MediaPacketHeader` (24B) handles UDP fragmentation safely under WireGuard/Tailscale MTU (1180B chunks).
