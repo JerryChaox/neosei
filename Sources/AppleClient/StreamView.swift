@@ -119,7 +119,7 @@ struct StreamView: View {
             let mode = layout.isSplit ? $splitMode : $fullMode
             let splitStream = layout.isSplit && isStreaming
             let barWanted = !chromeHidden && (layout.steersOrientation ? showsFloatingBar : !hidesDockedBar)
-            let showsBar = isStreaming && (layout.isSplit || keyboardActive || barWanted)
+            let showsBar = isLive && (layout.isSplit || keyboardActive || barWanted)
             ZStack(alignment: .topLeading) {
                 // Only with a stream to drive, and dropped while the software keyboard leaves it no room.
                 if splitStream, layout.trackpad.height > 44 {
@@ -160,6 +160,7 @@ struct StreamView: View {
                         mode: mode,
                         keyboardActive: $keyboardActive,
                         isZoomed: isZoomed,
+                        floats: layout.canvas.maxY > layout.bar.minY && !keyboardActive,
                         onResetZoom: { resetZoomToken &+= 1 },
                         // Turns the screen once; it goes on following the phone after that.
                         onRotate: layout.steersOrientation ? {
@@ -181,7 +182,7 @@ struct StreamView: View {
                 if !chromeHidden || session.isTalking, !showsBar {
                     CornerControls(
                         session: session,
-                        isStreaming: isStreaming,
+                        isLive: isLive,
                         isTrackpad: mode.wrappedValue == .trackpad,
                         isZoomed: isZoomed,
                         onShowBar: { setBar(shown: true, floating: layout.steersOrientation) },
@@ -310,6 +311,9 @@ struct StreamView: View {
         return false
     }
 
+    /// A stream, or one about to come back: the controls stay put under a finger on its way to them.
+    private var isLive: Bool { isStreaming || session.connectionState == .reconnecting }
+
     private var isPairing: Bool {
         switch session.connectionState {
         case .pairingRequired, .awaitingApproval, .sessionBusy: true
@@ -332,7 +336,10 @@ struct StreamView: View {
     }
 
     private func toggleChrome() {
-        withAnimation(.spring(duration: 0.3)) { chromeHidden.toggle() }
+        withAnimation(.spring(duration: 0.3)) {
+            chromeHidden.toggle()
+            if chromeHidden { keyboardActive = false }
+        }
         hoveringChrome = false
     }
 }
@@ -526,12 +533,14 @@ private struct Shake: GeometryEffect {
 #if os(iOS)
 /// Where everything sits, in window coordinates: a full-screen canvas everywhere, except an iPhone
 /// held upright, where the Mac screen takes the top 57%, above one slim bar and a dedicated trackpad:
-/// any more, and the bar riding the keyboard covers its foot. A roomy screen held sideways can give the bar a
-/// strip at its foot.
+/// any more, and the bar riding the keyboard covers its foot. A roomy screen can give the bar a strip at its foot.
 /// The canvas never moves or resizes for the keyboard; `obscuredBottom` says how much of it is covered.
 @MainActor
 struct StreamLayout {
     static let barZone: CGFloat = 48
+    /// The tallest Home Indicator inset. On a roomy screen anything beyond it is a keyboard, or the shortcut bar of
+    /// a hardware one.
+    static let homeIndicatorInset: CGFloat = 34
     static let splitCanvasRatio: CGFloat = 0.57
     /// No resting safe-area inset is this tall: a bottom inset beyond it is the keyboard.
     static let keyboardMinimumHeight: CGFloat = 80
@@ -611,9 +620,9 @@ struct StreamLayout {
         } else {
             // Just clear of the Home Indicator, which needs less than the whole inset. The canvas stops where the
             // bar rests, wherever the keyboard then takes it.
-            let rest = content.maxY - (compact ? 0 : max(restingBottomInset - 12, 12)) - Self.barZone
-            let keyboardUp = safe.bottom >= Self.keyboardMinimumHeight
-            let barTop = keyboardUp ? min(rest, keyboardTop - Self.barZone) : rest
+            let foot = compact ? 0 : max(min(restingBottomInset, Self.homeIndicatorInset) - 12, 12)
+            let rest = content.maxY - foot - Self.barZone
+            let barTop = safe.bottom > Self.homeIndicatorInset ? min(rest, keyboardTop - Self.barZone) : rest
             bar = CGRect(x: side, y: barTop, width: width, height: Self.barZone)
             canvas = compact || !docksBar ? content : CGRect(x: side, y: top, width: width, height: rest - top)
             trackpad = .zero
@@ -994,7 +1003,7 @@ struct DisplayScalePicker: View {
 /// Until there is a stream, the way out.
 private struct CornerControls: View {
     let session: ClientSession
-    let isStreaming: Bool
+    let isLive: Bool
     let isTrackpad: Bool
     let isZoomed: Bool
     let onShowBar: () -> Void
@@ -1003,19 +1012,19 @@ private struct CornerControls: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            if isStreaming {
+            if isLive {
                 button("Controls", isTrackpad ? "rectangle.and.hand.point.up.left" : "slider.horizontal.3", action: onShowBar)
                     .foregroundStyle(isTrackpad ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+                // Never behind another button: talking is a hold.
+                if session.hostMicrophoneReady != nil {
+                    MicrophoneButton(session: session, size: CGSize(width: 36, height: 36))
+                        .glassEffect(.regular.interactive(), in: .circle)
+                }
+                if isZoomed {
+                    button("Reset Zoom", "arrow.down.right.and.arrow.up.left", action: onResetZoom)
+                }
             } else {
                 button("Disconnect", "xmark", action: onDisconnect)
-            }
-            // Never behind another button: talking is a hold.
-            if session.hostMicrophoneReady != nil, isStreaming || session.isTalking {
-                MicrophoneButton(session: session, size: CGSize(width: 36, height: 36))
-                    .glassEffect(.regular.interactive(), in: .circle)
-            }
-            if isStreaming, isZoomed {
-                button("Reset Zoom", "arrow.down.right.and.arrow.up.left", action: onResetZoom)
             }
         }
         .font(.body.weight(.medium))

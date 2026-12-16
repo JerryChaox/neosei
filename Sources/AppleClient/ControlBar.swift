@@ -11,6 +11,8 @@ struct ControlBar: View {
     @Binding var mode: PointerMode
     @Binding var keyboardActive: Bool
     let isZoomed: Bool
+    /// Over the Mac rather than beside it, where a busy Dock would show through the glass.
+    let floats: Bool
     let onResetZoom: () -> Void
     /// Nil where the screen rotates freely.
     let onRotate: (() -> Void)?
@@ -68,7 +70,7 @@ struct ControlBar: View {
     private func group(@ViewBuilder _ content: () -> some View) -> some View {
         HStack(spacing: 0, content: content)
             .padding(Self.groupInset)
-            .glassEffect(.regular.interactive(), in: .capsule)
+            .glassEffect(.regular.tint(floats ? .black.opacity(0.7) : nil).interactive(), in: .capsule)
     }
 
     private func compact(_ size: CGSize) -> some View {
@@ -86,7 +88,7 @@ struct ControlBar: View {
         .buttonStyle(ControlBarButtonStyle(size: size))
         .padding(.horizontal, 6)
         .padding(.vertical, Self.groupInset)
-        .glassEffect(.regular.interactive(), in: .capsule)
+        .glassEffect(.regular.tint(floats ? .black.opacity(0.7) : nil).interactive(), in: .capsule)
     }
 
     private var divider: some View {
@@ -163,21 +165,19 @@ struct ControlBar: View {
 private struct ScreenshotButton: View {
     let session: ClientSession
 
-    @State private var frame = CGRect.zero
+    @State private var anchor = UIView()
     @State private var shots = 0
 
     var body: some View {
         Button("Screenshot", systemImage: "camera.viewfinder", action: take)
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame = $0 }
+            .background { Anchor(view: anchor) }
             .sensoryFeedback(.success, trigger: shots)
     }
 
     private func take() {
         guard let image = session.decoder.currentImage(),
               let data = UIImage(cgImage: image).pngData(),
-              let window = UIApplication.shared.connectedScenes
-                  .compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first,
-              var presenter = window.rootViewController
+              var presenter = anchor.window?.rootViewController
         else { return }
         while let presented = presenter.presentedViewController { presenter = presented }
 
@@ -185,15 +185,26 @@ private struct ScreenshotButton: View {
             "\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)).\(minute: .twoDigits).\(second: .twoDigits)",
             timeZone: .current, calendar: .init(identifier: .gregorian)
         ))
-        let file = URL.temporaryDirectory.appending(path: "Screenshot \(time).png")
+        // Whatever it is shared with may read the file after the sheet is gone, so it stays until the next one.
+        let folder = URL.temporaryDirectory.appending(path: "Screenshots", directoryHint: .isDirectory)
+        try? FileManager.default.removeItem(at: folder)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appending(path: "Screenshot \(time).png")
         guard (try? data.write(to: file)) != nil else { return }
         shots += 1
 
         let sheet = UIActivityViewController(activityItems: [file], applicationActivities: nil)
-        sheet.completionWithItemsHandler = { _, _, _, _ in try? FileManager.default.removeItem(at: file) }
-        sheet.popoverPresentationController?.sourceView = window
-        sheet.popoverPresentationController?.sourceRect = frame
+        sheet.popoverPresentationController?.sourceView = anchor
+        sheet.popoverPresentationController?.sourceRect = anchor.bounds
         presenter.present(sheet, animated: true)
+    }
+
+    /// Where on screen, and in which window, the share sheet belongs.
+    private struct Anchor: UIViewRepresentable {
+        let view: UIView
+
+        func makeUIView(context: Context) -> UIView { view }
+        func updateUIView(_ uiView: UIView, context: Context) {}
     }
 }
 
