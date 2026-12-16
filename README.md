@@ -6,7 +6,7 @@ Native Apple-ecosystem remote desktop (`CGVirtualDisplay` + `ScreenCaptureKit` +
 
 - **macOS (Apple Silicon, macOS 26+)**: [Download Latest Neosei.dmg](https://github.com/JerryChaox/neosei/releases/latest/download/Neosei.dmg) *(Signed & Apple Notarized — drag to Applications and open)*
 - **All Releases**: [GitHub Releases](https://github.com/JerryChaox/neosei/releases)
-- **iOS / iPadOS**: Distributed via TestFlight.
+- **iOS / iPadOS 26+**: [App Store](https://apps.apple.com/app/neosei/id6846370761)
 
 ## Build from Source
 
