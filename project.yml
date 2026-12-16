@@ -98,6 +98,7 @@ targets:
         NSLocalNetworkUsageDescription: "Discover and connect to your Macs."
         NSFaceIDUsageDescription: "Unlock your Mac with Face ID."
         NSMicrophoneUsageDescription: "Talk to apps on your Mac."
+        NSPhotoLibraryAddUsageDescription: "Save screenshots of your Mac."
         NSBonjourServices:
           - _neosei._tcp
         UIApplicationSceneManifest:
