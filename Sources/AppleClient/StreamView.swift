@@ -114,7 +114,7 @@ struct StreamView: View {
                 geo,
                 keyboardActive: keyboardActive,
                 docksBar: !hidesDockedBar && !chromeHidden,
-                restingBottomInset: bottomInset < StreamLayout.keyboardMinimumHeight ? bottomInset : restingBottomInset
+                restingBottomInset: bottomInset <= StreamLayout.homeIndicatorInset ? bottomInset : restingBottomInset
             )
             let mode = layout.isSplit ? $splitMode : $fullMode
             let splitStream = layout.isSplit && isStreaming
@@ -208,7 +208,7 @@ struct StreamView: View {
                 chromeHidden = false
             }
             .onChange(of: bottomInset, initial: true) { _, inset in
-                if inset < StreamLayout.keyboardMinimumHeight { restingBottomInset = inset }
+                if inset <= StreamLayout.homeIndicatorInset { restingBottomInset = inset }
             }
             // An upward stroke from the foot of the trackpad belongs to the Mac, not to the Home Indicator.
             .defersSystemGestures(on: layout.isSplit ? .bottom : [])
@@ -538,12 +538,9 @@ private struct Shake: GeometryEffect {
 @MainActor
 struct StreamLayout {
     static let barZone: CGFloat = 48
-    /// The tallest Home Indicator inset. On a roomy screen anything beyond it is a keyboard, or the shortcut bar of
-    /// a hardware one.
+    /// The tallest inset a screen rests at: beyond it is a keyboard, or the shortcut bar of a hardware one.
     static let homeIndicatorInset: CGFloat = 34
     static let splitCanvasRatio: CGFloat = 0.57
-    /// No resting safe-area inset is this tall: a bottom inset beyond it is the keyboard.
-    static let keyboardMinimumHeight: CGFloat = 80
 
     let window: CGSize
     let isSplit: Bool
@@ -620,7 +617,7 @@ struct StreamLayout {
         } else {
             // Just clear of the Home Indicator, which needs less than the whole inset. The canvas stops where the
             // bar rests, wherever the keyboard then takes it.
-            let foot = compact ? 0 : max(min(restingBottomInset, Self.homeIndicatorInset) - 12, 12)
+            let foot = compact ? 0 : max(restingBottomInset - 12, 12)
             let rest = content.maxY - foot - Self.barZone
             let barTop = safe.bottom > Self.homeIndicatorInset ? min(rest, keyboardTop - Self.barZone) : rest
             bar = CGRect(x: side, y: barTop, width: width, height: Self.barZone)
