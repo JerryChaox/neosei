@@ -74,11 +74,19 @@ struct ControlBar: View {
     }
 
     private func compact(_ size: CGSize) -> some View {
-        HStack(spacing: 2) {
+        let pinned = CGFloat(4 + (onRotate == nil ? 0 : 1) + (session.hostMicrophoneReady == nil ? 0 : 1))
+        let keyRoom = width - pinned * (size.width + 2) - 12 - 2 * 3 - ScrollingAccessoryKeys.inset * 2
+        // All of them where they fit. Otherwise the last one in view is cut in half, which says the row scrolls.
+        let visible = keyRoom / size.width
+        let shown = visible >= CGFloat(AccessoryKeys.count)
+            ? CGFloat(AccessoryKeys.count) : max((visible - 0.5).rounded(.down) + 0.5, 0.5)
+        let keyWidth = keyRoom / shown
+        return HStack(spacing: 2) {
             disconnectButton
             rotateButton
             divider
             ScrollingAccessoryKeys(session: session)
+                .buttonStyle(ControlBarButtonStyle(size: CGSize(width: keyWidth, height: size.height)))
             divider
             ScreenshotButton(session: session)
             MicrophoneButton(session: session, size: size)
@@ -261,10 +269,12 @@ private struct AccessoryKeys: View {
 
 /// The key row scrolling under faded edges, for where it does not fit.
 private struct ScrollingAccessoryKeys: View {
+    static let inset: CGFloat = 4
+
     let session: ClientSession
 
     var body: some View {
-        ScrollView(.horizontal) { AccessoryKeys(session: session).padding(.horizontal, 4) }
+        ScrollView(.horizontal) { AccessoryKeys(session: session).padding(.horizontal, Self.inset) }
             .scrollIndicators(.hidden)
             .mask {
                 LinearGradient(
