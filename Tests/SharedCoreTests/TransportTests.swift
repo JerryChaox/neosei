@@ -283,6 +283,38 @@ private func waitUntil(_ condition: @Sendable () -> Bool) async throws {
     client.send(.requestIDR) // After the close: must be a no-op, not a crash.
 }
 
+/// A listener can stop accepting while the kernel still completes handshakes for it, so only a greeting counts.
+@Test func selfCheckNeedsAGreetingAndRestartKeepsSessions() async throws {
+    let greets = LockedBox<Bool>()
+    let accepted = LockedBox<ControlSession>()
+    let server = ControlServer()
+    defer { server.stop() }
+    let port = try await startServer(server) { session in
+        guard greets.get() == true else { return }
+        accepted.set(session)
+        session.start(onReady: { session.send(.requestIDR) }, onMessage: { _ in }, onClose: { _ in })
+    }
+    #expect(await ControlClient.isHostAnswering(port: port, timeout: .milliseconds(300)) == false)
+
+    greets.set(true)
+    #expect(await ControlClient.isHostAnswering(port: port, timeout: .seconds(5)))
+
+    let received = Counter()
+    let client = ControlClient.connect(host: "127.0.0.1", port: port)
+    defer { client.close() }
+    client.start(onMessage: { _ in received.increment() }, onClose: { _ in })
+    try await waitUntil { received.value == 1 }
+    let surviving = try #require(accepted.get())
+
+    server.restart()
+    try await Task.sleep(for: .seconds(3))
+    let newPort = try #require(server.boundPort)
+    #expect(await ControlClient.isHostAnswering(port: newPort, timeout: .seconds(5)))
+    surviving.send(.requestIDR)
+    try await waitUntil { received.value == 2 }
+    #expect(received.value == 2)
+}
+
 /// Sealing and sending were separate steps, so two threads could put frames on the wire out of counter order
 /// and the receiver discarded the late one as a replay.
 @Test func concurrentEncryptedSendsAllArrive() async throws {

@@ -75,8 +75,15 @@ final class Permissions {
 
     func relaunch() {
         Self.markCheckpoint()
+        NSApplication.shared.relaunch()
+    }
+}
+
+extension NSApplication {
+    func relaunch(activates: Bool = true) {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
+        configuration.activates = activates
         NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { _, error in
             guard error == nil else { return }
             DispatchQueue.main.async { NSApplication.shared.terminate(nil) }

@@ -46,6 +46,7 @@ final class HostServer {
     @ObservationIgnored private var resizeGeneration = 0
     /// The client's choice outlives a pipeline, which is rebuilt on every resize.
     @ObservationIgnored private var cursorVisible = true
+    @ObservationIgnored private var selfCheck: Task<Void, Never>?
     @ObservationIgnored private var captureRestarts: [ContinuousClock.Instant] = []
 
     init() {
@@ -119,8 +120,10 @@ final class HostServer {
             self.mediaServer = mediaServer
             self.server = server
             startBonjourTXTMonitor()
+            startSelfCheck()
         } else {
             stopBonjourTXTMonitor()
+            selfCheck?.cancel()
             endSession()
             pendingConnections.values.forEach { $0.session.close() }
             pendingConnections = [:]
@@ -130,6 +133,46 @@ final class HostServer {
             server = nil
         }
         isHosting = on
+    }
+
+    /// When macOS runs out of memory the listeners can stop accepting without ever failing, leaving this Mac
+    /// advertised but unreachable. Only a connection of our own shows it.
+    private func startSelfCheck() {
+        selfCheck = Task { [weak self] in
+            var failures = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(failures == 0 ? 30 : 10), tolerance: .seconds(3))
+                // A live session needs no probing, and the stream shouldn't share the Mac with it.
+                guard self?.session == nil else {
+                    failures = 0
+                    continue
+                }
+                let isAnswering = await ControlClient.isHostAnswering(timeout: .seconds(10))
+                guard let self, !Task.isCancelled else { return }
+                if isAnswering || session != nil {
+                    failures = 0
+                    continue
+                }
+                failures += 1
+                hostLog.error("Host isn't answering its own connection (\(failures, privacy: .public) in a row)")
+                guard failures.isMultiple(of: 2) else { continue }
+                if failures >= 4, relaunchIfUnused() { continue }
+                server?.restart()
+                mediaServer?.restart()
+            }
+        }
+    }
+
+    /// For when new listeners didn't help. At most hourly, so a cause that outlives the app can't have it
+    /// relaunching forever.
+    private func relaunchIfUnused() -> Bool {
+        let key = "lastSelfRelaunch"
+        let last = UserDefaults.standard.object(forKey: key) as? Date ?? .distantPast
+        guard pendingConnections.isEmpty, !ClientSession.isViewing, abs(last.timeIntervalSinceNow) > 3600 else { return false }
+        UserDefaults.standard.set(Date.now, forKey: key)
+        hostLog.error("New listeners aren't answering either; relaunching")
+        NSApplication.shared.relaunch(activates: false)
+        return true
     }
 
     private func startBonjourTXTMonitor() {
