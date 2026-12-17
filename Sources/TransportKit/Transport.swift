@@ -322,6 +322,7 @@ public final class ControlServer: @unchecked Sendable {
     private let lock = NSLock()
     private var listener: NWListener?
     private var service: NWListener.Service?
+    private var relisten: (@Sendable () throws -> Void)?
 
     public init() {}
 
@@ -342,8 +343,26 @@ public final class ControlServer: @unchecked Sendable {
         let service = serviceName.map {
             Self.makeService(serviceName: $0, hostID: hostID, lanIPv4: lanIPv4, tailscaleHosts: tailscaleHosts, macAddress: macAddress)
         }
-        lock.withLock { self.service = service }
+        lock.withLock {
+            self.service = service
+            relisten = { [weak self] in try self?.listen(port: port, onReady: nil, onAccept: onAccept) }
+        }
         try listen(port: port, onReady: onReady, onAccept: onAccept)
+    }
+
+    /// Listens afresh on the same port. Connections already accepted carry on.
+    public func restart() {
+        let (listener, relisten) = lock.withLock { (self.listener, self.relisten) }
+        guard let listener, let relisten else { return }
+        listener.cancel()
+        queue.asyncAfter(deadline: .now() + 2) { [self, listener] in
+            guard lock.withLock({ self.listener === listener }) else { return }
+            do {
+                try relisten()
+            } catch {
+                transportLog.error("Control listener restart failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
     }
 
     private func listen(
@@ -363,16 +382,8 @@ public final class ControlServer: @unchecked Sendable {
                 // A failed listener (mDNSResponder restart, sleep/wake, port briefly taken) never recovers by
                 // itself; without a new one the host stays unreachable until it is relaunched.
                 transportLog.error("Control listener failed: \(error.localizedDescription, privacy: .public); restarting")
-                guard let self, let listener else { return }
-                listener.cancel()
-                self.queue.asyncAfter(deadline: .now() + 2) { [self, listener] in
-                    guard self.lock.withLock({ self.listener === listener }) else { return }
-                    do {
-                        try self.listen(port: port, onReady: nil, onAccept: onAccept)
-                    } catch {
-                        transportLog.error("Control listener restart failed: \(error.localizedDescription, privacy: .public)")
-                    }
-                }
+                guard let self, self.lock.withLock({ self.listener === listener }) else { return }
+                self.restart()
             default:
                 break
             }
@@ -455,6 +466,21 @@ public enum ControlClient {
     public static func connect(endpoint: NWEndpoint) -> ControlSession {
         ControlSession(connection: NWConnection(to: endpoint, using: streamParameters(peerToPeer: true)))
     }
+
+    /// Whether the host on this Mac greets a new connection. Connecting alone proves nothing: the kernel completes
+    /// the handshake even for a listener that has silently stopped accepting.
+    public static func isHostAnswering(port: UInt16 = NeoseiProtocol.defaultControlPort, timeout: Duration) async -> Bool {
+        let (outcomes, outcome) = AsyncStream.makeStream(of: Bool.self)
+        let session = connect(host: "127.0.0.1", port: port)
+        defer { session.close() }
+        session.start(onMessage: { _ in outcome.yield(true) }, onClose: { _ in outcome.yield(false) })
+        let deadline = Task {
+            try? await Task.sleep(for: timeout)
+            outcome.yield(false)
+        }
+        defer { deadline.cancel() }
+        return await outcomes.first { _ in true } ?? false
+    }
 }
 
 // MARK: - Low-Latency Client-Initiated Media Stream (TCP_NODELAY + Drop-Stale Backpressure)
@@ -519,6 +545,7 @@ public final class MediaStreamServer: MediaFrameSink, @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.neosei.media.stream.tx", qos: .userInteractive)
     // Everything below is confined to `queue`.
     private var listener: NWListener?
+    private var port = NeoseiProtocol.defaultMediaPort
     private var activeConnection: NWConnection?
     private var frameSeq: UInt32 = 0
     private var gate = MediaBackpressureGate()
@@ -554,6 +581,7 @@ public final class MediaStreamServer: MediaFrameSink, @unchecked Sendable {
             self.onClientConnected = onClientConnected
             self.onFrameDropped = onFrameDropped
             self.onKeyframeNeeded = onKeyframeNeeded
+            self.port = port
             self.listener = listener
             listener.start(queue: queue)
         }
@@ -573,14 +601,31 @@ public final class MediaStreamServer: MediaFrameSink, @unchecked Sendable {
             // As for the control listener: only a new listener listens again.
             transportLog.error("Media listener failed: \(error.localizedDescription, privacy: .public); restarting")
             guard let self, let listener else { return }
-            listener.cancel()
-            self.queue.asyncAfter(deadline: .now() + 2) { [self, listener] in
-                guard self.listener === listener, let replacement = try? self.makeListener(port: port) else { return }
-                self.listener = replacement
-                replacement.start(queue: self.queue)
-            }
+            self.replace(listener)
         }
         return listener
+    }
+
+    /// Listens afresh on the same port. A client already connected carries on.
+    public func restart() {
+        queue.async { [self] in
+            if let listener { replace(listener) }
+        }
+    }
+
+    private func replace(_ listener: NWListener) {
+        listener.cancel()
+        queue.asyncAfter(deadline: .now() + 2) { [self, listener] in
+            guard self.listener === listener else { return }
+            do {
+                let replacement = try makeListener(port: port)
+                self.listener = replacement
+                replacement.start(queue: queue)
+            } catch {
+                transportLog.error("Media listener restart failed: \(error.localizedDescription, privacy: .public); retrying")
+                replace(listener)
+            }
+        }
     }
 
     private func adopt(_ conn: NWConnection) {

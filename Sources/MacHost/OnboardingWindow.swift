@@ -75,11 +75,26 @@ final class Permissions {
 
     func relaunch() {
         Self.markCheckpoint()
+        NSApplication.shared.relaunch()
+    }
+}
+
+extension NSApplication {
+    /// Launching takes a moment, so `isStillWanted` decides at the end which of the two instances stays.
+    func relaunch(activates: Bool = true, isStillWanted: @escaping @MainActor @Sendable () -> Bool = { true }) {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
-        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { _, error in
-            guard error == nil else { return }
-            DispatchQueue.main.async { NSApplication.shared.terminate(nil) }
+        configuration.activates = activates
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { replacement, error in
+            if let error { hostLog.error("Relaunch failed: \(error.localizedDescription, privacy: .public)") }
+            guard let replacement else { return }
+            DispatchQueue.main.async {
+                if isStillWanted() {
+                    NSApplication.shared.terminate(nil)
+                } else {
+                    replacement.terminate()
+                }
+            }
         }
     }
 }
