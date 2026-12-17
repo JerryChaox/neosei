@@ -136,13 +136,14 @@ final class HostServer {
     }
 
     /// When macOS runs out of memory the listeners can stop accepting without ever failing, leaving this Mac
-    /// advertised but unreachable. Only a connection of our own shows it.
+    /// advertised but unreachable. Only a connection of our own shows it. It goes to the control port alone: one to
+    /// the media port would push out a client that is just connecting.
     private func startSelfCheck() {
         selfCheck = Task { [weak self] in
             var failures = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(failures == 0 ? 30 : 10), tolerance: .seconds(3))
-                // Waits for a live session to end: rebuilding mid-stream could only disturb it.
+                // Waits for a live session to end.
                 guard self?.session == nil else {
                     failures = 0
                     continue
