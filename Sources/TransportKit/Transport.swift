@@ -601,7 +601,7 @@ public final class MediaStreamServer: MediaFrameSink, @unchecked Sendable {
             // As for the control listener: only a new listener listens again.
             transportLog.error("Media listener failed: \(error.localizedDescription, privacy: .public); restarting")
             guard let self, let listener else { return }
-            self.replace(listener, port: port)
+            self.replace(listener)
         }
         return listener
     }
@@ -609,16 +609,22 @@ public final class MediaStreamServer: MediaFrameSink, @unchecked Sendable {
     /// Listens afresh on the same port. A client already connected carries on.
     public func restart() {
         queue.async { [self] in
-            if let listener { replace(listener, port: port) }
+            if let listener { replace(listener) }
         }
     }
 
-    private func replace(_ listener: NWListener, port: UInt16) {
+    private func replace(_ listener: NWListener) {
         listener.cancel()
         queue.asyncAfter(deadline: .now() + 2) { [self, listener] in
-            guard self.listener === listener, let replacement = try? makeListener(port: port) else { return }
-            self.listener = replacement
-            replacement.start(queue: queue)
+            guard self.listener === listener else { return }
+            do {
+                let replacement = try makeListener(port: port)
+                self.listener = replacement
+                replacement.start(queue: queue)
+            } catch {
+                transportLog.error("Media listener restart failed: \(error.localizedDescription, privacy: .public); retrying")
+                replace(listener)
+            }
         }
     }
 

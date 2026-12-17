@@ -142,7 +142,7 @@ final class HostServer {
             var failures = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(failures == 0 ? 30 : 10), tolerance: .seconds(3))
-                // A live session needs no probing, and the stream shouldn't share the Mac with it.
+                // Waits for a live session to end: rebuilding mid-stream could only disturb it.
                 guard self?.session == nil else {
                     failures = 0
                     continue
@@ -168,11 +168,16 @@ final class HostServer {
     private func relaunchIfUnused() -> Bool {
         let key = "lastSelfRelaunch"
         let last = UserDefaults.standard.object(forKey: key) as? Date ?? .distantPast
-        guard pendingConnections.isEmpty, !ClientSession.isViewing, abs(last.timeIntervalSinceNow) > 3600 else { return false }
+        guard isUnused, abs(last.timeIntervalSinceNow) > 3600 else { return false }
         UserDefaults.standard.set(Date.now, forKey: key)
         hostLog.error("New listeners aren't answering either; relaunching")
-        NSApplication.shared.relaunch(activates: false)
+        NSApplication.shared.relaunch(activates: false) { [weak self] in self?.isUnused ?? true }
         return true
+    }
+
+    /// Nobody is on this Mac or waiting to be let in, and it isn't showing another one.
+    private var isUnused: Bool {
+        session == nil && pendingConnections.isEmpty && !ClientSession.isViewing
     }
 
     private func startBonjourTXTMonitor() {

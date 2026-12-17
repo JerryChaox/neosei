@@ -34,7 +34,21 @@ final class ClientSession {
         case closed
     }
 
-    private(set) var connectionState: ConnectionState = .idle
+    private(set) var connectionState: ConnectionState = .idle {
+        didSet {
+            #if os(macOS)
+            switch connectionState {
+            case .idle, .failed, .closed: Self.live.remove(ObjectIdentifier(self))
+            default: Self.live.insert(ObjectIdentifier(self))
+            }
+            #endif
+        }
+    }
+    #if os(macOS)
+    private static var live: Set<ObjectIdentifier> = []
+    /// Whether a window of this Mac is showing, or trying to show, another one.
+    static var isViewing: Bool { !live.isEmpty }
+    #endif
     private(set) var activeRoute: ConnectionRoute
     private(set) var fps = 0
     private(set) var rttMs: Int?
@@ -122,16 +136,7 @@ final class ClientSession {
 
     // MARK: Lifecycle
 
-    #if os(macOS)
-    private static var open: Set<ObjectIdentifier> = []
-    /// Whether another Mac is open in a window of this one.
-    static var isViewing: Bool { !open.isEmpty }
-    #endif
-
     func connect() {
-        #if os(macOS)
-        Self.open.insert(ObjectIdentifier(self))
-        #endif
         switch connectionState {
         case .idle, .closed, .failed, .pairingRequired, .awaitingApproval, .sessionBusy: break
         case .connecting, .streaming, .reconnecting: return
@@ -166,9 +171,6 @@ final class ClientSession {
     }
 
     func disconnect() {
-        #if os(macOS)
-        Self.open.remove(ObjectIdentifier(self))
-        #endif
         autoReconnect = false
         reconnectTask?.cancel()
         control?.send(.bye(reason: "client disconnect"))
