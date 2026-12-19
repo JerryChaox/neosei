@@ -18,6 +18,8 @@ struct ControlBar: View {
     let onRotate: (() -> Void)?
     /// Nil where the bar has a place of its own.
     let onHide: (() -> Void)?
+    /// The bar runs along the head of the screen, so it hides upward.
+    var hidesUpward = false
     let onDisconnect: () -> Void
 
     private static let buttonHeight: CGFloat = 36
@@ -61,7 +63,7 @@ struct ControlBar: View {
                 ScreenshotButton(session: session)
                 MicrophoneButton(session: session, size: size)
                 keyboardButton
-                if let onHide { Button("Hide Controls", systemImage: "chevron.down", action: onHide) }
+                if let onHide { Button("Hide Controls", systemImage: hidesUpward ? "chevron.up" : "chevron.down", action: onHide) }
             }
         }
         .buttonStyle(ControlBarButtonStyle(size: size))
@@ -143,7 +145,7 @@ struct ControlBar: View {
             Button("Refresh Stream", systemImage: "arrow.triangle.2.circlepath") { session.requestIDR() }
             if includesAll {
                 Menu("Power", systemImage: "power") { PowerMenuItems(session: session) }
-                if let onHide { Button("Hide Controls", systemImage: "chevron.down", action: onHide) }
+                if let onHide { Button("Hide Controls", systemImage: hidesUpward ? "chevron.up" : "chevron.down", action: onHide) }
             }
             Divider()
             Text("\(session.fps)fps · \(session.rttMs.map { "\($0)ms" } ?? "–")")

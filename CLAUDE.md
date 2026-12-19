@@ -78,7 +78,7 @@ Every view in `MacHost` and `AppleClient` MUST follow these rules:
 3. **Stream Canvas (`AppleClient`)**:
    - Remote Mac desktop fills **100% edge-to-edge** (`.ignoresSafeArea()`), zero letterbox bars, save for the iOS control bar's strip.
    - macOS chrome is **one minimal draggable/dockable Liquid Glass handle** (side edge / top / floating / hidden) that morphs (`glassEffectID`) into a compact glass icon bar.
-   - iOS has one `ControlBar` everywhere: three groups across the foot of a roomy screen (iPad, unfolded Duo), in a strip of its own below the Mac until hidden; floating and hidden by default on an iPhone held sideways; one capsule between the Mac and the trackpad upright; above the keyboard whenever that is up.
+   - iOS has one `ControlBar` everywhere: three groups across the foot of a roomy screen (iPad, unfolded Duo), in a strip of its own below the Mac until hidden; floating on an iPhone held sideways, shown in full on turning and folded after 6 s of no touch into a handle in a black side margin, which drags to any corner and unfolds the bar along that corner's edge; one capsule between the Mac and the trackpad upright; above the keyboard whenever that is up.
 4. **Home Stage (`AppleClient` — Jobs-Grade Liquid Glass Preview Gallery)**:
    - **NEVER** use a boring Settings-style grey `List` for Macs.
    - Show each Mac as a **tactile, rounded-corner Liquid Glass display preview frame** displaying a **real live/cached screenshot of that Mac's screen** (fetched via `ControlMessage.requestPreview` / `.previewFrame`, cached locally for 0ms instant open).
