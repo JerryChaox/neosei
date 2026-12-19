@@ -24,6 +24,10 @@ struct StreamView: View {
     @AppStorage("hidesControlBar") private var hidesDockedBar = false
     /// A phone held sideways has no height to spare: the bar floats over the Mac until it is put away again.
     @State private var showsFloatingBar = false
+    /// Where the folded bar waits on a phone held sideways. It unfolds along that edge.
+    @AppStorage("foldedBarCorner") private var foldedBarCorner = FoldedBarCorner.topTrailing
+    /// A touch of the unfolded bar starts its wait to fold over again.
+    @GestureState private var touchingBar = false
     #endif
     @State private var isZoomed = false
     @State private var resetZoomToken = 0
@@ -114,12 +118,15 @@ struct StreamView: View {
                 geo,
                 keyboardActive: keyboardActive,
                 docksBar: !hidesDockedBar && !chromeHidden,
+                barAtTop: foldedBarCorner.isTop,
                 restingBottomInset: bottomInset <= StreamLayout.homeIndicatorInset ? bottomInset : restingBottomInset
             )
             let mode = layout.isSplit ? $splitMode : $fullMode
             let splitStream = layout.isSplit && isStreaming
             let barWanted = !chromeHidden && (layout.steersOrientation ? showsFloatingBar : !hidesDockedBar)
             let showsBar = isLive && (layout.isSplit || keyboardActive || barWanted)
+            let folds = layout.steersOrientation && !layout.isSplit
+            let foldsNow = folds && showsBar && !keyboardActive && !enteringPassword && !touchingBar && !session.isTalking
             ZStack(alignment: .topLeading) {
                 // Only with a stream to drive, and dropped while the software keyboard leaves it no room.
                 if splitStream, layout.trackpad.height > 44 {
@@ -169,7 +176,12 @@ struct StreamView: View {
                             )
                         } : nil,
                         onHide: layout.isSplit ? nil : { setBar(shown: false, floating: layout.steersOrientation) },
+                        hidesUpward: folds && foldedBarCorner.isTop && !keyboardActive,
                         onDisconnect: exit
+                    )
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 0).updating($touchingBar) { _, touching, _ in touching = true },
+                        isEnabled: folds && !keyboardActive
                     )
                     .placed(in: bar)
                     .transition(.opacity)
@@ -180,6 +192,9 @@ struct StreamView: View {
                 }
                 // A live microphone always shows.
                 if !chromeHidden || session.isTalking, !showsBar {
+                    let corner = folds ? foldedBarCorner : .topTrailing
+                    let margin = folds ? layout.margin(leading: corner.isLeading) : nil
+                    let inset = layout.chromeCornerInset
                     CornerControls(
                         session: session,
                         isLive: isLive,
@@ -187,10 +202,22 @@ struct StreamView: View {
                         isZoomed: isZoomed,
                         onShowBar: { setBar(shown: true, floating: layout.steersOrientation) },
                         onResetZoom: { resetZoomToken &+= 1 },
-                        onDisconnect: exit
+                        onDisconnect: exit,
+                        onDrop: folds && isLive ? { end in
+                            withAnimation(CornerControls.snap) {
+                                foldedBarCorner = FoldedBarCorner(
+                                    leading: end.x < layout.window.width / 2, top: end.y < layout.window.height / 2
+                                )
+                            }
+                        } : nil
                     )
-                    .padding(layout.chromeCornerInset)
-                    .placed(in: layout.content, alignment: .topTrailing)
+                    // In a margin, as far from the foot of the screen as from its head.
+                    .padding(
+                        margin == nil
+                            ? EdgeInsets(top: inset, leading: inset, bottom: inset, trailing: inset)
+                            : EdgeInsets(top: 30, leading: 0, bottom: 10, trailing: 0)
+                    )
+                    .placed(in: margin ?? layout.visible, alignment: margin == nil ? corner.alignment : corner.edge)
                     .transition(.opacity)
                 }
                 unlockHUD
@@ -204,15 +231,34 @@ struct StreamView: View {
                 isZoomed = false
             }
             // Portrait Split has no chrome to hide, so a rotation never comes back to a hidden one.
-            .onChange(of: layout.isSplit) {
+            // Turned sideways, the bar shows itself in full before it folds away.
+            .onChange(of: layout.isSplit, initial: true) {
                 chromeHidden = false
+                if folds { showsFloatingBar = true }
+            }
+            .task(id: foldsNow) {
+                guard foldsNow else { return }
+                // Never from under one of its menus, its share sheet or an alert, which would go with it.
+                var idle = 0
+                while idle < 6 {
+                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                    idle = Self.presentsOverStream ? 0 : idle + 1
+                }
+                setBar(shown: false, floating: true)
             }
             .onChange(of: bottomInset, initial: true) { _, inset in
                 if inset <= StreamLayout.homeIndicatorInset { restingBottomInset = inset }
             }
-            // An upward stroke from the foot of the trackpad belongs to the Mac, not to the Home Indicator.
-            .defersSystemGestures(on: layout.isSplit ? .bottom : [])
+            // An upward stroke from the foot of the trackpad belongs to the Mac, not to the Home Indicator. A quick
+            // drag of the handle from the head of a phone held sideways would pull down Notification Center instead.
+            .defersSystemGestures(on: layout.isSplit ? .bottom : folds && !showsBar && foldedBarCorner.isTop ? .top : [])
         }
+    }
+
+    private static var presentsOverStream: Bool {
+        UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow?.rootViewController }
+            .contains { $0.presentedViewController != nil }
     }
 
     private func setBar(shown: Bool, floating: Bool) {
@@ -531,6 +577,28 @@ private struct Shake: GeometryEffect {
 // MARK: - Layout
 
 #if os(iOS)
+/// The corner the folded bar waits in on a phone held sideways.
+enum FoldedBarCorner: String {
+    case topLeading, topTrailing, bottomLeading, bottomTrailing
+
+    init(leading: Bool, top: Bool) {
+        self = top ? (leading ? .topLeading : .topTrailing) : (leading ? .bottomLeading : .bottomTrailing)
+    }
+
+    var isTop: Bool { self == .topLeading || self == .topTrailing }
+    var isLeading: Bool { self == .topLeading || self == .bottomLeading }
+    var edge: Alignment { isTop ? .top : .bottom }
+
+    var alignment: Alignment {
+        switch self {
+        case .topLeading: .topLeading
+        case .topTrailing: .topTrailing
+        case .bottomLeading: .bottomLeading
+        case .bottomTrailing: .bottomTrailing
+        }
+    }
+}
+
 /// Where everything sits, in window coordinates: a full-screen canvas everywhere, except an iPhone
 /// held upright, where the Mac screen takes the top 57%, above one slim bar and a dedicated trackpad:
 /// any more, and the bar riding the keyboard covers its foot. A roomy screen can give the bar a strip at its foot.
@@ -570,7 +638,7 @@ struct StreamLayout {
         short >= (long - topInset) * 0.58
     }
 
-    init(_ geo: GeometryProxy, keyboardActive: Bool, docksBar: Bool, restingBottomInset: CGFloat) {
+    init(_ geo: GeometryProxy, keyboardActive: Bool, docksBar: Bool, barAtTop: Bool, restingBottomInset: CGFloat) {
         let safe = geo.safeAreaInsets
         // Holds with the keyboard up too: it shrinks `size` and grows the bottom inset by as much.
         let window = CGSize(
@@ -620,11 +688,21 @@ struct StreamLayout {
             let foot = compact ? 0 : max(restingBottomInset - 12, 12)
             let rest = content.maxY - foot - Self.barZone
             let barTop = safe.bottom > Self.homeIndicatorInset ? min(rest, keyboardTop - Self.barZone) : rest
-            bar = CGRect(x: side, y: barTop, width: width, height: Self.barZone)
+            // A phone held sideways may keep the bar at its head instead, out of the Dock's way, until the keyboard
+            // needs it above its keys.
+            let head = compact && barAtTop && !keyboardActive
+            bar = CGRect(x: side, y: head ? content.minY + 8 : barTop, width: width, height: Self.barZone)
             canvas = compact || !docksBar ? content : CGRect(x: side, y: top, width: width, height: rest - top)
             trackpad = .zero
         }
         obscuredBottom = keyboardActive ? min(max(canvas.maxY - bar.minY, 0), canvas.height) : 0
+    }
+
+    /// The black strip on one side of the Mac on a phone held sideways, where a button covers none of it,
+    /// down to the keyboard.
+    func margin(leading: Bool) -> CGRect? {
+        guard !isSplit, content.minX >= 44 else { return nil }
+        return CGRect(x: leading ? 0 : content.maxX, y: visible.minY, width: content.minX, height: visible.height)
     }
 
     /// The fold of a half-open phone, where it lies across the screen: the Mac screen and its bar end above
@@ -1006,12 +1084,24 @@ private struct CornerControls: View {
     let onShowBar: () -> Void
     let onResetZoom: () -> Void
     let onDisconnect: () -> Void
+    /// Where a drag of them ends. Nil where they stay in their corner.
+    var onDrop: ((CGPoint) -> Void)?
+
+    static let snap = Animation.spring(duration: 0.35, bounce: 0.2)
+    /// Back to nothing however the drag ends, cut short included.
+    @GestureState(resetTransaction: Transaction(animation: snap)) private var drag = CGSize.zero
 
     var body: some View {
         VStack(spacing: 8) {
             if isLive {
                 button("Controls", isTrackpad ? "rectangle.and.hand.point.up.left" : "slider.horizontal.3", action: onShowBar)
                     .foregroundStyle(isTrackpad ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+                    .gesture(
+                        DragGesture(minimumDistance: 8, coordinateSpace: .global)
+                            .updating($drag) { value, drag, _ in drag = value.translation }
+                            .onEnded { onDrop?($0.predictedEndLocation) },
+                        isEnabled: onDrop != nil
+                    )
                 // Never behind another button: talking is a hold.
                 if session.hostMicrophoneReady != nil {
                     MicrophoneButton(session: session, size: CGSize(width: 36, height: 36))
@@ -1025,6 +1115,7 @@ private struct CornerControls: View {
             }
         }
         .font(.body.weight(.medium))
+        .offset(drag)
     }
 
     private func button(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
