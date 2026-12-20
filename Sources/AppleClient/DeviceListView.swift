@@ -1363,7 +1363,12 @@ private struct NetworkSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Toggle("Tailscale", systemImage: "network", isOn: enabled)
+                Toggle(isOn: enabled) {
+                    HStack(spacing: 6) {
+                        Label("Tailscale", systemImage: "network")
+                        InfoButton("About Tailscale", "Neosei reaches your Macs from anywhere without it. Turn it on to also connect through your own Tailscale network, signed in to Tailscale or to a Headscale server of your own.")
+                    }
+                }
                 switch tailscale.state {
                 case .stopped:
                     EmptyView()
@@ -1409,7 +1414,14 @@ private struct NetworkSheet: View {
                             IrohTunnel.shared.setRelay(url)
                         }
                     } label: {
-                        LabeledContent("Relay", value: relayURL?.host() ?? "Neosei")
+                        LabeledContent {
+                            Text(relayURL?.host() ?? "Neosei")
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text("Relay")
+                                InfoButton("About Relay", "Connections start through a relay and move to a direct path when they can. Everything is encrypted end to end, so the relay can't read anything you send. To use a relay of your own, set it on every device.")
+                            }
+                        }
                     }
                 }
             }
@@ -1518,5 +1530,32 @@ private struct ServerURLForm: View {
         guard isValid else { return }
         apply(parsed)
         dismiss()
+    }
+}
+
+/// A small ⓘ beside a setting that says, in a few lines, what it does for you.
+private struct InfoButton: View {
+    let title: LocalizedStringKey
+    let text: LocalizedStringKey
+    @State private var shown = false
+
+    init(_ title: LocalizedStringKey, _ text: LocalizedStringKey) {
+        self.title = title
+        self.text = text
+    }
+
+    var body: some View {
+        Button(title, systemImage: "info.circle") { shown = true }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+            .popover(isPresented: $shown) {
+                Text(text)
+                    .font(.subheadline)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(width: 280, alignment: .leading)
+                    .padding()
+                    .presentationCompactAdaptation(.popover)
+            }
     }
 }
