@@ -2,8 +2,9 @@ import AVFoundation
 import SharedCore
 import TransportKit
 
-/// Plays host system audio (48 kHz stereo AAC-LC, or legacy Int16 LE PCM) with a jitter buffer
-/// capped near 60 ms, so audio never drifts behind video: late chunks are dropped rather than queued.
+/// Plays host system audio (48 kHz stereo AAC-LC, or legacy Int16 LE PCM) through a jitter buffer sized to the
+/// network: it builds up `AudioJitterEstimator.target` before playing, at the start and whenever playback runs dry,
+/// and drops audio that would hold it more than `slack` beyond that, so it never drifts far behind video.
 final class AudioStreamPlayer: @unchecked Sendable {
     private let engine = AVAudioEngine()
     private let node = AVAudioPlayerNode()
@@ -15,7 +16,13 @@ final class AudioStreamPlayer: @unchecked Sendable {
     #if os(iOS)
     private var recording = false
     #endif
+    /// Scheduled on the node and not yet played.
     private var queuedFrames: AVAudioFrameCount = 0
+    /// Building up the buffer before playing, in `held`.
+    private var priming = true
+    private var held: [AVAudioPCMBuffer] = []
+    private var heldFrames: AVAudioFrameCount = 0
+    private var jitter = AudioJitterEstimator()
     /// Bumped whenever the node is stopped, so completions from flushed buffers are ignored.
     private var generation = 0
     private var observers: [NSObjectProtocol] = []
@@ -23,7 +30,8 @@ final class AudioStreamPlayer: @unchecked Sendable {
     private lazy var aacDecoder = AACDecoder(output: format)
 
     private static let bytesPerFrame = 4
-    private static let maxQueuedFrames: AVAudioFrameCount = 2_880 // 60 ms
+    private static let sampleRate = 48_000.0
+    private static let slack = 0.08
 
     init() {
         engine.attach(node)
@@ -73,10 +81,7 @@ final class AudioStreamPlayer: @unchecked Sendable {
         #if os(iOS)
         activateSession()
         #endif
-        lock.withLock {
-            generation &+= 1
-            queuedFrames = 0
-        }
+        resetQueue()
         node.stop()
         engine.prepare()
         // Playing a node whose engine failed to start raises an Objective-C exception.
@@ -118,31 +123,52 @@ final class AudioStreamPlayer: @unchecked Sendable {
         #endif
     }
 
-    func ingest(_ payload: Data, flags: MediaFlags) {
+    func ingest(_ payload: Data, flags: MediaFlags, timestampUs: UInt64) {
         guard lock.withLock({ running && !muted }) else { return }
-        // AAC is decoded even when the queue is full so the decoder's state stays continuous.
+        let arrival = ProcessInfo.processInfo.systemUptime
+        // AAC is decoded even when the buffer is full so the decoder's state stays continuous.
         let decoded = flags.contains(.audioAAC) ? aacDecoder?.decode(payload) : makePCMBuffer(payload)
         guard let buffer = decoded, buffer.frameLength > 0 else { return }
-        let frameCount = buffer.frameLength
-        let token: Int? = lock.withLock {
-            guard queuedFrames < Self.maxQueuedFrames else { return nil }
-            queuedFrames += frameCount
-            return generation
+        let (batch, token): ([AVAudioPCMBuffer], Int) = lock.withLock {
+            jitter.record(timestamp: Double(timestampUs) / 1_000_000, arrival: arrival)
+            let target = AVAudioFrameCount(jitter.target * Self.sampleRate)
+            if priming {
+                held.append(buffer)
+                heldFrames += buffer.frameLength
+                guard heldFrames >= target else { return ([], generation) }
+                defer { held = []; heldFrames = 0; priming = false }
+                queuedFrames += heldFrames
+                return (held, generation)
+            }
+            guard queuedFrames < target + AVAudioFrameCount(Self.slack * Self.sampleRate) else { return ([], generation) }
+            queuedFrames += buffer.frameLength
+            return ([buffer], generation)
         }
-        guard let token else { return }
-        node.scheduleBuffer(buffer, completionCallbackType: .dataConsumed) { [weak self] _ in
-            guard let self else { return }
-            self.lock.withLock {
-                if self.generation == token { self.queuedFrames -= frameCount }
+        for buffer in batch {
+            let frameCount = buffer.frameLength
+            node.scheduleBuffer(buffer, completionCallbackType: .dataConsumed) { [weak self] _ in
+                guard let self else { return }
+                self.lock.withLock {
+                    guard self.generation == token else { return }
+                    self.queuedFrames -= frameCount
+                    if self.queuedFrames == 0 { self.priming = true }
+                }
             }
         }
     }
 
-    private func flush() {
+    private func resetQueue() {
         lock.withLock {
             generation &+= 1
             queuedFrames = 0
+            priming = true
+            held = []
+            heldFrames = 0
         }
+    }
+
+    private func flush() {
+        resetQueue()
         node.stop()
         if lock.withLock({ running }), engine.isRunning { node.play() }
     }

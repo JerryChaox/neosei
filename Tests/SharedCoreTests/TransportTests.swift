@@ -404,3 +404,19 @@ private final class LockedBox<T: Sendable>: @unchecked Sendable {
     func set(_ v: T) { lock.lock(); value = v; lock.unlock() }
     func get() -> T? { lock.lock(); defer { lock.unlock() }; return value }
 }
+
+@Test func audioJitterTargetFollowsLateArrivals() {
+    var jitter = AudioJitterEstimator()
+    let packet = 1024.0 / 48_000
+    var now = 100.0
+    for i in 0..<50 { jitter.record(timestamp: Double(i) * packet, arrival: now + Double(i) * packet) }
+    #expect(jitter.target == AudioJitterEstimator.floor)
+
+    now += 0.12 // one packet 120 ms late
+    jitter.record(timestamp: 50 * packet, arrival: now + 50 * packet)
+    #expect(abs(jitter.target - 0.135) < 0.001)
+
+    now -= 0.12 // steady again; the late one ages out of the window
+    for i in 51..<1000 { jitter.record(timestamp: Double(i) * packet, arrival: now + Double(i) * packet) }
+    #expect(jitter.target == AudioJitterEstimator.floor)
+}
