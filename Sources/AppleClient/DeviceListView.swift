@@ -1363,7 +1363,12 @@ private struct NetworkSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Toggle("Tailscale", systemImage: "network", isOn: enabled)
+                Toggle(isOn: enabled) {
+                    HStack(spacing: 6) {
+                        Label("Tailscale", systemImage: "network")
+                        InfoButton("Reach your Macs from anywhere through your own Tailscale network. It needs a free Tailscale account, signed in on each device. Neosei connects without it too: turn it on if you already use Tailscale.")
+                    }
+                }
                 switch tailscale.state {
                 case .stopped:
                     EmptyView()
@@ -1409,7 +1414,14 @@ private struct NetworkSheet: View {
                             IrohTunnel.shared.setRelay(url)
                         }
                     } label: {
-                        LabeledContent("Relay", value: relayURL?.host() ?? "Neosei")
+                        LabeledContent {
+                            Text(relayURL?.host() ?? "Neosei")
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text("Relay")
+                                InfoButton("When your devices can't connect directly, the connection passes through a relay. It's encrypted end to end, so the relay never sees your screen. To keep it on your own server, set your relay on every device.")
+                            }
+                        }
                     }
                 }
             }
@@ -1518,5 +1530,28 @@ private struct ServerURLForm: View {
         guard isValid else { return }
         apply(parsed)
         dismiss()
+    }
+}
+
+/// A small ⓘ beside a setting that says, in a few lines, what it does for you.
+private struct InfoButton: View {
+    let text: LocalizedStringKey
+    @State private var shown = false
+
+    init(_ text: LocalizedStringKey) { self.text = text }
+
+    var body: some View {
+        Button("About", systemImage: "info.circle") { shown = true }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+            .popover(isPresented: $shown) {
+                Text(text)
+                    .font(.subheadline)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(width: 280, alignment: .leading)
+                    .padding()
+                    .presentationCompactAdaptation(.popover)
+            }
     }
 }
