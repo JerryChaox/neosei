@@ -49,6 +49,7 @@ private func streamParameters(peerToPeer: Bool) -> NWParameters {
 public enum ConnectionRoute: String, Codable, Sendable {
     case lan
     case tailscale
+    case iroh
     case usb
     case direct
 }

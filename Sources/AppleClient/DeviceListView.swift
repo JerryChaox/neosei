@@ -54,6 +54,8 @@ final class MacDirectory {
     /// Last LAN IPv4 each Mac that trusts this device answered from. Keeps a LAN-only Mac's card (and its Wake)
     /// once it sleeps and drops off Bonjour; never filled for Macs merely seen on a network.
     private var lanHostByHostID: [String: String]
+    /// Macs on this Apple ID, from iCloud Keychain: reachable over iroh from any network.
+    private var irohMacs: [DeviceIdentity.IrohMac] = []
 
     @ObservationIgnored private let browser = BonjourHostBrowser()
     @ObservationIgnored private let pathWatcher = NetworkPathWatcher()
@@ -81,6 +83,7 @@ final class MacDirectory {
     func startBrowsing() {
         guard !isBrowsing else { return }
         isBrowsing = true
+        refreshIrohMacs()
         startBonjour()
         pathWatcher.start { [weak self] in
             Task { @MainActor in self?.handleNetworkPathChanged() }
@@ -129,9 +132,18 @@ final class MacDirectory {
             try? await Task.sleep(for: .milliseconds(600))
             guard let self, !Task.isCancelled else { return }
             self.restartBrowsing()
+            self.refreshIrohMacs()
             self.networkGeneration &+= 1
             await EmbeddedTailscale.shared.refreshNow()
         }
+    }
+
+    private func refreshIrohMacs() {
+        Task.detached {
+            let macs = DeviceIdentity.irohMacs()
+            await MainActor.run { if self.irohMacs != macs { self.irohMacs = macs } }
+        }
+        Task { try? await IrohTunnel.shared.start() }
     }
 
     func add(name: String, host: String) {
@@ -341,6 +353,18 @@ final class MacDirectory {
             )
         }
 
+        // 1c. Macs on this Apple ID, dialled by key over iroh from wherever either side is.
+        for mac in irohMacs {
+            merge(
+                hostID: mac.hostID,
+                name: mac.name,
+                candidate: MacRouteCandidate(
+                    route: .iroh,
+                    target: .address(host: IrohTunnel.host(for: mac.endpointID), port: NeoseiProtocol.defaultControlPort)
+                )
+            )
+        }
+
         // 2. Built-in Tailscale: include any online peer that has been cryptographically verified to speak
         // Neosei (by `hostID` from `.authChallenge`, never by brittle hostname heuristics).
         let tailscale = EmbeddedTailscale.shared
@@ -374,7 +398,9 @@ final class MacDirectory {
         for item in saved {
             let knownID = hostIDByAddress[item.host.lowercased()]
             let route: ConnectionRoute
-            if EmbeddedTailscale.isTailscaleAddress(item.host) {
+            if IrohTunnel.endpointID(fromHost: item.host) != nil {
+                route = .iroh
+            } else if EmbeddedTailscale.isTailscaleAddress(item.host) {
                 route = .tailscale
             } else if EmbeddedTailscale.isPrivateLANAddress(item.host) {
                 route = .lan
@@ -430,8 +456,9 @@ final class MacDirectory {
         switch route {
         case .usb: 0
         case .lan: 1
-        case .tailscale: 2
-        case .direct: 3
+        case .iroh: 2
+        case .tailscale: 3
+        case .direct: 4
         }
     }
 
@@ -1081,6 +1108,10 @@ private struct PreviewCard: View {
                     .foregroundStyle(.green)
             case .tailscale:
                 TailscaleMark(size: 13)
+            case .iroh:
+                Image(systemName: "point.3.connected.trianglepath.dotted")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.blue)
             case .usb:
                 Image(systemName: "cable.connector")
                     .font(.caption2.weight(.semibold))

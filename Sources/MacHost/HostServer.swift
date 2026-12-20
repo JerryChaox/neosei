@@ -121,8 +121,10 @@ final class HostServer {
             self.server = server
             startBonjourTXTMonitor()
             startSelfCheck()
+            startIroh()
         } else {
             stopBonjourTXTMonitor()
+            IrohTunnel.shared.serve(ports: [])
             selfCheck?.cancel()
             endSession()
             pendingConnections.values.forEach { $0.session.close() }
@@ -133,6 +135,21 @@ final class HostServer {
             server = nil
         }
         isHosting = on
+    }
+
+    /// Lets devices on this Apple ID dial this Mac by key from any network.
+    private func startIroh() {
+        IrohTunnel.shared.serve(ports: [NeoseiProtocol.defaultControlPort, NeoseiProtocol.defaultMediaPort])
+        let hostID = trust.identity.deviceID
+        let name = hostName
+        Task.detached {
+            do {
+                let endpointID = try await IrohTunnel.shared.start()
+                DeviceIdentity.publishIrohMac(.init(hostID: hostID, endpointID: endpointID, name: name))
+            } catch {
+                hostLog.error("iroh failed to start: \(error.localizedDescription, privacy: .public)")
+            }
+        }
     }
 
     /// When macOS runs out of memory the listeners can stop accepting without ever failing, leaving this Mac

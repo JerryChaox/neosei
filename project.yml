@@ -52,6 +52,12 @@ targets:
       - name: Build Embedded Tailscale XCFramework (if needed)
         script: '"$SRCROOT/Vendor/neosei-tsnet/build_xcframework.sh" --if-needed'
         basedOnDependencyAnalysis: false
+    entitlements:
+      path: Resources/Neosei-macOS.entitlements
+      properties:
+        # The group iOS apps get by default, so both share iCloud Keychain items (auto-trust, iroh Macs).
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)com.jerrychaox.neosei
     info:
       path: Resources/Info-macOS.plist
       properties:

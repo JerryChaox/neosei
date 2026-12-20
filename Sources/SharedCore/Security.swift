@@ -94,6 +94,56 @@ public struct DeviceIdentity: Sendable {
         return diff == 0
     }
 
+    // MARK: - iroh: this Mac's key, and every Mac on the same Apple ID
+
+    public struct IrohMac: Codable, Hashable, Sendable {
+        public let hostID: String
+        public let endpointID: String
+        public let name: String
+
+        public init(hostID: String, endpointID: String, name: String) {
+            self.hostID = hostID
+            self.endpointID = endpointID
+            self.name = name
+        }
+    }
+
+    private static let irohService = "com.jerrychaox.neosei.iroh"
+
+    /// Stays on this Mac; its public half is the address the Mac is dialled at.
+    public static func irohSecretKey() -> Data {
+        if let key = loadKeychainData(service: irohService, account: "secret", synchronizable: false), key.count == 32 {
+            return key
+        }
+        let key = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
+        saveKeychainData(key, service: irohService, account: "secret", synchronizable: false)
+        return key
+    }
+
+    /// Lists this Mac in iCloud Keychain, where devices on the same Apple ID find it.
+    public static func publishIrohMac(_ mac: IrohMac) {
+        let account = "host.\(mac.hostID)"
+        let data = (try? JSONEncoder().encode(mac)) ?? Data()
+        if loadKeychainData(service: irohService, account: account, synchronizable: true) == data { return }
+        saveKeychainData(data, service: irohService, account: account, synchronizable: true)
+    }
+
+    public static func irohMacs() -> [IrohMac] {
+        var query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: irohService,
+            kSecAttrSynchronizable: kCFBooleanTrue!,
+            kSecReturnData: true,
+            kSecMatchLimit: kSecMatchLimitAll
+        ]
+        #if os(macOS)
+        query[kSecUseDataProtectionKeychain] = kCFBooleanTrue!
+        #endif
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let items = result as? [Data] else { return [] }
+        return items.compactMap { try? JSONDecoder().decode(IrohMac.self, from: $0) }
+    }
+
     // MARK: - Keychain / Local 0600 Storage Helpers (Zero Login-Keychain Password Prompts on macOS)
 
     private static func localKeyURL(service: String, account: String) -> URL {

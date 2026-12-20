@@ -13,6 +13,9 @@ let package = Package(
         .library(name: "CVirtualDisplayBridge", targets: ["CVirtualDisplayBridge"]),
         .executable(name: "display-probe", targets: ["DisplayProbe"])
     ],
+    dependencies: [
+        .package(url: "https://github.com/n0-computer/iroh-ffi", exact: "1.2.0")
+    ],
     targets: [
         .binaryTarget(
             name: "NeoseiTailscale",
@@ -29,7 +32,7 @@ let package = Package(
         ),
         .target(
             name: "TransportKit",
-            dependencies: ["SharedCore", "NeoseiTailscale"],
+            dependencies: ["SharedCore", "NeoseiTailscale", .product(name: "IrohLib", package: "iroh-ffi")],
             path: "Sources/TransportKit",
             linkerSettings: [
                 .linkedLibrary("resolv")
