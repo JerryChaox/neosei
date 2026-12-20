@@ -77,6 +77,8 @@ notarize-dmg: macos
 	cp "$(DEV_ID_PROFILE)" /tmp/neosei-notarize-stage/Neosei.app/Contents/embedded.provisionprofile
 	codesign --force --deep --options runtime --timestamp --sign "$(DEV_ID_SIGN)" /tmp/neosei-notarize-stage/Neosei.app
 	sed 's/$$(AppIdentifierPrefix)/$(DEV_ID_TEAM)./' Resources/Neosei-macOS.entitlements > /tmp/neosei-notarize-stage/entitlements.plist
+	/usr/libexec/PlistBuddy -c "Add :com.apple.application-identifier string $(DEV_ID_TEAM).$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' /tmp/neosei-notarize-stage/Neosei.app/Contents/Info.plist)" \
+		-c "Add :com.apple.developer.team-identifier string $(DEV_ID_TEAM)" /tmp/neosei-notarize-stage/entitlements.plist
 	codesign --force --options runtime --timestamp --entitlements /tmp/neosei-notarize-stage/entitlements.plist --sign "$(DEV_ID_SIGN)" /tmp/neosei-notarize-stage/Neosei.app
 	rm /tmp/neosei-notarize-stage/entitlements.plist
 	codesign --verify --deep --strict /tmp/neosei-notarize-stage/Neosei.app

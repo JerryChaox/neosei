@@ -536,7 +536,7 @@ final class HostServer {
             Task { [weak self] in
                 let sameAccount = await Self.isSameTailscaleAccount(remoteHost: remoteHost, endpoint: endpoint)
                 guard let self, self.pendingConnections[connID] === pending, !pending.authenticated else { return }
-                if sameAccount {
+                if sameAccount, !self.trust.wasRemoved(clientID: clientID) {
                     self.trust.trust(client, via: .tailscale)
                     self.deviceNotifier.announce(client)
                     hostLog.info("Auto-trusted same-account Tailscale client \(clientName, privacy: .public) (\(endpoint ?? remoteHost, privacy: .public))")
