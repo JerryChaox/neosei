@@ -44,11 +44,8 @@ public final class IrohTunnel: @unchecked Sendable {
         let task = lock.withLock {
             if let endpointTask { return endpointTask }
             let task = Task {
-                #if os(macOS)
-                let secretKey: Data? = DeviceIdentity.irohSecretKey()
-                #else
-                let secretKey: Data? = nil
-                #endif
+                // A lasting key, so the relay's admission of this device lasts too.
+                let secretKey = DeviceIdentity.irohSecretKey()
                 let relays = RelayMap.empty()
                 try relays.insert(config: RelayConfig(url: Self.relayURL, quicPort: Self.relayQUICPort))
                 let endpoint = try await Endpoint.bind(options: EndpointOptions(
