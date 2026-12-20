@@ -31,7 +31,13 @@ struct NeoseiApp: App {
 
     var body: some Scene {
         WindowGroup("Neosei", id: "main") {
+            #if os(macOS)
             RootView()
+                .environment(host)
+                .environment(permissions)
+            #else
+            RootView()
+            #endif
         }
         #if os(macOS)
         .defaultSize(width: 1280, height: 800)

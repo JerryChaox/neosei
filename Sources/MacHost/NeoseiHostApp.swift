@@ -1,6 +1,7 @@
 import Darwin
 import ServiceManagement
 import SwiftUI
+import SharedCore
 import TransportKit
 
 struct HostPopover: View {
@@ -25,10 +26,11 @@ struct HostPopover: View {
                         .font(.headline)
                         .lineLimit(1)
                     if host.isStreaming {
-                        Text("\(host.currentFPS) fps · \(host.currentMbps, format: .number.precision(.fractionLength(1))) Mbps")
-                            .font(.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
+                        let stats = Text("\(host.currentFPS) fps · \(host.currentMbps, format: .number.precision(.fractionLength(1))) Mbps")
+                        (host.connectedSince.map { Text($0, style: .timer) + Text(" · ") + stats } ?? stats)
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
@@ -37,15 +39,23 @@ struct HostPopover: View {
                     .toggleStyle(.switch)
             }
 
-            if let address {
-                addressChip(address)
+            HStack {
+                if let address {
+                    addressChip(address)
+                }
+                Spacer()
+                if host.connectedClientID != nil {
+                    Button("Disconnect", action: host.disconnect)
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                }
             }
 
             Divider()
 
             pairingRow
             if !host.trust.trustedClients.isEmpty {
-                pairedSection
+                DeviceList(host: host)
             }
 
             Divider()
@@ -56,20 +66,30 @@ struct HostPopover: View {
 
             Divider()
 
-            Toggle("Tailscale", isOn: Binding(
-                get: { tailscale.isEnabled },
-                set: { $0 ? host.startEmbeddedTailscale() : tailscale.stop() }
-            ))
-                .toggleStyle(.switch)
-                .controlSize(.mini)
+            HStack {
+                Toggle(isOn: Binding(
+                    get: { tailscale.isEnabled },
+                    set: { $0 ? host.startEmbeddedTailscale() : tailscale.stop() }
+                )) {
+                    HStack(spacing: 4) {
+                        Text("Tailscale")
+                        InfoButton("About Tailscale", "Neosei reaches this Mac from anywhere without it. Turn it on to also take connections through your [Tailscale](https://tailscale.com) network. With **Auto-Accept**, your devices on **the same Tailscale account** as this Mac connect without a code or your approval, here or through the Tailscale app. Each still shows under Devices.")
+                    }
+                }
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .fixedSize()
+                Spacer(minLength: 4)
+                Toggle("Auto-Accept", isOn: Binding(
+                    get: { host.trust.trustSameTailscaleAccount },
+                    set: { host.trust.trustSameTailscaleAccount = $0 }
+                ))
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .font(.callout)
+                    .fixedSize()
+            }
             tailscaleStatus
-
-            Toggle("Trust Tailscale", isOn: Binding(
-                get: { host.trust.trustSameTailscaleAccount },
-                set: { host.trust.trustSameTailscaleAccount = $0 }
-            ))
-                .toggleStyle(.switch)
-                .controlSize(.mini)
 
             Toggle("Keep Awake", isOn: Binding(
                 get: { host.power.keepAwakeEnabled },
@@ -78,7 +98,7 @@ struct HostPopover: View {
                 .toggleStyle(.switch)
                 .controlSize(.mini)
 
-            Toggle("Launch at Login", isOn: Binding(get: { launchAtLogin }, set: setLaunchAtLogin))
+            Toggle("Open at Login", isOn: Binding(get: { launchAtLogin }, set: setLaunchAtLogin))
                 .toggleStyle(.switch)
                 .controlSize(.mini)
 
@@ -158,16 +178,16 @@ struct HostPopover: View {
                 Button {
                     copy(ip, flag: $tailnetIPCopied)
                 } label: {
-                    Label(ip, systemImage: tailnetIPCopied ? "checkmark" : "doc.on.doc")
-                        .font(.caption.monospaced())
+                    Text(tailnetIPCopied ? "Copied" : [login, ip].filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.caption)
                         .foregroundStyle(.secondary)
-                        .contentTransition(.symbolEffect(.replace))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 .buttonStyle(.plain)
-                .help(login)
+                .help("Copy \(ip)")
                 Spacer()
-                Button("Sign Out", systemImage: "rectangle.portrait.and.arrow.right") { tailscale.logout() }
-                    .labelStyle(.iconOnly)
+                Button("Sign Out") { tailscale.logout() }
                     .buttonStyle(.borderless)
                     .controlSize(.small)
             }
@@ -213,24 +233,6 @@ struct HostPopover: View {
         }
     }
 
-    private var pairedSection: some View {
-        DisclosureGroup("Paired (\(host.trust.trustedClients.count))") {
-            ForEach(host.trust.trustedClients) { client in
-                HStack {
-                    Text(client.name)
-                        .lineLimit(1)
-                    Spacer()
-                    Button("Revoke", systemImage: "xmark") { host.revoke(clientID: client.id) }
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.borderless)
-                        .controlSize(.small)
-                }
-                .font(.caption)
-            }
-        }
-        .font(.caption)
-    }
-
     private func copy(_ text: String, flag: Binding<Bool>) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
@@ -254,6 +256,7 @@ struct HostPopover: View {
                 .contentTransition(.symbolEffect(.replace))
         }
         .buttonStyle(.plain)
+        .fixedSize()
     }
 
     private func setLaunchAtLogin(_ enabled: Bool) {
@@ -314,5 +317,97 @@ private enum HostAddress {
             if lan == nil, ip >> 16 != 0xA9FE { lan = text }
         }
         return lan
+    }
+}
+
+/// Every device that may control this Mac, most recent first, with when it last connected and how it was let in.
+private struct DeviceList: View {
+    let host: HostServer
+    @State private var showsAll = false
+
+    private static let shownByDefault = 3
+
+    var body: some View {
+        let clients = host.trust.trustedClients.sorted { rank($0) > rank($1) }
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Devices")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            ForEach(showsAll ? clients : Array(clients.prefix(Self.shownByDefault))) { client in
+                DeviceRow(client: client, isConnected: client.id == host.connectedClientID) {
+                    host.revoke(clientID: client.id)
+                }
+            }
+            if clients.count > Self.shownByDefault {
+                Button(showsAll ? "Show Less" : "Show All (\(clients.count))") { showsAll.toggle() }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+            }
+        }
+    }
+
+    private func rank(_ client: TrustedClient) -> Date {
+        client.id == host.connectedClientID ? .distantFuture : client.lastConnectedAt ?? client.pairedAt
+    }
+}
+
+private struct DeviceRow: View {
+    let client: TrustedClient
+    let isConnected: Bool
+    let remove: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol)
+                .foregroundStyle(isConnected ? .green : .secondary)
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(client.name)
+                    .lineLimit(1)
+                detail
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Button("Remove", systemImage: "xmark.circle.fill", action: remove)
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("Remove \(client.name)")
+                .opacity(hovering ? 1 : 0)
+                .accessibilityLabel("Remove \(client.name)")
+        }
+        .font(.caption)
+        .contentShape(.rect)
+        .onHover { hovering = $0 }
+    }
+
+    private var symbol: String {
+        switch client.platform {
+        case .iPhone: "iphone"
+        case .iPad: "ipad"
+        case .mac: "laptopcomputer"
+        case nil: "display"
+        }
+    }
+
+    private var detail: Text {
+        let when = isConnected
+            ? Text("Connected")
+            : Text(client.lastConnectedAt ?? client.pairedAt, format: .relative(presentation: .named))
+        guard let grant = grantName else { return when }
+        return when + Text(" · ") + Text(grant)
+    }
+
+    private var grantName: LocalizedStringKey? {
+        switch client.grant {
+        case .appleID: "Apple ID"
+        case .pairingCode: "Code"
+        case .tailscale: "Tailscale"
+        case .approvedOnMac: "Approved"
+        case nil: nil
+        }
     }
 }

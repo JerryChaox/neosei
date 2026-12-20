@@ -4,6 +4,9 @@ TEAM_ID ?=
 BUNDLE_ID ?=
 DEV_ID_SIGN ?= Developer ID Application: Jiawei Chen (ZYLPX62WWQ)
 NOTARY_PROFILE ?= neosei-notary
+# Developer ID profile for com.jerrychaox.neosei: the keychain-access-groups entitlement won't launch without it.
+DEV_ID_TEAM ?= ZYLPX62WWQ
+DEV_ID_PROFILE ?= $(HOME)/Library/Developer/Xcode/UserData/Provisioning Profiles/25aaa225-74cd-4f2e-98d8-bfdb47249c16.provisionprofile
 BUILD_NUMBER ?=
 VERSION ?= 1.0.0
 
@@ -71,7 +74,13 @@ notarize-dmg: macos
 	@mkdir -p dist /tmp/neosei-notarize-stage
 	@rm -rf /tmp/neosei-notarize-stage/* dist/Neosei.dmg
 	@ditto "$(DERIVED_DATA)/Build/Products/$(CONFIGURATION)/Neosei.app" /tmp/neosei-notarize-stage/Neosei.app
+	cp "$(DEV_ID_PROFILE)" /tmp/neosei-notarize-stage/Neosei.app/Contents/embedded.provisionprofile
 	codesign --force --deep --options runtime --timestamp --sign "$(DEV_ID_SIGN)" /tmp/neosei-notarize-stage/Neosei.app
+	sed 's/$$(AppIdentifierPrefix)/$(DEV_ID_TEAM)./' Resources/Neosei-macOS.entitlements > /tmp/neosei-notarize-stage/entitlements.plist
+	/usr/libexec/PlistBuddy -c "Add :com.apple.application-identifier string $(DEV_ID_TEAM).$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' /tmp/neosei-notarize-stage/Neosei.app/Contents/Info.plist)" \
+		-c "Add :com.apple.developer.team-identifier string $(DEV_ID_TEAM)" /tmp/neosei-notarize-stage/entitlements.plist
+	codesign --force --options runtime --timestamp --entitlements /tmp/neosei-notarize-stage/entitlements.plist --sign "$(DEV_ID_SIGN)" /tmp/neosei-notarize-stage/Neosei.app
+	rm /tmp/neosei-notarize-stage/entitlements.plist
 	codesign --verify --deep --strict /tmp/neosei-notarize-stage/Neosei.app
 	@ln -s /Applications /tmp/neosei-notarize-stage/Applications
 	@hdiutil create -volname "Neosei" -srcfolder /tmp/neosei-notarize-stage -ov -format UDZO dist/Neosei.dmg

@@ -1279,9 +1279,10 @@ private struct StreamChrome: View {
                 VStack(spacing: 0) {
                     Text("\(session.fps)fps")
                     Text(rtt)
+                    if let path = session.irohPath { Text(path) }
                 }
             } else {
-                Text("\(session.fps)fps · \(rtt)")
+                Text(["\(session.fps)fps", rtt, session.irohPath].compactMap(\.self).joined(separator: " · "))
             }
         }
         .font(.caption2.monospacedDigit())

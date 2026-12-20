@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <title>Privacy Policy — Neosei</title>
-  <meta name="description" content="Neosei does not collect, track, or transmit personal data. Your devices connect directly to each other.">
+  <meta name="description" content="Neosei has no accounts, no analytics and no tracking. Your screen travels end to end encrypted between your own devices.">
   <link rel="icon" href="assets/icon-64.png">
   <link rel="apple-touch-icon" href="assets/icon-180.png">
   <link rel="stylesheet" href="style.css">
@@ -24,12 +24,19 @@
 
   <main class="page">
     <h1>Privacy Policy</h1>
-    <p class="effective">Effective Date: December 14, 2026</p>
+    <p class="effective">Effective Date: December 20, 2026</p>
 
-    <p class="statement">Neosei does not collect, store, sell, or share any personal data, usage analytics, or crash telemetry.</p>
+    <p class="statement">Neosei has no accounts and does not sell or share personal data, collect usage analytics, or send crash telemetry. The only personal data that reaches a server Neosei runs is your devices’ IP addresses and public device keys, used to connect them.</p>
 
-    <h2>Direct connections only</h2>
-    <p>Screen video, audio, your voice when you use the microphone button, clipboard contents, and keyboard and pointer input travel directly between your own Apple devices, over your local network or your personal Tailscale network. Neosei has no user accounts, no cloud relay servers, and no backend of its own.</p>
+    <h2>Connections between your devices</h2>
+    <p>Screen video, audio, your voice when you use the microphone button, clipboard contents, and keyboard and pointer input travel between your own devices, directly over your local network or the internet whenever a direct path can be made. When it can’t, they pass through a relay server Neosei runs in Hong Kong. Everything is encrypted end to end on your devices first, so the relay forwards packets it cannot read. Neosei has no user accounts and never stores any of this content.</p>
+
+    <h2>What the relay and discovery see</h2>
+    <p>To forward traffic, the relay handles your device’s IP address and its public device key, a random identifier not tied to your name or Apple ID. The relay keeps only totals, such as how much traffic it carried and how many devices were connected, to keep the service running and stop abuse. Error logs that may contain IP addresses are deleted after 7 days.</p>
+    <p>So your devices can find each other on any network, each one publishes its public device key and which relay it uses to a discovery service run by n0, the maker of <a href="https://www.iroh.computer">iroh</a>, the open-source networking library Neosei uses, and looks up your Mac there. n0 sees the IP addresses these requests come from. Your Mac’s device key also reaches your other devices through your iCloud Keychain.</p>
+
+    <h2>Your own servers</h2>
+    <p>You can name your own iroh relay, or your own Tailscale coordination server such as Headscale, under Network in the app. Set your relay on each of your devices and Neosei’s relay is no longer used between them.</p>
 
     <h2>Encryption and pairing</h2>
     <p>Every session is encrypted in transit and authenticated with device keys generated on your devices. Pairing codes and trust decisions are stored only on your Mac, iPhone, and iPad.</p>
@@ -39,7 +46,7 @@
     <p>It is never synced to any server and never logged. It is sent only over an encrypted session, and only to the Mac you choose to unlock.</p>
 
     <h2>Optional Tailscale</h2>
-    <p>Connecting from outside your local network uses Tailscale, and only if you sign in with your own Tailscale account. That connection is governed by <a href="https://tailscale.com/privacy-policy">Tailscale’s Privacy Policy</a>. Neosei never receives your Tailscale credentials or your traffic.</p>
+    <p>You can also connect over Tailscale, if you sign in with your own Tailscale account. That connection is governed by <a href="https://tailscale.com/privacy-policy">Tailscale’s Privacy Policy</a>, or by your own server’s terms if you use one. Neosei never receives your Tailscale credentials or your traffic.</p>
 
     <h2>Permissions</h2>
     <ul class="qa">

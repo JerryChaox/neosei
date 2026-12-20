@@ -22,6 +22,7 @@ is_up_to_date() {
   [[ -f "$OUT_DIR/macos-arm64/libneosei_tsnet.a" ]] || return 1
   [[ -f "$OUT_DIR/ios-arm64/libneosei_tsnet.a" ]] || return 1
   [[ -f "$OUT_DIR/ios-arm64-simulator/libneosei_tsnet.a" ]] || return 1
+  [[ -f "$OUT_DIR/macos-arm64/Headers/CNeoseiTailscale/module.modulemap" ]] || return 1
 
   local src
   for src in "$SCRIPT_DIR"/*.go "$SCRIPT_DIR"/go.mod "$SCRIPT_DIR"/go.sum "$SCRIPT_DIR"/build_xcframework.sh; do
@@ -65,8 +66,10 @@ go build -tags "$TS_OMIT_TAGS" \
   -buildmode=c-archive \
   -o "$BUILD_DIR/macos/libneosei_tsnet.a" .
 
-mv "$BUILD_DIR/macos/libneosei_tsnet.h" "$BUILD_DIR/macos/include/neosei_tsnet.h"
-cat > "$BUILD_DIR/macos/include/module.modulemap" <<'EOF'
+# Its own folder: a second binary library's top-level module.modulemap would collide with this one.
+mkdir -p "$BUILD_DIR/macos/include/CNeoseiTailscale"
+mv "$BUILD_DIR/macos/libneosei_tsnet.h" "$BUILD_DIR/macos/include/CNeoseiTailscale/neosei_tsnet.h"
+cat > "$BUILD_DIR/macos/include/CNeoseiTailscale/module.modulemap" <<'EOF'
 module CNeoseiTailscale {
     header "neosei_tsnet.h"
     export *
@@ -86,8 +89,10 @@ go build -tags "$TS_OMIT_TAGS" \
   -buildmode=c-archive \
   -o "$BUILD_DIR/ios/libneosei_tsnet.a" .
 
-mv "$BUILD_DIR/ios/libneosei_tsnet.h" "$BUILD_DIR/ios/include/neosei_tsnet.h"
-cat > "$BUILD_DIR/ios/include/module.modulemap" <<'EOF'
+# Its own folder: a second binary library's top-level module.modulemap would collide with this one.
+mkdir -p "$BUILD_DIR/ios/include/CNeoseiTailscale"
+mv "$BUILD_DIR/ios/libneosei_tsnet.h" "$BUILD_DIR/ios/include/CNeoseiTailscale/neosei_tsnet.h"
+cat > "$BUILD_DIR/ios/include/CNeoseiTailscale/module.modulemap" <<'EOF'
 module CNeoseiTailscale {
     header "neosei_tsnet.h"
     export *
@@ -107,8 +112,10 @@ go build -tags "$TS_OMIT_TAGS" \
   -buildmode=c-archive \
   -o "$BUILD_DIR/ios-sim/libneosei_tsnet.a" .
 
-mv "$BUILD_DIR/ios-sim/libneosei_tsnet.h" "$BUILD_DIR/ios-sim/include/neosei_tsnet.h"
-cat > "$BUILD_DIR/ios-sim/include/module.modulemap" <<'EOF'
+# Its own folder: a second binary library's top-level module.modulemap would collide with this one.
+mkdir -p "$BUILD_DIR/ios-sim/include/CNeoseiTailscale"
+mv "$BUILD_DIR/ios-sim/libneosei_tsnet.h" "$BUILD_DIR/ios-sim/include/CNeoseiTailscale/neosei_tsnet.h"
+cat > "$BUILD_DIR/ios-sim/include/CNeoseiTailscale/module.modulemap" <<'EOF'
 module CNeoseiTailscale {
     header "neosei_tsnet.h"
     export *

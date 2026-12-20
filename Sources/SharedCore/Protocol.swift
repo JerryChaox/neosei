@@ -1,4 +1,7 @@
 import Foundation
+#if os(iOS)
+import UIKit
+#endif
 
 /// Protocol version for wire compatibility checks.
 public enum NeoseiProtocol {
@@ -50,6 +53,17 @@ public struct DisplaySpec: Codable, Sendable, Equatable {
             codec: codec
         )
     }
+}
+
+/// What kind of device a client is, so the Mac can show it with the right icon. Absent from clients before 1.4.
+public enum ClientPlatform: String, Codable, Sendable {
+    case iPhone, iPad, mac
+
+    #if os(iOS)
+    public static var current: ClientPlatform { UIDevice.current.userInterfaceIdiom == .pad ? .iPad : .iPhone }
+    #else
+    public static var current: ClientPlatform { .mac }
+    #endif
 }
 
 public enum VideoCodec: String, Codable, Sendable {
@@ -108,7 +122,7 @@ public enum MicrophoneFormat {
 
 public enum ControlMessage: Codable, Sendable, Equatable {
     case authChallenge(hostID: String, hostName: String, nonce: Data, ephemeralPublicKey: Data)
-    case authResponse(clientID: String, clientName: String, publicKey: Data, ephemeralPublicKey: Data, signature: Data, autoTrustProof: Data?, pairingCode: String?, requestApproval: Bool? = nil)
+    case authResponse(clientID: String, clientName: String, publicKey: Data, ephemeralPublicKey: Data, signature: Data, autoTrustProof: Data?, pairingCode: String?, requestApproval: Bool? = nil, platform: String? = nil)
     case authResult(accepted: Bool, reason: String?)
     case hello(protocolVersion: UInt16, clientName: String, display: DisplaySpec, mediaUDPPort: UInt16, forceTakeOver: Bool? = nil)
     case welcome(protocolVersion: UInt16, hostName: String, activeDisplay: DisplaySpec, mediaUDPPort: UInt16, tailscaleHosts: [String]? = nil, macAddress: String? = nil)

@@ -148,7 +148,7 @@ struct ControlBar: View {
                 if let onHide { Button("Hide Controls", systemImage: hidesUpward ? "chevron.up" : "chevron.down", action: onHide) }
             }
             Divider()
-            Text("\(session.fps)fps · \(session.rttMs.map { "\($0)ms" } ?? "–")")
+            Text(["\(session.fps)fps", session.rttMs.map { "\($0)ms" } ?? "–", session.irohPath].compactMap(\.self).joined(separator: " · "))
         }
     }
 

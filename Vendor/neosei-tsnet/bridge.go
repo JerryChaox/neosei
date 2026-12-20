@@ -108,9 +108,10 @@ var bridge = &bridgeState{
 }
 
 //export neosei_ts_start
-func neosei_ts_start(stateDirC *C.char, hostnameC *C.char, hostMode C.int, ctrlPort C.uint16_t, mediaPort C.uint16_t) C.int {
+func neosei_ts_start(stateDirC *C.char, hostnameC *C.char, controlURLC *C.char, hostMode C.int, ctrlPort C.uint16_t, mediaPort C.uint16_t) C.int {
 	stateDir := C.GoString(stateDirC)
 	hostname := C.GoString(hostnameC)
+	controlURL := C.GoString(controlURLC) // empty: Tailscale's own; otherwise e.g. a Headscale server
 	isHost := hostMode != 0
 
 	bridge.mu.Lock()
@@ -122,8 +123,9 @@ func neosei_ts_start(stateDirC *C.char, hostnameC *C.char, hostMode C.int, ctrlP
 	logPath := filepath.Join(stateDir, "neosei-tsnet.log")
 	logFile, _ := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	srv := &tsnet.Server{
-		Dir:      stateDir,
-		Hostname: hostname,
+		Dir:        stateDir,
+		Hostname:   hostname,
+		ControlURL: controlURL,
 		Logf: func(format string, args ...any) {
 			line := fmt.Sprintf(format, args...)
 			if logFile != nil {

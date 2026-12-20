@@ -18,8 +18,8 @@ settings:
     CODE_SIGN_STYLE: Automatic
     GENERATE_INFOPLIST_FILE: YES
     ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-    MARKETING_VERSION: "1.3.0"
-    CURRENT_PROJECT_VERSION: "15"
+    MARKETING_VERSION: "1.4.0"
+    CURRENT_PROJECT_VERSION: "25"
     ENABLE_USER_SCRIPT_SANDBOXING: NO
 
 targets:
@@ -52,6 +52,12 @@ targets:
       - name: Build Embedded Tailscale XCFramework (if needed)
         script: '"$SRCROOT/Vendor/neosei-tsnet/build_xcframework.sh" --if-needed'
         basedOnDependencyAnalysis: false
+    entitlements:
+      path: Resources/Neosei-macOS.entitlements
+      properties:
+        # The group iOS apps get by default, so both share iCloud Keychain items (auto-trust, iroh Macs).
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)com.jerrychaox.neosei
     info:
       path: Resources/Info-macOS.plist
       properties:

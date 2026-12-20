@@ -52,6 +52,8 @@ final class ClientSession {
     private(set) var activeRoute: ConnectionRoute
     private(set) var fps = 0
     private(set) var rttMs: Int?
+    /// Over iroh: whether the connection runs direct or through a relay right now.
+    private(set) var irohPath: String?
     private(set) var activeDisplay: DisplaySpec?
     /// Sticky modifiers from the on-screen modifier row, applied to the next key or character.
     var latchedModifiers: KeyModifiers = []
@@ -432,10 +434,10 @@ final class ClientSession {
             )
         }
 
-        // Start LAN (or immediate single/Tailscale) candidates at t = 0; delay Tailscale 350ms when LAN exists.
+        // Start LAN (or immediate single/Tailscale/iroh) candidates at t = 0; delay Tailscale and iroh 350ms when LAN exists.
         var delayed: [MacRouteCandidate] = []
         for candidate in candidates {
-            if hasLAN && candidate.route == .tailscale {
+            if hasLAN && candidate.route.yieldsToLAN {
                 delayed.append(candidate)
             } else {
                 launchCandidate(candidate)
@@ -695,6 +697,7 @@ final class ClientSession {
         helloSent = false
         fps = 0
         rttMs = nil
+        irohPath = nil
     }
 
     private func startTelemetry() {
@@ -706,6 +709,12 @@ final class ClientSession {
                 self.fps = self.decoder.drainRenderedFrameCount()
                 self.pingNonce &+= 1
                 self.control?.send(.ping(nonce: self.pingNonce, sentAtUs: Self.nowUs))
+                if self.activeRoute == .iroh, case let .address(host, _) = self.activeTarget,
+                   let endpointID = IrohTunnel.endpointID(fromHost: host) {
+                    let path = await IrohTunnel.shared.path(to: endpointID)
+                    guard !Task.isCancelled else { return }
+                    self.irohPath = path.map { $0.relayed ? "Relay" : "Direct" }
+                }
             }
         }
     }

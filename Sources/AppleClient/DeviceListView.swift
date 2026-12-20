@@ -54,6 +54,8 @@ final class MacDirectory {
     /// Last LAN IPv4 each Mac that trusts this device answered from. Keeps a LAN-only Mac's card (and its Wake)
     /// once it sleeps and drops off Bonjour; never filled for Macs merely seen on a network.
     private var lanHostByHostID: [String: String]
+    /// Macs on this Apple ID, from iCloud Keychain: reachable over iroh from any network.
+    private var irohMacs: [DeviceIdentity.IrohMac] = []
 
     @ObservationIgnored private let browser = BonjourHostBrowser()
     @ObservationIgnored private let pathWatcher = NetworkPathWatcher()
@@ -81,6 +83,7 @@ final class MacDirectory {
     func startBrowsing() {
         guard !isBrowsing else { return }
         isBrowsing = true
+        refreshIrohMacs()
         startBonjour()
         pathWatcher.start { [weak self] in
             Task { @MainActor in self?.handleNetworkPathChanged() }
@@ -129,9 +132,18 @@ final class MacDirectory {
             try? await Task.sleep(for: .milliseconds(600))
             guard let self, !Task.isCancelled else { return }
             self.restartBrowsing()
+            self.refreshIrohMacs()
             self.networkGeneration &+= 1
             await EmbeddedTailscale.shared.refreshNow()
         }
+    }
+
+    private func refreshIrohMacs() {
+        Task.detached {
+            let macs = DeviceIdentity.irohMacs()
+            await MainActor.run { if self.irohMacs != macs { self.irohMacs = macs } }
+        }
+        Task { try? await IrohTunnel.shared.start() }
     }
 
     func add(name: String, host: String) {
@@ -341,6 +353,18 @@ final class MacDirectory {
             )
         }
 
+        // 1c. Macs on this Apple ID, dialled by key over iroh from wherever either side is.
+        for mac in irohMacs {
+            merge(
+                hostID: mac.hostID,
+                name: mac.name,
+                candidate: MacRouteCandidate(
+                    route: .iroh,
+                    target: .address(host: IrohTunnel.host(for: mac.endpointID), port: NeoseiProtocol.defaultControlPort)
+                )
+            )
+        }
+
         // 2. Built-in Tailscale: include any online peer that has been cryptographically verified to speak
         // Neosei (by `hostID` from `.authChallenge`, never by brittle hostname heuristics).
         let tailscale = EmbeddedTailscale.shared
@@ -374,7 +398,9 @@ final class MacDirectory {
         for item in saved {
             let knownID = hostIDByAddress[item.host.lowercased()]
             let route: ConnectionRoute
-            if EmbeddedTailscale.isTailscaleAddress(item.host) {
+            if IrohTunnel.endpointID(fromHost: item.host) != nil {
+                route = .iroh
+            } else if EmbeddedTailscale.isTailscaleAddress(item.host) {
                 route = .tailscale
             } else if EmbeddedTailscale.isPrivateLANAddress(item.host) {
                 route = .lan
@@ -430,8 +456,9 @@ final class MacDirectory {
         switch route {
         case .usb: 0
         case .lan: 1
-        case .tailscale: 2
-        case .direct: 3
+        case .iroh: 2
+        case .tailscale: 3
+        case .direct: 4
         }
     }
 
@@ -589,7 +616,7 @@ struct DeviceListView: View {
             // The same dark stage as the stream, so opening a Mac never flashes white.
             .preferredColorScheme(.dark)
             .sheet(isPresented: $showTailscale) {
-                TailscaleSheet(onlineMacCount: directory.onlineTailnetMacCount)
+                NetworkSheet(onlineMacCount: directory.onlineTailnetMacCount)
             }
             .sheet(item: $unlockSetup) { setup in
                 BiometricPasswordSheet(hostID: setup.hostID, hostName: setup.hostName) {
@@ -797,12 +824,12 @@ struct DeviceListView: View {
                 Button { showTailscale = true } label: {
                     TailscaleMark(size: 18)
                 }
-                    .accessibilityLabel("Tailscale")
+                    .accessibilityLabel("Network")
                     .buttonStyle(.plain)
                     .frame(width: 44, height: 44)
                     .overlay(alignment: .topTrailing) {
                         Circle()
-                            .fill(TailscaleSheet.statusColor(EmbeddedTailscale.shared.state))
+                            .fill(NetworkSheet.statusColor(EmbeddedTailscale.shared.state))
                             .frame(width: 7, height: 7)
                             .offset(x: -9, y: 9)
                     }
@@ -1081,6 +1108,10 @@ private struct PreviewCard: View {
                     .foregroundStyle(.green)
             case .tailscale:
                 TailscaleMark(size: 13)
+            case .iroh:
+                Image(systemName: "point.3.connected.trianglepath.dotted")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.blue)
             case .usb:
                 Image(systemName: "cable.connector")
                     .font(.caption2.weight(.semibold))
@@ -1134,11 +1165,17 @@ private struct PressScaleStyle: ButtonStyle {
     }
 }
 
-/// No Mac yet: the display the first one will light up, and the app to put on that Mac.
+/// No Mac yet: the display the first one will light up, and the few steps that get it there.
 private struct EmptyStage: View {
     let onAdd: () -> Void
 
     private static let macApp = URL(string: "https://github.com/JerryChaox/neosei/releases/latest/download/Neosei.dmg")!
+    #if os(macOS)
+    private static let iOSApp = URL(string: "https://apps.apple.com/app/id6846370761")!
+    @Environment(HostServer.self) private var host
+    @Environment(Permissions.self) private var permissions
+    @Environment(\.openWindow) private var openWindow
+    #endif
 
     var body: some View {
         VStack(spacing: 20) {
@@ -1171,18 +1208,137 @@ private struct EmptyStage: View {
             .buttonStyle(PressScaleStyle())
             .accessibilityLabel("Looking for Macs")
             .accessibilityHint("Add Mac")
+            #if os(macOS)
+            // Small enough that the steps under it fit a short window: on a Mac they are the point.
+            .frame(maxWidth: 300)
+            #endif
+            VStack(spacing: 8) {
+                steps
+            }
+            #if os(macOS)
+            .frame(maxWidth: 440)
+            #endif
+        }
+    }
+
+    #if os(iOS)
+    @ViewBuilder
+    private var steps: some View {
+        GuideStep(1, "Install Neosei on your Mac") {
             ShareLink(item: Self.macApp) {
-                Label("Neosei for Mac", systemImage: "square.and.arrow.up")
+                Label("Send", systemImage: "square.and.arrow.up")
                     .font(.subheadline.weight(.medium))
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 9)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
                     .contentShape(.capsule)
             }
             .buttonStyle(.plain)
             .glassEffect(.regular.interactive(), in: .capsule)
         }
+        GuideStep(2, "Open it and allow Screen and Control") { EmptyView() }
+        GuideStep(3, "Your Mac appears here") {
+            InfoButton("About finding your Mac", "Signed in to the **same Apple ID**, your Mac appears here on any network. Otherwise, join the same Wi-Fi as the Mac, then enter the 6-digit code shown under Neosei in its menu bar.")
+        }
+    }
+    #else
+    @ViewBuilder
+    private var steps: some View {
+        GuideStep(1, "Allow Screen and Control") {
+            if permissions.allGranted && !permissions.needsRelaunch {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.green)
+            } else {
+                Button("Allow") {
+                    openWindow(id: OnboardingView.windowID)
+                    NSApplication.shared.activate()
+                }
+                .buttonStyle(.glass)
+            }
+        }
+        GuideStep(2, "Get Neosei on your iPhone or iPad") {
+            QRCode(url: Self.iOSApp)
+                .frame(width: 60, height: 60)
+                .help(Self.iOSApp.absoluteString)
+        }
+        GuideStep(3, "Open it there and this Mac appears") {
+            InfoButton("About connecting", "Signed in to the **same Apple ID**, this Mac appears on any network. Otherwise, join the same Wi-Fi as this Mac, then enter its code: **\(host.trust.pairingCode)**")
+        }
+        ShareLink(item: Self.macApp) {
+            Label("Neosei for another Mac", systemImage: "square.and.arrow.up")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
+        .padding(.top, 6)
+        .task {
+            while !Task.isCancelled {
+                permissions.refresh()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+    #endif
+}
+
+/// One line of the first-run guide: its number, what to do, and the control that does it.
+private struct GuideStep<Trailing: View>: View {
+    let number: Int
+    let title: LocalizedStringKey
+    @ViewBuilder let trailing: Trailing
+
+    init(_ number: Int, _ title: LocalizedStringKey, @ViewBuilder trailing: () -> Trailing) {
+        self.number = number
+        self.title = title
+        self.trailing = trailing()
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text("\(number)")
+                .font(.subheadline.weight(.semibold))
+                .monospacedDigit()
+                .frame(width: 26, height: 26)
+                .background(.white.opacity(0.1), in: .circle)
+            Text(title)
+                .font(.subheadline.weight(.medium))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            trailing
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(minHeight: 52)
+        .background(.white.opacity(0.06), in: .rect(cornerRadius: 16, style: .continuous))
     }
 }
+
+#if os(macOS)
+import CoreImage.CIFilterBuiltins
+
+/// A QR code a phone's camera opens, drawn crisp at any size.
+private struct QRCode: View {
+    let url: URL
+
+    var body: some View {
+        if let image = Self.image(for: url) {
+            Image(decorative: image, scale: 1)
+                .interpolation(.none)
+                .resizable()
+                .padding(5)
+                .background(.white, in: .rect(cornerRadius: 8, style: .continuous))
+        }
+    }
+
+    private static func image(for url: URL) -> CGImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(url.absoluteString.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        return CIContext().createCGImage(output, from: output.extent)
+    }
+}
+#endif
 
 private struct AmbientBackdrop: View {
     let image: PlatformImage?
@@ -1311,12 +1467,13 @@ private struct BiometricPasswordSheet: View {
 
 // MARK: - Tailscale
 
-private struct TailscaleSheet: View {
+private struct NetworkSheet: View {
     let onlineMacCount: Int
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var copied = false
+    @State private var relayURL = IrohTunnel.customRelayURL
 
     private var tailscale: EmbeddedTailscale { .shared }
 
@@ -1331,7 +1488,12 @@ private struct TailscaleSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Toggle("Tailscale", systemImage: "network", isOn: enabled)
+                Toggle(isOn: enabled) {
+                    HStack(spacing: 6) {
+                        Label("Tailscale", systemImage: "network")
+                        InfoButton("About Tailscale", "Neosei reaches your Macs from anywhere without it. Turn it on to also connect through your own [Tailscale](https://tailscale.com) network, signed in to Tailscale or to a [Headscale](https://headscale.net) server of your own.")
+                    }
+                }
                 switch tailscale.state {
                 case .stopped:
                     EmptyView()
@@ -1365,16 +1527,38 @@ private struct TailscaleSheet: View {
                         .lineLimit(2)
                     Button("Retry", systemImage: "arrow.clockwise") { restartTailscale() }
                 }
+                NavigationLink {
+                    ServerURLForm(title: "Server", url: tailscale.controlURL, apply: tailscale.setControlURL)
+                } label: {
+                    LabeledContent("Server", value: tailscale.controlURL?.host() ?? "Tailscale")
+                }
+                Section {
+                    NavigationLink {
+                        ServerURLForm(title: "Relay", url: relayURL) { url in
+                            relayURL = url
+                            IrohTunnel.shared.setRelay(url)
+                        }
+                    } label: {
+                        LabeledContent {
+                            Text(relayURL?.host() ?? "Neosei")
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text("Relay")
+                                InfoButton("About Relay", "Connections start through a relay and move to a direct path when they can. Everything is **encrypted end to end**, so the relay **can't read anything you send**. To use a relay of your own, set it on every device.")
+                            }
+                        }
+                    }
+                }
             }
             .formStyle(.grouped)
-            .navigationTitle("Tailscale")
+            .navigationTitle("Network")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
         #if os(macOS)
         .frame(minWidth: 340, minHeight: 260)
         #endif
@@ -1417,5 +1601,86 @@ private struct TailscaleSheet: View {
             try? await Task.sleep(for: .seconds(1.5))
             withAnimation { copied = false }
         }
+    }
+}
+
+/// One server address, such as a Headscale server or an iroh relay of the user's own. Empty goes back to ours.
+private struct ServerURLForm: View {
+    let title: LocalizedStringKey
+    let apply: (URL?) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var text: String
+    @FocusState private var focused: Bool
+
+    init(title: LocalizedStringKey, url: URL?, apply: @escaping (URL?) -> Void) {
+        self.title = title
+        self.apply = apply
+        _text = State(initialValue: url?.absoluteString ?? "")
+    }
+
+    var body: some View {
+        Form {
+            TextField(title, text: $text, prompt: Text(verbatim: "https://"))
+                .textContentType(.URL)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                #endif
+                .focused($focused)
+                .onSubmit(save)
+        }
+        .formStyle(.grouped)
+        .navigationTitle(title)
+        .onAppear { focused = true }
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Save", action: save).disabled(!isValid)
+            }
+        }
+    }
+
+    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var parsed: URL? {
+        guard let url = URL(string: trimmed), ["https", "http"].contains(url.scheme?.lowercased()),
+              url.host()?.isEmpty == false else { return nil }
+        return url
+    }
+
+    private var isValid: Bool { trimmed.isEmpty || parsed != nil }
+
+    private func save() {
+        guard isValid else { return }
+        apply(parsed)
+        dismiss()
+    }
+}
+
+/// A small ⓘ beside a setting that says, in a few lines, what it does for you.
+struct InfoButton: View {
+    let title: LocalizedStringKey
+    let text: LocalizedStringKey
+    @State private var shown = false
+
+    init(_ title: LocalizedStringKey, _ text: LocalizedStringKey) {
+        self.title = title
+        self.text = text
+    }
+
+    var body: some View {
+        Button(title, systemImage: "info.circle") { shown = true }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+            .popover(isPresented: $shown) {
+                Text(text)
+                    .font(.subheadline)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(width: 280, alignment: .leading)
+                    .padding()
+                    .presentationCompactAdaptation(.popover)
+            }
     }
 }

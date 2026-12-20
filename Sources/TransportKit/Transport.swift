@@ -49,8 +49,12 @@ private func streamParameters(peerToPeer: Bool) -> NWParameters {
 public enum ConnectionRoute: String, Codable, Sendable {
     case lan
     case tailscale
+    case iroh
     case usb
     case direct
+
+    /// Dialled only after a head start for the LAN when the Mac is also on it.
+    public var yieldsToLAN: Bool { self == .tailscale || self == .iroh }
 }
 
 public struct DiscoveredHost: Identifiable, Hashable, Sendable {
