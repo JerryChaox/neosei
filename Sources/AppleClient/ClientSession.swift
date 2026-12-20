@@ -655,7 +655,7 @@ final class ClientSession {
             },
             onFrame: { [decoder, audioPlayer] frame in
                 if frame.kind == .audio {
-                    audioPlayer.ingest(frame.payload, flags: frame.flags)
+                    audioPlayer.ingest(frame.payload, flags: frame.flags, timestampUs: frame.timestampUs)
                 } else {
                     decoder.ingest(frame)
                 }
