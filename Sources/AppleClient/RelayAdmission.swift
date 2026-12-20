@@ -16,16 +16,29 @@ actor RelayAdmission {
     private static let keyIDDefault = "relayAttestKeyID"
     /// The key is kept from the moment it exists, so a failed attestation is retried with it, not a new one.
     private static let attestedDefault = "relayAttestKeyAttested"
-    private static let admittedDefault = "relayAdmittedEndpoints"
 
     private let attest = DCAppAttestService.shared
     private let defaults = UserDefaults.standard
+    /// Admitted since launch. Kept only in memory, so each launch admits everything once more: the service may
+    /// have dropped an id since, and nothing else would tell us.
+    private var admitted: Set<String> = []
+    /// Admissions run one at a time: two at once would race their assertions' counters, or attest two keys.
+    private var latest: Task<Void, Never>?
 
     /// Admits whichever of `selfID` and `macIDs` aren't yet. A failure is logged and retried on the next call.
     func admit(selfID: String, macIDs: [String]) async {
+        let previous = latest
+        let task = Task {
+            await previous?.value
+            await run(selfID: selfID, macIDs: macIDs)
+        }
+        latest = task
+        await task.value
+    }
+
+    private func run(selfID: String, macIDs: [String]) async {
         guard attest.isSupported else { return }
-        var admitted = Set(defaults.stringArray(forKey: Self.admittedDefault) ?? [])
-        var missing = Set(macIDs + [selfID]).subtracting(admitted)
+        var missing = Set((macIDs + [selfID]).filter(Self.isEndpointID)).subtracting(admitted)
         guard !missing.isEmpty else { return }
         do {
             let keyID: String
@@ -45,14 +58,17 @@ actor RelayAdmission {
                 try await vouch(for: missing.sorted(), keyID: keyID)
                 admitted.formUnion(missing)
             }
-            admissionLog.info("relay admitted \(admitted.count, privacy: .public) endpoints")
+            admissionLog.info("relay admitted \(self.admitted.count, privacy: .public) endpoints")
         } catch {
             admissionLog.error("relay admission failed: \(error.localizedDescription, privacy: .public)")
-            // The service no longer knows the key, or the key itself is gone: start over with a fresh one.
-            if case AdmissionError.rejected = error { forgetKey(); admitted = [] }
-            if (error as? DCError)?.code == .invalidKey { forgetKey(); admitted = [] }
+            // Only a key the service has never heard of, or one the device lost, is worth replacing.
+            if case AdmissionError.unknownKey = error { forgetKey() }
+            if (error as? DCError)?.code == .invalidKey { forgetKey() }
         }
-        defaults.set(Array(admitted), forKey: Self.admittedDefault)
+    }
+
+    private static func isEndpointID(_ id: String) -> Bool {
+        id.count == 64 && id.allSatisfy { $0.isHexDigit && !$0.isUppercase }
     }
 
     private func forgetKey() {
@@ -100,9 +116,7 @@ actor RelayAdmission {
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, response) = try await URLSession.shared.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200 else {
-            throw (400..<500).contains(status) ? AdmissionError.rejected(status) : AdmissionError.unavailable(status)
-        }
+        guard status == 200 else { throw status == 404 ? AdmissionError.unknownKey : AdmissionError.failed(status) }
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
 
@@ -112,7 +126,8 @@ actor RelayAdmission {
 }
 
 private enum AdmissionError: Error {
-    case rejected(Int)
-    case unavailable(Int)
+    /// The service doesn't know the key it was asked to vouch with.
+    case unknownKey
+    case failed(Int)
     case malformed
 }
