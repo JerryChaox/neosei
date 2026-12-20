@@ -22,6 +22,11 @@ public final class IrohTunnel: @unchecked Sendable {
 
     private static let hostSuffix = ".iroh"
     private static let alpn = Data("neosei/tunnel/1".utf8)
+    /// Our relay, the only one every endpoint uses, so it is each Mac's home relay and a dial can name it
+    /// without first looking the Mac up through n0's DNS, which is slow or unreachable from mainland China.
+    /// n0's discovery stays on for a Mac's direct addresses.
+    static let relayURL = "https://relay-hk.neosei.app"
+    private static let relayQUICPort: UInt16 = 7842
 
     private let lock = NSLock()
     // Guarded by `lock`.
@@ -44,13 +49,20 @@ public final class IrohTunnel: @unchecked Sendable {
                 #else
                 let secretKey: Data? = nil
                 #endif
+                let relays = RelayMap.empty()
+                try relays.insert(config: RelayConfig(url: Self.relayURL, quicPort: Self.relayQUICPort))
                 let endpoint = try await Endpoint.bind(options: EndpointOptions(
                     preset: presetN0(),
                     secretKey: secretKey,
-                    alpns: [Self.alpn]
+                    alpns: [Self.alpn],
+                    relayMode: RelayMode.custom(map: relays)
                 ))
                 Task { await self.acceptLoop(endpoint) }
                 irohLog.info("iroh endpoint \(endpoint.id(), privacy: .public) bound")
+                Task {
+                    await endpoint.online()
+                    irohLog.info("iroh home relay \(endpoint.addr().relayUrl() ?? "none", privacy: .public)")
+                }
                 return endpoint
             }
             endpointTask = task
@@ -257,7 +269,7 @@ private actor Peers {
         let dial = Task {
             let id = try EndpointId.fromString(s: endpointID)
             let connection = try await endpoint.connect(
-                addr: EndpointAddr(id: id, relayUrl: nil, addresses: []),
+                addr: EndpointAddr(id: id, relayUrl: IrohTunnel.relayURL, addresses: []),
                 alpn: Data("neosei/tunnel/1".utf8)
             )
             try? connection.setReceiveWindow(count: Self.receiveWindow)
