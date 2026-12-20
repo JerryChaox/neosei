@@ -66,25 +66,30 @@ struct HostPopover: View {
 
             Divider()
 
-            Toggle("Tailscale", isOn: Binding(
-                get: { tailscale.isEnabled },
-                set: { $0 ? host.startEmbeddedTailscale() : tailscale.stop() }
-            ))
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-            tailscaleStatus
-
-            Toggle(isOn: Binding(
-                get: { host.trust.trustSameTailscaleAccount },
-                set: { host.trust.trustSameTailscaleAccount = $0 }
-            )) {
-                HStack(spacing: 4) {
-                    Text("Trust My Tailscale")
-                    InfoButton("About Trust My Tailscale", "Devices signed in to **the same Tailscale account** as this Mac connect without a code or your approval. Each still shows under Devices, and you get a notification the first time.")
+            HStack {
+                Toggle(isOn: Binding(
+                    get: { tailscale.isEnabled },
+                    set: { $0 ? host.startEmbeddedTailscale() : tailscale.stop() }
+                )) {
+                    HStack(spacing: 4) {
+                        Text("Tailscale")
+                        InfoButton("About Tailscale", "Neosei reaches this Mac from anywhere without it. Turn it on to also take connections through your [Tailscale](https://tailscale.com) network. With **Auto-Accept**, your devices on **the same Tailscale account** as this Mac connect without a code or your approval, here or through the Tailscale app. Each still shows under Devices.")
+                    }
                 }
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .fixedSize()
+                Spacer(minLength: 4)
+                Toggle("Auto-Accept", isOn: Binding(
+                    get: { host.trust.trustSameTailscaleAccount },
+                    set: { host.trust.trustSameTailscaleAccount = $0 }
+                ))
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .font(.callout)
+                    .fixedSize()
             }
-                .toggleStyle(.switch)
-                .controlSize(.mini)
+            tailscaleStatus
 
             Toggle("Keep Awake", isOn: Binding(
                 get: { host.power.keepAwakeEnabled },
@@ -93,7 +98,7 @@ struct HostPopover: View {
                 .toggleStyle(.switch)
                 .controlSize(.mini)
 
-            Toggle("Launch at Login", isOn: Binding(get: { launchAtLogin }, set: setLaunchAtLogin))
+            Toggle("Open at Login", isOn: Binding(get: { launchAtLogin }, set: setLaunchAtLogin))
                 .toggleStyle(.switch)
                 .controlSize(.mini)
 
@@ -173,16 +178,16 @@ struct HostPopover: View {
                 Button {
                     copy(ip, flag: $tailnetIPCopied)
                 } label: {
-                    Label(ip, systemImage: tailnetIPCopied ? "checkmark" : "doc.on.doc")
-                        .font(.caption.monospaced())
+                    Text(tailnetIPCopied ? "Copied" : [login, ip].filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.caption)
                         .foregroundStyle(.secondary)
-                        .contentTransition(.symbolEffect(.replace))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 .buttonStyle(.plain)
-                .help(login)
+                .help("Copy \(ip)")
                 Spacer()
-                Button("Sign Out", systemImage: "rectangle.portrait.and.arrow.right") { tailscale.logout() }
-                    .labelStyle(.iconOnly)
+                Button("Sign Out") { tailscale.logout() }
                     .buttonStyle(.borderless)
                     .controlSize(.small)
             }
