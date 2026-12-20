@@ -283,15 +283,36 @@ public final class SessionCipher: @unchecked Sendable {
 
 /// Persisted list of paired/trusted clients on the Mac Host.
 public struct TrustedClient: Codable, Identifiable, Hashable, Sendable {
+    /// How a client came to be trusted. Nil for clients paired before this was recorded.
+    public enum Grant: String, Codable, Sendable {
+        case appleID, pairingCode, tailscale, approvedOnMac
+    }
+
     public let id: String // clientID
     public let name: String
     public let publicKeyData: Data
     public let pairedAt: Date
+    public var grant: Grant?
+    public var platform: ClientPlatform?
+    public var lastConnectedAt: Date?
 
-    public init(id: String, name: String, publicKeyData: Data, pairedAt: Date = Date()) {
+    public init(id: String, name: String, publicKeyData: Data, pairedAt: Date = Date(), platform: ClientPlatform? = nil) {
         self.id = id
         self.name = name
         self.publicKeyData = publicKeyData
         self.pairedAt = pairedAt
+        self.platform = platform
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        publicKeyData = try container.decode(Data.self, forKey: .publicKeyData)
+        pairedAt = try container.decode(Date.self, forKey: .pairedAt)
+        // A value only a newer build knows reads as nil, rather than failing the whole list of paired devices.
+        grant = try? container.decodeIfPresent(Grant.self, forKey: .grant)
+        platform = try? container.decodeIfPresent(ClientPlatform.self, forKey: .platform)
+        lastConnectedAt = try container.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
     }
 }

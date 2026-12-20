@@ -15,6 +15,9 @@ let hostLog = Logger(subsystem: "com.jerrychaox.neosei.host", category: "host")
 final class HostServer {
     private(set) var isHosting = false
     private(set) var connectedClientName: String?
+    /// The client streaming now, and since when.
+    private(set) var connectedClientID: String?
+    private(set) var connectedSince: Date?
     private(set) var isStreaming = false
     private(set) var currentFPS = 0
     private(set) var currentMbps = 0.0
@@ -34,6 +37,7 @@ final class HostServer {
     /// Connections not yet authenticated, or authenticated but not yet asking to stream (`hello`) or for a preview.
     @ObservationIgnored private var pendingConnections: [ObjectIdentifier: PendingConnection] = [:]
     @ObservationIgnored private lazy var approvalHUD = TrustApprovalHUD()
+    @ObservationIgnored private let deviceNotifier = DeviceNotifier()
     @ObservationIgnored private var display: NSVirtualDisplayHandle?
     @ObservationIgnored private var displayMirror: DisplayMirror?
     @ObservationIgnored private var pipeline: StreamPipeline?
@@ -50,6 +54,7 @@ final class HostServer {
     @ObservationIgnored private var captureRestarts: [ContinuousClock.Instant] = []
 
     init() {
+        deviceNotifier.onRemove = { [weak self] clientID in self?.revoke(clientID: clientID) }
         if EmbeddedTailscale.shared.isEnabled { startEmbeddedTailscale() }
         refreshMicrophone()
         power.onStateChanged = { [weak self] in
@@ -296,13 +301,18 @@ final class HostServer {
 
     // MARK: - Session
 
+    /// Ends the current session from this Mac. The device stays trusted and may connect again.
+    func disconnect() {
+        endSession(reason: "Disconnected on the Mac")
+    }
+
     func revoke(clientID: String) {
         trust.revoke(clientID: clientID)
         for (id, pending) in pendingConnections where pending.clientID == clientID {
             pendingConnections[id] = nil
             pending.session.close()
         }
-        if activeClientID == clientID { endSession() }
+        if activeClientID == clientID { endSession(reason: "Removed on the Mac") }
     }
 
     private static let authTimeout = Duration.seconds(120)
@@ -354,6 +364,11 @@ final class HostServer {
                 return
             }
             connectedClientName = clientName
+            if connectedClientID != activeClientID || connectedSince == nil {
+                connectedClientID = activeClientID
+                connectedSince = Date()
+            }
+            if let activeClientID { trust.recordConnection(clientID: activeClientID) }
             clipboard.start { [weak self] text in self?.session?.send(.clipboard(text: text)) }
             reconfigure { await $0.beginStreaming(spec: spec.sanitized, for: source) }
         case let .displayResize(spec):
@@ -431,12 +446,13 @@ final class HostServer {
         let id = ObjectIdentifier(source)
         guard let pending = pendingConnections[id] else { return }
         guard pending.authenticated else {
-            guard case let .authResponse(clientID, clientName, publicKey, clientEphemeral, signature, proof, code, requestApproval) = message else {
+            guard case let .authResponse(clientID, clientName, publicKey, clientEphemeral, signature, proof, code, requestApproval, platform) = message else {
                 pendingConnections[id] = nil
                 hostLog.warning("Closing unauthenticated connection on unexpected message")
                 source.close()
                 return
             }
+            pending.platform = platform.flatMap(ClientPlatform.init(rawValue:))
             authenticate(pending, clientID: clientID, clientName: clientName, publicKey: publicKey,
                          clientEphemeral: clientEphemeral, signature: signature, proof: proof, code: code,
                          requestApproval: requestApproval == true)
@@ -495,12 +511,13 @@ final class HostServer {
             return
         }
 
-        let client = TrustedClient(id: clientID, name: clientName, publicKeyData: publicKey)
+        let client = TrustedClient(id: clientID, name: clientName, publicKeyData: publicKey, platform: pending.platform)
         if trust.isTrusted(clientID: clientID, publicKey: publicKey) {
             hostLog.info("Trusted client \(clientName, privacy: .public) authenticated")
             completeAuthentication(pending, clientID: clientID, sharedSecret: sharedSecret)
-        } else if let proof, DeviceIdentity.verifyAutoTrustProof(proof, token: trust.autoTrustToken, nonce: pending.nonce) {
-            trust.trust(client)
+        } else if !trust.wasRemoved(clientID: clientID), let proof, DeviceIdentity.verifyAutoTrustProof(proof, token: trust.autoTrustToken, nonce: pending.nonce) {
+            trust.trust(client, via: .appleID)
+            deviceNotifier.announce(client)
             hostLog.info("Auto-trusted iCloud client \(clientName, privacy: .public)")
             completeAuthentication(pending, clientID: clientID, sharedSecret: sharedSecret)
         } else if let code = code?.filter(\.isNumber), !code.isEmpty {
@@ -509,17 +526,19 @@ final class HostServer {
                 source.send(.authResult(accepted: false, reason: "invalid_code"))
                 return
             }
-            trust.trust(client)
+            trust.trust(client, via: .pairingCode)
+            deviceNotifier.announce(client)
             hostLog.info("Paired client \(clientName, privacy: .public) with code")
             completeAuthentication(pending, clientID: clientID, sharedSecret: sharedSecret)
-        } else if trust.trustSameTailscaleAccount, let remoteHost = source.remoteHostString {
+        } else if trust.trustSameTailscaleAccount, !trust.wasRemoved(clientID: clientID), let remoteHost = source.remoteHostString {
             let endpoint = source.remoteEndpointString
             let connID = ObjectIdentifier(source)
             Task { [weak self] in
                 let sameAccount = await Self.isSameTailscaleAccount(remoteHost: remoteHost, endpoint: endpoint)
                 guard let self, self.pendingConnections[connID] === pending, !pending.authenticated else { return }
-                if sameAccount {
-                    self.trust.trust(client)
+                if sameAccount, !self.trust.wasRemoved(clientID: clientID) {
+                    self.trust.trust(client, via: .tailscale)
+                    self.deviceNotifier.announce(client)
                     hostLog.info("Auto-trusted same-account Tailscale client \(clientName, privacy: .public) (\(endpoint ?? remoteHost, privacy: .public))")
                     self.completeAuthentication(pending, clientID: clientID, sharedSecret: sharedSecret)
                 } else if requestApproval {
@@ -545,7 +564,7 @@ final class HostServer {
             clientName: client.name,
             onTrust: { [weak self] in
                 guard let self, self.pendingConnections[connID] === pending, !pending.authenticated else { return }
-                self.trust.trust(client)
+                self.trust.trust(client, via: .approvedOnMac)
                 hostLog.info("User approved client \(client.name, privacy: .public) via HUD")
                 self.completeAuthentication(pending, clientID: client.id, sharedSecret: sharedSecret)
             },
@@ -575,6 +594,7 @@ final class HostServer {
         source.enableEncryption(tx: controlCipher, rx: nil)
         pending.authenticated = true
         pending.clientID = clientID
+        trust.notePlatform(pending.platform, of: clientID)
         pending.mediaCipher = mediaCipher
     }
 
@@ -613,6 +633,8 @@ final class HostServer {
         session = nil
         activeClientID = nil
         connectedClientName = nil
+        connectedClientID = nil
+        connectedSince = nil
         if let reason {
             oldSession?.close(afterSending: .bye(reason: reason))
         } else {
@@ -880,6 +902,7 @@ private final class PendingConnection {
     let hostEphemeral = Curve25519.KeyAgreement.PrivateKey()
     var authenticated = false
     var clientID: String?
+    var platform: ClientPlatform?
     var mediaCipher: SessionCipher?
 
     init(session: ControlSession) {

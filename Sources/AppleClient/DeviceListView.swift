@@ -1165,11 +1165,17 @@ private struct PressScaleStyle: ButtonStyle {
     }
 }
 
-/// No Mac yet: the display the first one will light up, and the app to put on that Mac.
+/// No Mac yet: the display the first one will light up, and the few steps that get it there.
 private struct EmptyStage: View {
     let onAdd: () -> Void
 
     private static let macApp = URL(string: "https://github.com/JerryChaox/neosei/releases/latest/download/Neosei.dmg")!
+    #if os(macOS)
+    private static let iOSApp = URL(string: "https://apps.apple.com/app/id6846370761")!
+    @Environment(HostServer.self) private var host
+    @Environment(Permissions.self) private var permissions
+    @Environment(\.openWindow) private var openWindow
+    #endif
 
     var body: some View {
         VStack(spacing: 20) {
@@ -1202,18 +1208,137 @@ private struct EmptyStage: View {
             .buttonStyle(PressScaleStyle())
             .accessibilityLabel("Looking for Macs")
             .accessibilityHint("Add Mac")
+            #if os(macOS)
+            // Small enough that the steps under it fit a short window: on a Mac they are the point.
+            .frame(maxWidth: 300)
+            #endif
+            VStack(spacing: 8) {
+                steps
+            }
+            #if os(macOS)
+            .frame(maxWidth: 440)
+            #endif
+        }
+    }
+
+    #if os(iOS)
+    @ViewBuilder
+    private var steps: some View {
+        GuideStep(1, "Install Neosei on your Mac") {
             ShareLink(item: Self.macApp) {
-                Label("Neosei for Mac", systemImage: "square.and.arrow.up")
+                Label("Send", systemImage: "square.and.arrow.up")
                     .font(.subheadline.weight(.medium))
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 9)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
                     .contentShape(.capsule)
             }
             .buttonStyle(.plain)
             .glassEffect(.regular.interactive(), in: .capsule)
         }
+        GuideStep(2, "Open it and allow Screen and Control") { EmptyView() }
+        GuideStep(3, "Your Mac appears here") {
+            InfoButton("About finding your Mac", "Signed in to the **same Apple ID**, your Mac appears here on any network. Otherwise, join the same Wi-Fi as the Mac, then enter the 6-digit code shown under Neosei in its menu bar.")
+        }
+    }
+    #else
+    @ViewBuilder
+    private var steps: some View {
+        GuideStep(1, "Allow Screen and Control") {
+            if permissions.allGranted && !permissions.needsRelaunch {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.green)
+            } else {
+                Button("Allow") {
+                    openWindow(id: OnboardingView.windowID)
+                    NSApplication.shared.activate()
+                }
+                .buttonStyle(.glass)
+            }
+        }
+        GuideStep(2, "Get Neosei on your iPhone or iPad") {
+            QRCode(url: Self.iOSApp)
+                .frame(width: 60, height: 60)
+                .help(Self.iOSApp.absoluteString)
+        }
+        GuideStep(3, "Open it there and this Mac appears") {
+            InfoButton("About connecting", "Signed in to the **same Apple ID**, this Mac appears on any network. Otherwise, join the same Wi-Fi as this Mac, then enter its code: **\(host.trust.pairingCode)**")
+        }
+        ShareLink(item: Self.macApp) {
+            Label("Neosei for another Mac", systemImage: "square.and.arrow.up")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
+        .padding(.top, 6)
+        .task {
+            while !Task.isCancelled {
+                permissions.refresh()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+    #endif
+}
+
+/// One line of the first-run guide: its number, what to do, and the control that does it.
+private struct GuideStep<Trailing: View>: View {
+    let number: Int
+    let title: LocalizedStringKey
+    @ViewBuilder let trailing: Trailing
+
+    init(_ number: Int, _ title: LocalizedStringKey, @ViewBuilder trailing: () -> Trailing) {
+        self.number = number
+        self.title = title
+        self.trailing = trailing()
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text("\(number)")
+                .font(.subheadline.weight(.semibold))
+                .monospacedDigit()
+                .frame(width: 26, height: 26)
+                .background(.white.opacity(0.1), in: .circle)
+            Text(title)
+                .font(.subheadline.weight(.medium))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            trailing
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(minHeight: 52)
+        .background(.white.opacity(0.06), in: .rect(cornerRadius: 16, style: .continuous))
     }
 }
+
+#if os(macOS)
+import CoreImage.CIFilterBuiltins
+
+/// A QR code a phone's camera opens, drawn crisp at any size.
+private struct QRCode: View {
+    let url: URL
+
+    var body: some View {
+        if let image = Self.image(for: url) {
+            Image(decorative: image, scale: 1)
+                .interpolation(.none)
+                .resizable()
+                .padding(5)
+                .background(.white, in: .rect(cornerRadius: 8, style: .continuous))
+        }
+    }
+
+    private static func image(for url: URL) -> CGImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(url.absoluteString.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        return CIContext().createCGImage(output, from: output.extent)
+    }
+}
+#endif
 
 private struct AmbientBackdrop: View {
     let image: PlatformImage?
@@ -1534,7 +1659,7 @@ private struct ServerURLForm: View {
 }
 
 /// A small ⓘ beside a setting that says, in a few lines, what it does for you.
-private struct InfoButton: View {
+struct InfoButton: View {
     let title: LocalizedStringKey
     let text: LocalizedStringKey
     @State private var shown = false

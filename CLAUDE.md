@@ -74,6 +74,7 @@ Every view in `MacHost` and `AppleClient` MUST follow these rules:
    - Use SF Symbols exclusively for icons; follow system dynamic type, spacing, and automatic Light/Dark Mode.
 2. **Zero AI Slop / Zero Filler Copy**:
    - **NEVER** add welcome screens, marketing taglines, explanatory paragraphs, "How it works" cards, security reassurance banners ("End-to-end encrypted for your privacy!"), decorative gradients, or multi-line settings footers.
+   - **Exception — guidance the user asks for**: a few short lines behind an ⓘ popover, and one-line steps of a first-run guide (shown only while there is nothing to show, e.g. no Macs yet), are allowed. Keep each to what the user gets or must do; key security words may be bold, names of outside services may link to their sites.
    - **One icon + 1–3 words max** wherever an icon + label already communicates intent.
 3. **Stream Canvas (`AppleClient`)**:
    - Remote Mac desktop fills **100% edge-to-edge** (`.ignoresSafeArea()`), zero letterbox bars, save for the iOS control bar's strip.
