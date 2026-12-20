@@ -1366,7 +1366,7 @@ private struct NetworkSheet: View {
                 Toggle(isOn: enabled) {
                     HStack(spacing: 6) {
                         Label("Tailscale", systemImage: "network")
-                        InfoButton("Reach your Macs from anywhere through your own Tailscale network. It needs a free Tailscale account, signed in on each device. Neosei connects without it too: turn it on if you already use Tailscale.")
+                        InfoButton("About Tailscale", "Neosei reaches your Macs from anywhere without it. Turn it on to also connect through your own Tailscale network, signed in to Tailscale or to a Headscale server of your own.")
                     }
                 }
                 switch tailscale.state {
@@ -1419,7 +1419,7 @@ private struct NetworkSheet: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Text("Relay")
-                                InfoButton("When your devices can't connect directly, the connection passes through a relay. It's encrypted end to end, so the relay never sees your screen. To keep it on your own server, set your relay on every device.")
+                                InfoButton("About Relay", "Connections start through a relay and move to a direct path when they can. Everything is encrypted end to end, so the relay can't read anything you send. To use a relay of your own, set it on every device.")
                             }
                         }
                     }
@@ -1535,13 +1535,17 @@ private struct ServerURLForm: View {
 
 /// A small ⓘ beside a setting that says, in a few lines, what it does for you.
 private struct InfoButton: View {
+    let title: LocalizedStringKey
     let text: LocalizedStringKey
     @State private var shown = false
 
-    init(_ text: LocalizedStringKey) { self.text = text }
+    init(_ title: LocalizedStringKey, _ text: LocalizedStringKey) {
+        self.title = title
+        self.text = text
+    }
 
     var body: some View {
-        Button("About", systemImage: "info.circle") { shown = true }
+        Button(title, systemImage: "info.circle") { shown = true }
             .labelStyle(.iconOnly)
             .buttonStyle(.borderless)
             .foregroundStyle(.secondary)
