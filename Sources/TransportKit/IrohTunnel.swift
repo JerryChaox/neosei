@@ -128,16 +128,26 @@ public final class IrohTunnel: @unchecked Sendable {
         // A connection to a Mac that has since restarted still looks open until it times out; only the missing
         // answer gives it away, so drop it and dial once more.
         for attempt in 0..<2 {
+            var connection: Connection?
             do {
-                let connection = try await peers.connection(to: endpointID, via: endpoint())
-                let stream = try await connection.openBi()
-                try await stream.send().writeAll(buf: Data([UInt8(port >> 8), UInt8(port & 0xFF)]))
-                guard try await Self.answer(on: stream) == Self.reached else { break }
+                let dialled = try await peers.connection(to: endpointID, via: endpoint())
+                connection = dialled
+                let (stream, answer) = try await Self.within(seconds: 3, abandon: { await Self.abandon($0.0) }) {
+                    let stream = try await dialled.openBi()
+                    do {
+                        try await stream.send().writeAll(buf: Data([UInt8(port >> 8), UInt8(port & 0xFF)]))
+                        return (stream, try await stream.recv().readExact(size: 1).first)
+                    } catch {
+                        await Self.abandon(stream)
+                        throw error
+                    }
+                }
+                guard answer == Self.reached else { break }
                 await Splice.run(fd: client, stream: stream)
                 return
             } catch {
                 irohLog.error("iroh dial \(endpointID.prefix(10), privacy: .public):\(port) failed: \(error.localizedDescription, privacy: .public)")
-                if attempt == 0 { await peers.drop(endpointID) }
+                if attempt == 0, let connection { await peers.drop(connection, of: endpointID) }
             }
         }
         close(client)
@@ -154,19 +164,34 @@ public final class IrohTunnel: @unchecked Sendable {
     /// The Mac's one-byte answer to a stream's port.
     private static let reached: UInt8 = 1
     private static let refused: UInt8 = 0
-    /// Anyone who knows this Mac's id can open streams before any authentication, so how many it holds is capped.
+    /// Anyone who knows this Mac's id can open streams before any authentication, so how many it holds is capped:
+    /// one who fills them shuts others out until authentication times out, but can't stall the Mac.
     private static let maxStreams = 32
 
-    private static func answer(on stream: BiStream) async throws -> UInt8 {
+    private static func abandon(_ stream: BiStream) async {
+        try? await stream.send().reset(errorCode: 1)
+        try? await stream.recv().stop(errorCode: 1)
+    }
+
+    /// Gives up on `operation` after `seconds`, leaving it to finish on its own (an iroh call can't be cancelled);
+    /// what it returns that late goes to `abandon`.
+    private static func within<T: Sendable>(
+        seconds: Double,
+        abandon: @escaping @Sendable (T) async -> Void,
+        _ operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             let once = Once(continuation)
             Task {
-                do { once.resume(.success(try await stream.recv().readExact(size: 1).first ?? refused)) } catch {
+                do {
+                    let value = try await operation()
+                    if !once.resume(.success(value)) { await abandon(value) }
+                } catch {
                     once.resume(.failure(error))
                 }
             }
             Task {
-                try? await Task.sleep(for: .seconds(3))
+                try? await Task.sleep(for: .seconds(seconds))
                 once.resume(.failure(CancellationError()))
             }
         }
@@ -250,8 +275,10 @@ private actor Peers {
         return connection
     }
 
-    func drop(_ endpointID: String) {
-        try? connections.removeValue(forKey: endpointID)?.close(errorCode: 0, reason: Data())
+    /// Closes `connection`, unless another caller has already put a newer one in its place.
+    func drop(_ connection: Connection, of endpointID: String) {
+        try? connection.close(errorCode: 0, reason: Data())
+        if connections[endpointID]?.stableId() == connection.stableId() { connections[endpointID] = nil }
     }
 }
 
@@ -262,11 +289,15 @@ private final class Once<T: Sendable>: @unchecked Sendable {
 
     init(_ continuation: CheckedContinuation<T, Error>) { self.continuation = continuation }
 
-    func resume(_ result: Result<T, Error>) {
-        lock.withLock {
+    /// False when another task got there first.
+    @discardableResult
+    func resume(_ result: Result<T, Error>) -> Bool {
+        guard let continuation = lock.withLock({
             defer { continuation = nil }
             return continuation
-        }?.resume(with: result)
+        }) else { return false }
+        continuation.resume(with: result)
+        return true
     }
 }
 
