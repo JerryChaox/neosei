@@ -275,9 +275,9 @@ private actor Peers {
         return connection
     }
 
-    /// Closes `connection`, unless another caller has already put a newer one in its place.
+    /// Stops handing out `connection` for new streams, unless a newer one has already replaced it. It isn't
+    /// closed: streams still running on it carry on, and a dead one ends at its idle timeout.
     func drop(_ connection: Connection, of endpointID: String) {
-        try? connection.close(errorCode: 0, reason: Data())
         if connections[endpointID]?.stableId() == connection.stableId() { connections[endpointID] = nil }
     }
 }
