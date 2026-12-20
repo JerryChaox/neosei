@@ -73,23 +73,21 @@ struct HostPopover: View {
                 )) {
                     HStack(spacing: 4) {
                         Text("Tailscale")
-                        InfoButton("About Tailscale", "Neosei reaches this Mac from anywhere without it. Turn it on to also take connections through your [Tailscale](https://tailscale.com) network. With **Auto-Accept**, your devices on **the same Tailscale account** connect without a code or your approval; each still shows under Devices.")
+                        InfoButton("About Tailscale", "Neosei reaches this Mac from anywhere without it. Turn it on to also take connections through your [Tailscale](https://tailscale.com) network. With **Auto-Accept**, your devices on **the same Tailscale account** as this Mac connect without a code or your approval, here or through the Tailscale app. Each still shows under Devices.")
                     }
                 }
                     .toggleStyle(.switch)
                     .controlSize(.mini)
                     .fixedSize()
                 Spacer(minLength: 4)
-                if tailscale.isEnabled {
-                    Toggle("Auto-Accept", isOn: Binding(
-                        get: { host.trust.trustSameTailscaleAccount },
-                        set: { host.trust.trustSameTailscaleAccount = $0 }
-                    ))
-                        .toggleStyle(.checkbox)
-                        .controlSize(.small)
-                        .font(.callout)
-                        .fixedSize()
-                }
+                Toggle("Auto-Accept", isOn: Binding(
+                    get: { host.trust.trustSameTailscaleAccount },
+                    set: { host.trust.trustSameTailscaleAccount = $0 }
+                ))
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .font(.callout)
+                    .fixedSize()
             }
             tailscaleStatus
 
@@ -180,7 +178,7 @@ struct HostPopover: View {
                 Button {
                     copy(ip, flag: $tailnetIPCopied)
                 } label: {
-                    Text(tailnetIPCopied ? "Copied" : "\(login) · \(ip)")
+                    Text(tailnetIPCopied ? "Copied" : [login, ip].filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
