@@ -28,6 +28,7 @@ public final class IrohTunnel: @unchecked Sendable {
     private var endpointTask: Task<Endpoint, Error>?
     private var servedPorts: Set<UInt16> = []
     private var proxies: [UInt16: DispatchSourceRead] = [:]
+    private var streams = 0
 
     private let peers = Peers()
 
@@ -61,6 +62,18 @@ public final class IrohTunnel: @unchecked Sendable {
             lock.withLock { if endpointTask == task { endpointTask = nil } }
             throw error
         }
+    }
+
+    /// Tells connected peers this end is gone, so they redial at once rather than after the idle timeout (~30 s).
+    /// Waits up to a second, for the app quitting.
+    public func closeBlocking() {
+        guard let task = lock.withLock({ endpointTask }) else { return }
+        let done = DispatchSemaphore(value: 0)
+        Task.detached {
+            try? await task.value.close()
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + 1)
     }
 
     /// Ports on this Mac that peers may reach; none until hosting starts.
@@ -106,22 +119,28 @@ public final class IrohTunnel: @unchecked Sendable {
 
     /// How the connection to a Mac runs right now: `direct` or `relay`, with its round trip.
     public func path(to endpointID: String) async -> (relayed: Bool, rttMs: UInt64)? {
-        guard let connection = await peers.existing(endpointID),
+        guard let connection = await peers.established(endpointID),
               let selected = connection.paths().first(where: \.isSelected) else { return nil }
         return (selected.isRelay, selected.rttMs)
     }
 
     private func forward(_ client: Int32, to endpointID: String, port: UInt16) async {
-        do {
-            let endpoint = try await endpoint()
-            let connection = try await peers.connection(to: endpointID, via: endpoint)
-            let stream = try await connection.openBi()
-            try await stream.send().writeAll(buf: Data([UInt8(port >> 8), UInt8(port & 0xFF)]))
-            await Splice.run(fd: client, stream: stream)
-        } catch {
-            irohLog.error("iroh dial \(endpointID.prefix(10), privacy: .public):\(port) failed: \(error.localizedDescription, privacy: .public)")
-            close(client)
+        // A connection to a Mac that has since restarted still looks open until it times out; only the missing
+        // answer gives it away, so drop it and dial once more.
+        for attempt in 0..<2 {
+            do {
+                let connection = try await peers.connection(to: endpointID, via: endpoint())
+                let stream = try await connection.openBi()
+                try await stream.send().writeAll(buf: Data([UInt8(port >> 8), UInt8(port & 0xFF)]))
+                guard try await Self.answer(on: stream) == Self.reached else { break }
+                await Splice.run(fd: client, stream: stream)
+                return
+            } catch {
+                irohLog.error("iroh dial \(endpointID.prefix(10), privacy: .public):\(port) failed: \(error.localizedDescription, privacy: .public)")
+                if attempt == 0 { await peers.drop(endpointID) }
+            }
         }
+        close(client)
     }
 
     private func endpoint() async throws -> Endpoint {
@@ -132,11 +151,33 @@ public final class IrohTunnel: @unchecked Sendable {
 
     // MARK: Serving
 
+    /// The Mac's one-byte answer to a stream's port.
+    private static let reached: UInt8 = 1
+    private static let refused: UInt8 = 0
+    /// Anyone who knows this Mac's id can open streams before any authentication, so how many it holds is capped.
+    private static let maxStreams = 32
+
+    private static func answer(on stream: BiStream) async throws -> UInt8 {
+        try await withCheckedThrowingContinuation { continuation in
+            let once = Once(continuation)
+            Task {
+                do { once.resume(.success(try await stream.recv().readExact(size: 1).first ?? refused)) } catch {
+                    once.resume(.failure(error))
+                }
+            }
+            Task {
+                try? await Task.sleep(for: .seconds(3))
+                once.resume(.failure(CancellationError()))
+            }
+        }
+    }
+
     private func acceptLoop(_ endpoint: Endpoint) async {
         while let incoming = await endpoint.acceptNext() {
             Task {
                 do {
                     let connection = try await incoming.accept().connect()
+                    try connection.setMaxConcurrentBiStreams(count: 8)
                     irohLog.info("iroh peer \(connection.remoteId().fmtShort(), privacy: .public) connected")
                     while true {
                         let stream = try await connection.acceptBi()
@@ -152,8 +193,24 @@ public final class IrohTunnel: @unchecked Sendable {
     private func serve(_ stream: BiStream) async {
         guard let header = try? await stream.recv().readExact(size: 2), header.count == 2 else { return }
         let port = UInt16(header[header.startIndex]) << 8 | UInt16(header[header.startIndex + 1])
-        guard lock.withLock({ servedPorts.contains(port) }), let fd = Socket.connectLoopback(port: port) else {
-            try? await stream.send().reset(errorCode: 1)
+        let admitted = lock.withLock {
+            guard servedPorts.contains(port), streams < Self.maxStreams else { return false }
+            streams += 1
+            return true
+        }
+        guard admitted else {
+            try? await stream.send().writeAll(buf: Data([Self.refused]))
+            try? await stream.send().finish()
+            return
+        }
+        defer { lock.withLock { streams -= 1 } }
+        guard let fd = Socket.connectLoopback(port: port) else {
+            try? await stream.send().writeAll(buf: Data([Self.refused]))
+            try? await stream.send().finish()
+            return
+        }
+        guard (try? await stream.send().writeAll(buf: Data([Self.reached]))) != nil else {
+            close(fd)
             return
         }
         await Splice.run(fd: fd, stream: stream)
@@ -162,29 +219,54 @@ public final class IrohTunnel: @unchecked Sendable {
 
 /// One QUIC connection per Mac, shared by every stream to it and redialled once it has closed.
 private actor Peers {
-    private var connections: [String: Task<Connection, Error>] = [:]
+    private var dials: [String: Task<Connection, Error>] = [:]
+    private var connections: [String: Connection] = [:]
+
+    /// A small receive window keeps a slow path from queueing seconds of video in flight: the Mac's media socket
+    /// backs up instead, and it sheds frames as it does on a slow LAN.
+    private static let receiveWindow: UInt64 = 512 * 1024
 
     func connection(to endpointID: String, via endpoint: Endpoint) async throws -> Connection {
-        if let task = connections[endpointID],
-           let connection = try? await task.value, connection.closeReason() == nil {
+        if let connection = established(endpointID) { return connection }
+        if let dial = dials[endpointID] { return try await dial.value }
+        let dial = Task {
+            let id = try EndpointId.fromString(s: endpointID)
+            let connection = try await endpoint.connect(
+                addr: EndpointAddr(id: id, relayUrl: nil, addresses: []),
+                alpn: Data("neosei/tunnel/1".utf8)
+            )
+            try? connection.setReceiveWindow(count: Self.receiveWindow)
             return connection
         }
-        let task = Task {
-            let id = try EndpointId.fromString(s: endpointID)
-            return try await endpoint.connect(addr: EndpointAddr(id: id, relayUrl: nil, addresses: []), alpn: Data("neosei/tunnel/1".utf8))
-        }
-        connections[endpointID] = task
-        do {
-            return try await task.value
-        } catch {
-            if connections[endpointID] == task { connections[endpointID] = nil }
-            throw error
-        }
+        dials[endpointID] = dial
+        defer { if dials[endpointID] == dial { dials[endpointID] = nil } }
+        let connection = try await dial.value
+        connections[endpointID] = connection
+        return connection
     }
 
-    func existing(_ endpointID: String) async -> Connection? {
-        guard let connection = try? await connections[endpointID]?.value, connection.closeReason() == nil else { return nil }
+    func established(_ endpointID: String) -> Connection? {
+        guard let connection = connections[endpointID], connection.closeReason() == nil else { return nil }
         return connection
+    }
+
+    func drop(_ endpointID: String) {
+        try? connections.removeValue(forKey: endpointID)?.close(errorCode: 0, reason: Data())
+    }
+}
+
+/// Resumes a continuation once, whichever of several tasks gets there first.
+private final class Once<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Error>?
+
+    init(_ continuation: CheckedContinuation<T, Error>) { self.continuation = continuation }
+
+    func resume(_ result: Result<T, Error>) {
+        lock.withLock {
+            defer { continuation = nil }
+            return continuation
+        }?.resume(with: result)
     }
 }
 
@@ -195,7 +277,12 @@ private enum Splice {
         let recv = stream.recv()
         await withTaskGroup(of: Void.self) { group in
             group.addTask {
-                while let data = await Socket.read(fd), !data.isEmpty {
+                while true {
+                    guard let data = await Socket.read(fd) else {
+                        try? await send.reset(errorCode: 1)
+                        return
+                    }
+                    if data.isEmpty { break }
                     do { try await send.writeAll(buf: data) } catch {
                         shutdown(fd, SHUT_RDWR)
                         return

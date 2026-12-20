@@ -434,10 +434,10 @@ final class ClientSession {
             )
         }
 
-        // Start LAN (or immediate single/Tailscale) candidates at t = 0; delay Tailscale 350ms when LAN exists.
+        // Start LAN (or immediate single/Tailscale/iroh) candidates at t = 0; delay Tailscale and iroh 350ms when LAN exists.
         var delayed: [MacRouteCandidate] = []
         for candidate in candidates {
-            if hasLAN && candidate.route == .tailscale {
+            if hasLAN && candidate.route.yieldsToLAN {
                 delayed.append(candidate)
             } else {
                 launchCandidate(candidate)
@@ -711,7 +711,9 @@ final class ClientSession {
                 self.control?.send(.ping(nonce: self.pingNonce, sentAtUs: Self.nowUs))
                 if self.activeRoute == .iroh, case let .address(host, _) = self.activeTarget,
                    let endpointID = IrohTunnel.endpointID(fromHost: host) {
-                    self.irohPath = await IrohTunnel.shared.path(to: endpointID).map { $0.relayed ? "Relay" : "Direct" }
+                    let path = await IrohTunnel.shared.path(to: endpointID)
+                    guard !Task.isCancelled else { return }
+                    self.irohPath = path.map { $0.relayed ? "Relay" : "Direct" }
                 }
             }
         }

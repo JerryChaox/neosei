@@ -163,7 +163,7 @@ final class PreviewFetcher {
         let hasLAN = candidates.contains { $0.route == .lan || $0.route == .usb }
         return await withTaskGroup(of: PreviewResult.self) { group in
             for (index, candidate) in candidates.enumerated() {
-                let delay: Duration = (hasLAN && candidate.route == .tailscale) ? lanHeadStart : .milliseconds(index * 40)
+                let delay: Duration = (hasLAN && candidate.route.yieldsToLAN) ? lanHeadStart : .milliseconds(index * 40)
                 group.addTask {
                     if delay > .zero {
                         try? await Task.sleep(for: delay)

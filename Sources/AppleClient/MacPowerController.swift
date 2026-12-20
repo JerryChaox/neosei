@@ -342,13 +342,13 @@ final class MacPowerController {
         }
     }
 
-    /// Happy Eyeballs route race, as in `PreviewFetcher`: LAN dials first, Tailscale after a head start.
+    /// Happy Eyeballs route race, as in `PreviewFetcher`: LAN dials first, Tailscale and iroh after a head start.
     /// Only the winner is returned, so an action is never delivered over two routes.
     private static func firstTrustedChannel(among candidates: [MacRouteCandidate]) async -> TrustedChannel? {
         let hasLAN = candidates.contains { $0.route == .lan || $0.route == .usb }
         return await withTaskGroup(of: TrustedChannel?.self) { group in
             for (index, candidate) in candidates.enumerated() {
-                let delay: Duration = (hasLAN && candidate.route == .tailscale) ? lanHeadStart : .milliseconds(index * 40)
+                let delay: Duration = (hasLAN && candidate.route.yieldsToLAN) ? lanHeadStart : .milliseconds(index * 40)
                 group.addTask {
                     try? await Task.sleep(for: delay)
                     if Task.isCancelled { return nil }

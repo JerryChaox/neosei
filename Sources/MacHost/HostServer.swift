@@ -65,6 +65,7 @@ final class HostServer {
                 self.microphone.endSession()
                 self.displayMirror?.stop()
                 self.display?.invalidate()
+                IrohTunnel.shared.closeBlocking()
             }
         }
     }
