@@ -7,10 +7,10 @@ struct StreamView: View {
     let onExit: () -> Void
 
     @State private var session: ClientSession
-    /// Each layout keeps its own pointer mode: a fold must not leave Portrait Split's Mac screen
-    /// acting as the trackpad the full-screen canvas was.
-    @State private var fullMode: PointerMode = .touch
-    @State private var splitMode: PointerMode = .touch
+    /// Each layout keeps its own pointer mode, remembered across sessions: a fold must not leave Portrait
+    /// Split's Mac screen acting as the trackpad the full-screen canvas was.
+    @AppStorage("fullPointerMode") private var fullMode = PointerMode.trackpad
+    @AppStorage("splitPointerMode") private var splitMode = PointerMode.touch
     @State private var keyboardActive = false
     /// The unlock pill's own password field has the keyboard.
     @State private var enteringPassword = false
