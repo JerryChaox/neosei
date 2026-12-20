@@ -4,7 +4,7 @@ import SwiftUI
 import UIKit.UIGestureRecognizerSubclass
 #endif
 
-enum PointerMode {
+enum PointerMode: String {
     case touch
     case trackpad
 }
