@@ -4,12 +4,15 @@ import TransportKit
 
 /// Plays host system audio (48 kHz stereo AAC-LC, or legacy Int16 LE PCM) through a jitter buffer sized to the
 /// network: it builds up `AudioJitterEstimator.target` before playing, at the start and whenever playback runs dry,
-/// and drops audio that would hold it more than `slack` beyond that, so it never drifts far behind video.
+/// never holding a sound longer than that, and drops audio that would hold it more than `slack` beyond that, so it
+/// never drifts far behind video.
 final class AudioStreamPlayer: @unchecked Sendable {
     private let engine = AVAudioEngine()
     private let node = AVAudioPlayerNode()
     private let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
     private let lock = NSLock()
+    /// Held from deciding what to play until it is on the node, and across a flush. Completions take only `lock`.
+    private let scheduling = NSLock()
     /// Playback is wanted; the engine itself may be down (interruption, route change, background).
     private var running = false
     private var muted = false
@@ -22,6 +25,8 @@ final class AudioStreamPlayer: @unchecked Sendable {
     private var priming = true
     private var held: [AVAudioPCMBuffer] = []
     private var heldFrames: AVAudioFrameCount = 0
+    /// Tells a priming deadline whether the priming it was set for is still on.
+    private var primeEpoch = 0
     private var jitter = AudioJitterEstimator()
     /// Bumped whenever the node is stopped, so completions from flushed buffers are ignored.
     private var generation = 0
@@ -81,12 +86,14 @@ final class AudioStreamPlayer: @unchecked Sendable {
         #if os(iOS)
         activateSession()
         #endif
-        resetQueue()
-        node.stop()
-        engine.prepare()
-        // Playing a node whose engine failed to start raises an Objective-C exception.
-        guard (try? engine.start()) != nil else { return }
-        node.play()
+        scheduling.withLock {
+            resetQueue()
+            node.stop()
+            engine.prepare()
+            // Playing a node whose engine failed to start raises an Objective-C exception.
+            guard (try? engine.start()) != nil else { return }
+            node.play()
+        }
     }
 
     #if os(iOS)
@@ -129,21 +136,53 @@ final class AudioStreamPlayer: @unchecked Sendable {
         // AAC is decoded even when the buffer is full so the decoder's state stays continuous.
         let decoded = flags.contains(.audioAAC) ? aacDecoder?.decode(payload) : makePCMBuffer(payload)
         guard let buffer = decoded, buffer.frameLength > 0 else { return }
-        let (batch, token): ([AVAudioPCMBuffer], Int) = lock.withLock {
-            jitter.record(timestamp: Double(timestampUs) / 1_000_000, arrival: arrival)
-            let target = AVAudioFrameCount(jitter.target * Self.sampleRate)
-            if priming {
-                held.append(buffer)
-                heldFrames += buffer.frameLength
-                guard heldFrames >= target else { return ([], generation) }
-                defer { held = []; heldFrames = 0; priming = false }
-                queuedFrames += heldFrames
-                return (held, generation)
+        scheduling.withLock {
+            let (batch, token, deadline): ([AVAudioPCMBuffer], Int, (epoch: Int, after: Double)?) = lock.withLock {
+                jitter.record(timestamp: Double(timestampUs) / 1_000_000, arrival: arrival)
+                let target = AVAudioFrameCount(jitter.target * Self.sampleRate)
+                if priming {
+                    held.append(buffer)
+                    heldFrames += buffer.frameLength
+                    if heldFrames >= target { return (takeHeld(), generation, nil) }
+                    guard held.count == 1 else { return ([], generation, nil) }
+                    primeEpoch &+= 1
+                    return ([], generation, (primeEpoch, jitter.target))
+                }
+                guard queuedFrames < target + AVAudioFrameCount(Self.slack * Self.sampleRate) else {
+                    return ([], generation, nil)
+                }
+                queuedFrames += buffer.frameLength
+                return ([buffer], generation, nil)
             }
-            guard queuedFrames < target + AVAudioFrameCount(Self.slack * Self.sampleRate) else { return ([], generation) }
-            queuedFrames += buffer.frameLength
-            return ([buffer], generation)
+            schedule(batch, token: token)
+            if let deadline {
+                DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + deadline.after) { [weak self] in
+                    self?.releaseHeld(epoch: deadline.epoch)
+                }
+            }
         }
+    }
+
+    /// Plays what is held once its first packet has waited the target, however little followed it: a short sound,
+    /// or the end of one, would otherwise wait for the next.
+    private func releaseHeld(epoch: Int) {
+        scheduling.withLock {
+            let (batch, token) = lock.withLock {
+                (priming && primeEpoch == epoch && !held.isEmpty ? takeHeld() : [], generation)
+            }
+            schedule(batch, token: token)
+        }
+    }
+
+    /// Call with `lock` held.
+    private func takeHeld() -> [AVAudioPCMBuffer] {
+        defer { held = []; heldFrames = 0; priming = false }
+        queuedFrames += heldFrames
+        return held
+    }
+
+    /// Call with `scheduling` held, so a flush can't come between deciding to play buffers and handing them over.
+    private func schedule(_ batch: [AVAudioPCMBuffer], token: Int) {
         for buffer in batch {
             let frameCount = buffer.frameLength
             node.scheduleBuffer(buffer, completionCallbackType: .dataConsumed) { [weak self] _ in
@@ -157,9 +196,11 @@ final class AudioStreamPlayer: @unchecked Sendable {
         }
     }
 
+    /// Call with `scheduling` held.
     private func resetQueue() {
         lock.withLock {
             generation &+= 1
+            primeEpoch &+= 1
             queuedFrames = 0
             priming = true
             held = []
@@ -168,9 +209,11 @@ final class AudioStreamPlayer: @unchecked Sendable {
     }
 
     private func flush() {
-        resetQueue()
-        node.stop()
-        if lock.withLock({ running }), engine.isRunning { node.play() }
+        scheduling.withLock {
+            resetQueue()
+            node.stop()
+            if lock.withLock({ running }), engine.isRunning { node.play() }
+        }
     }
 
     private func makePCMBuffer(_ payload: Data) -> AVAudioPCMBuffer? {
