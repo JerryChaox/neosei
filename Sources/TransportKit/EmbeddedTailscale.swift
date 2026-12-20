@@ -85,8 +85,11 @@ public final class EmbeddedTailscale {
 
     /// Each server keeps its own sign-in, so trying another and coming back doesn't log out of the first.
     private var stateDir: URL {
-        guard let host = controlURL?.host() else { return appSupportDir.appending(path: "Neosei/tsnet", directoryHint: .isDirectory) }
-        let name = String(host.lowercased().map { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" ? $0 : "_" })
+        guard let controlURL, let host = controlURL.host() else {
+            return appSupportDir.appending(path: "Neosei/tsnet", directoryHint: .isDirectory)
+        }
+        let server = controlURL.port.map { "\(host):\($0)" } ?? host
+        let name = String(server.lowercased().map { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" ? $0 : "_" })
         return appSupportDir.appending(path: "Neosei/tsnet-\(name)", directoryHint: .isDirectory)
     }
 

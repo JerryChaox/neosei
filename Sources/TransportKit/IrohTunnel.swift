@@ -48,29 +48,7 @@ public final class IrohTunnel: @unchecked Sendable {
     public func start() async throws -> String {
         let task = lock.withLock {
             if let endpointTask { return endpointTask }
-            let task = Task {
-                #if os(macOS)
-                let secretKey: Data? = DeviceIdentity.irohSecretKey()
-                #else
-                let secretKey: Data? = nil
-                #endif
-                let relays = RelayMap.empty()
-                // Port 7842 is iroh-relay's default for address discovery: a relay without it only loses that.
-                try relays.insert(config: RelayConfig(url: Self.relayURL, quicPort: Self.relayQUICPort))
-                let endpoint = try await Endpoint.bind(options: EndpointOptions(
-                    preset: presetN0(),
-                    secretKey: secretKey,
-                    alpns: [Self.alpn],
-                    relayMode: RelayMode.custom(map: relays)
-                ))
-                Task { await self.acceptLoop(endpoint) }
-                irohLog.info("iroh endpoint \(endpoint.id(), privacy: .public) bound")
-                Task {
-                    await endpoint.online()
-                    irohLog.info("iroh home relay \(endpoint.addr().relayUrl() ?? "none", privacy: .public)")
-                }
-                return endpoint
-            }
+            let task = Task { try await self.bindEndpoint() }
             endpointTask = task
             return task
         }
@@ -82,20 +60,46 @@ public final class IrohTunnel: @unchecked Sendable {
         }
     }
 
+    private func bindEndpoint() async throws -> Endpoint {
+        #if os(macOS)
+        let secretKey: Data? = DeviceIdentity.irohSecretKey()
+        #else
+        let secretKey: Data? = nil
+        #endif
+        let relays = RelayMap.empty()
+        // Port 7842 is iroh-relay's default for address discovery: a relay without it only loses that.
+        try relays.insert(config: RelayConfig(url: Self.relayURL, quicPort: Self.relayQUICPort))
+        let endpoint = try await Endpoint.bind(options: EndpointOptions(
+            preset: presetN0(),
+            secretKey: secretKey,
+            alpns: [Self.alpn],
+            relayMode: RelayMode.custom(map: relays)
+        ))
+        Task { await self.acceptLoop(endpoint) }
+        irohLog.info("iroh endpoint \(endpoint.id(), privacy: .public) bound")
+        Task {
+            await endpoint.online()
+            irohLog.info("iroh home relay \(endpoint.addr().relayUrl() ?? "none", privacy: .public)")
+        }
+        return endpoint
+    }
+
     /// Moves to another relay (nil: ours). Connections on the old endpoint end and are dialled again; a Mac
     /// keeps its id, being bound to the same key.
     public func setRelay(_ url: URL?) {
         guard url != Self.customRelayURL else { return }
         UserDefaults.standard.set(url, forKey: Self.relayURLKey)
-        guard let old = lock.withLock({ () -> Task<Endpoint, Error>? in
-            defer { endpointTask = nil }
-            return endpointTask
-        }) else { return }
-        Task {
-            await peers.reset()
-            try? await old.value.close()
-            try? await start()
+        // The new endpoint takes the old one's place at once, so quitting mid-way still closes the old one first.
+        let rebound = lock.withLock { () -> Bool in
+            guard let old = endpointTask else { return false }
+            endpointTask = Task {
+                await peers.reset()
+                try? await old.value.close()
+                return try await self.bindEndpoint()
+            }
+            return true
         }
+        if rebound { Task { _ = try? await start() } }
     }
 
     /// Tells connected peers this end is gone, so they redial at once rather than after the idle timeout (~30 s).
