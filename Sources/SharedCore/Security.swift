@@ -283,15 +283,24 @@ public final class SessionCipher: @unchecked Sendable {
 
 /// Persisted list of paired/trusted clients on the Mac Host.
 public struct TrustedClient: Codable, Identifiable, Hashable, Sendable {
+    /// How a client came to be trusted. Nil for clients paired before this was recorded.
+    public enum Grant: String, Codable, Sendable {
+        case appleID, pairingCode, tailscale, approvedOnMac
+    }
+
     public let id: String // clientID
     public let name: String
     public let publicKeyData: Data
     public let pairedAt: Date
+    public var grant: Grant?
+    public var platform: ClientPlatform?
+    public var lastConnectedAt: Date?
 
-    public init(id: String, name: String, publicKeyData: Data, pairedAt: Date = Date()) {
+    public init(id: String, name: String, publicKeyData: Data, pairedAt: Date = Date(), platform: ClientPlatform? = nil) {
         self.id = id
         self.name = name
         self.publicKeyData = publicKeyData
         self.pairedAt = pairedAt
+        self.platform = platform
     }
 }

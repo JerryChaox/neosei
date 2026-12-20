@@ -38,9 +38,19 @@ final class TrustStore {
         trustedClients.contains { $0.id == clientID && $0.publicKeyData == publicKey }
     }
 
-    func trust(_ client: TrustedClient) {
+    func trust(_ client: TrustedClient, via grant: TrustedClient.Grant) {
+        var client = client
+        client.grant = grant
         trustedClients.removeAll { $0.id == client.id }
         trustedClients.append(client)
+        persist()
+    }
+
+    /// Notes that a trusted client has just authenticated, and what kind of device it says it is.
+    func recordConnection(clientID: String, platform: ClientPlatform?) {
+        guard let index = trustedClients.firstIndex(where: { $0.id == clientID }) else { return }
+        trustedClients[index].lastConnectedAt = Date()
+        if let platform { trustedClients[index].platform = platform }
         persist()
     }
 
