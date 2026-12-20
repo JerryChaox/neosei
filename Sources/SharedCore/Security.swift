@@ -116,7 +116,7 @@ public struct DeviceIdentity: Sendable {
             return key
         }
         let key = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
-        saveKeychainData(key, service: irohService, account: "secret", synchronizable: false, deviceOnly: true)
+        saveKeychainData(key, service: irohService, account: "secret", synchronizable: false)
         return key
     }
 
@@ -185,10 +185,7 @@ public struct DeviceIdentity: Sendable {
         return nil
     }
 
-    /// `deviceOnly` keeps the item out of backups too, for a secret that must not end up on two devices.
-    private static func saveKeychainData(
-        _ data: Data, service: String, account: String, synchronizable: Bool, deviceOnly: Bool = false
-    ) {
+    private static func saveKeychainData(_ data: Data, service: String, account: String, synchronizable: Bool) {
         var base: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
@@ -203,7 +200,7 @@ public struct DeviceIdentity: Sendable {
         SecItemDelete(base as CFDictionary)
         var add = base
         add[kSecValueData] = data
-        add[kSecAttrAccessible] = deviceOnly ? kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly : kSecAttrAccessibleAfterFirstUnlock
+        add[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
         let status = SecItemAdd(add as CFDictionary, nil)
         if synchronizable || status != errSecSuccess {
             secLog.notice("Keychain save \(service, privacy: .public)/\(account, privacy: .public) sync=\(synchronizable) status=\(status)")
