@@ -13,7 +13,6 @@ final class VideoStreamDecoder: @unchecked Sendable {
     private var parameterSets: [Data] = []
     private var formatDescription: CMVideoFormatDescription?
     private var needsKeyframe = true
-    private var lastFrameSeq: UInt32?
     private var lastIDRRequest = DispatchTime(uptimeNanoseconds: 0)
     private var renderedFrames = 0
     private let frameSize = OSAllocatedUnfairLock<CGSize?>(initialState: nil)
@@ -45,7 +44,6 @@ final class VideoStreamDecoder: @unchecked Sendable {
     /// new connection). Never throttled: a request swallowed here leaves the picture frozen.
     func resync() {
         queue.async {
-            self.lastFrameSeq = nil
             self.flushAndRequestKeyframe(force: true)
         }
     }
@@ -59,10 +57,6 @@ final class VideoStreamDecoder: @unchecked Sendable {
     }
 
     private func process(_ frame: MediaReassembler.AssembledFrame) {
-        let seq = frame.frameSeq
-        let gap = lastFrameSeq.map { seq != $0 &+ 1 } ?? false
-        lastFrameSeq = seq
-
         if frame.flags.contains(.config) {
             updateFormat(frame.payload)
             return
@@ -74,7 +68,6 @@ final class VideoStreamDecoder: @unchecked Sendable {
         }
 
         let isKeyframe = frame.flags.contains(.keyframe)
-        if gap && !isKeyframe { needsKeyframe = true }
         if needsKeyframe && !isKeyframe {
             requestIDR()
             return
