@@ -312,7 +312,7 @@ final class HostServer {
             pendingConnections[id] = nil
             pending.session.close()
         }
-        if activeClientID == clientID { endSession() }
+        if activeClientID == clientID { endSession(reason: "Removed on the Mac") }
     }
 
     private static let authTimeout = Duration.seconds(120)
@@ -368,6 +368,7 @@ final class HostServer {
                 connectedClientID = activeClientID
                 connectedSince = Date()
             }
+            if let activeClientID { trust.recordConnection(clientID: activeClientID) }
             clipboard.start { [weak self] text in self?.session?.send(.clipboard(text: text)) }
             reconfigure { await $0.beginStreaming(spec: spec.sanitized, for: source) }
         case let .displayResize(spec):
@@ -451,7 +452,7 @@ final class HostServer {
                 source.close()
                 return
             }
-            pending.platform = platform
+            pending.platform = platform.flatMap(ClientPlatform.init(rawValue:))
             authenticate(pending, clientID: clientID, clientName: clientName, publicKey: publicKey,
                          clientEphemeral: clientEphemeral, signature: signature, proof: proof, code: code,
                          requestApproval: requestApproval == true)
@@ -514,7 +515,7 @@ final class HostServer {
         if trust.isTrusted(clientID: clientID, publicKey: publicKey) {
             hostLog.info("Trusted client \(clientName, privacy: .public) authenticated")
             completeAuthentication(pending, clientID: clientID, sharedSecret: sharedSecret)
-        } else if let proof, DeviceIdentity.verifyAutoTrustProof(proof, token: trust.autoTrustToken, nonce: pending.nonce) {
+        } else if !trust.wasRemoved(clientID: clientID), let proof, DeviceIdentity.verifyAutoTrustProof(proof, token: trust.autoTrustToken, nonce: pending.nonce) {
             trust.trust(client, via: .appleID)
             deviceNotifier.announce(client)
             hostLog.info("Auto-trusted iCloud client \(clientName, privacy: .public)")
@@ -529,7 +530,7 @@ final class HostServer {
             deviceNotifier.announce(client)
             hostLog.info("Paired client \(clientName, privacy: .public) with code")
             completeAuthentication(pending, clientID: clientID, sharedSecret: sharedSecret)
-        } else if trust.trustSameTailscaleAccount, let remoteHost = source.remoteHostString {
+        } else if trust.trustSameTailscaleAccount, !trust.wasRemoved(clientID: clientID), let remoteHost = source.remoteHostString {
             let endpoint = source.remoteEndpointString
             let connID = ObjectIdentifier(source)
             Task { [weak self] in
@@ -593,7 +594,7 @@ final class HostServer {
         source.enableEncryption(tx: controlCipher, rx: nil)
         pending.authenticated = true
         pending.clientID = clientID
-        trust.recordConnection(clientID: clientID, platform: pending.platform)
+        trust.notePlatform(pending.platform, of: clientID)
         pending.mediaCipher = mediaCipher
     }
 

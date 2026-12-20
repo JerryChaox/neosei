@@ -303,4 +303,16 @@ public struct TrustedClient: Codable, Identifiable, Hashable, Sendable {
         self.pairedAt = pairedAt
         self.platform = platform
     }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        publicKeyData = try container.decode(Data.self, forKey: .publicKeyData)
+        pairedAt = try container.decode(Date.self, forKey: .pairedAt)
+        // A value only a newer build knows reads as nil, rather than failing the whole list of paired devices.
+        grant = try? container.decodeIfPresent(Grant.self, forKey: .grant)
+        platform = try? container.decodeIfPresent(ClientPlatform.self, forKey: .platform)
+        lastConnectedAt = try container.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
+    }
 }

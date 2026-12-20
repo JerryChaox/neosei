@@ -8,6 +8,8 @@ final class TrustStore {
     @ObservationIgnored let identity = DeviceIdentity(service: "com.jerrychaox.neosei.host")
     @ObservationIgnored let autoTrustToken: Data
     private(set) var trustedClients: [TrustedClient]
+    /// Devices removed on this Mac: they need a code or approval again, not Apple ID or Tailscale auto-trust.
+    @ObservationIgnored private var removedClientIDs: Set<String>
     private(set) var pairingCode = ""
     var trustSameTailscaleAccount: Bool {
         didSet { UserDefaults.standard.set(trustSameTailscaleAccount, forKey: Self.tailscaleTrustKey) }
@@ -19,6 +21,7 @@ final class TrustStore {
     @ObservationIgnored private var failedAttempts: [Date] = []
 
     private static let defaultsKey = "trustedClients"
+    private static let removedKey = "removedClientIDs"
     private static let tailscaleTrustKey = "trustSameTailscaleAccount"
     private static let codeFile = URL.applicationSupportDirectory.appending(path: "Neosei/pairing-code.txt")
 
@@ -26,6 +29,7 @@ final class TrustStore {
         autoTrustToken = DeviceIdentity.hostAutoTrustToken(for: identity.deviceID)
         trustedClients = UserDefaults.standard.data(forKey: Self.defaultsKey)
             .flatMap { try? JSONDecoder().decode([TrustedClient].self, from: $0) } ?? []
+        removedClientIDs = Set(UserDefaults.standard.stringArray(forKey: Self.removedKey) ?? [])
         if UserDefaults.standard.object(forKey: Self.tailscaleTrustKey) == nil {
             trustSameTailscaleAccount = true
         } else {
@@ -44,19 +48,37 @@ final class TrustStore {
         trustedClients.removeAll { $0.id == client.id }
         trustedClients.append(client)
         persist()
+        if removedClientIDs.remove(client.id) != nil { persistRemoved() }
     }
 
-    /// Notes that a trusted client has just authenticated, and what kind of device it says it is.
-    func recordConnection(clientID: String, platform: ClientPlatform?) {
+    func wasRemoved(clientID: String) -> Bool {
+        removedClientIDs.contains(clientID)
+    }
+
+    /// Notes that a trusted client has just started a session.
+    func recordConnection(clientID: String) {
         guard let index = trustedClients.firstIndex(where: { $0.id == clientID }) else { return }
         trustedClients[index].lastConnectedAt = Date()
-        if let platform { trustedClients[index].platform = platform }
+        persist()
+    }
+
+    /// Records what kind of device a client says it is, for those paired before it was sent.
+    func notePlatform(_ platform: ClientPlatform?, of clientID: String) {
+        guard let platform, let index = trustedClients.firstIndex(where: { $0.id == clientID }),
+              trustedClients[index].platform != platform else { return }
+        trustedClients[index].platform = platform
         persist()
     }
 
     func revoke(clientID: String) {
         trustedClients.removeAll { $0.id == clientID }
         persist()
+        removedClientIDs.insert(clientID)
+        persistRemoved()
+    }
+
+    private func persistRemoved() {
+        UserDefaults.standard.set(removedClientIDs.sorted(), forKey: Self.removedKey)
     }
 
     /// True only for the current code while under the failure cap; a match rotates the code so it is single-use.

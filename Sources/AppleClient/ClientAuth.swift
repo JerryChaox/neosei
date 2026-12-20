@@ -114,7 +114,7 @@ final class ClientAuth: @unchecked Sendable {
             autoTrustProof: proof,
             pairingCode: pairingCode,
             requestApproval: requestApproval ? true : nil,
-            platform: .current
+            platform: ClientPlatform.current.rawValue
         ))
     }
 }

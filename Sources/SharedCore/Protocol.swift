@@ -122,7 +122,7 @@ public enum MicrophoneFormat {
 
 public enum ControlMessage: Codable, Sendable, Equatable {
     case authChallenge(hostID: String, hostName: String, nonce: Data, ephemeralPublicKey: Data)
-    case authResponse(clientID: String, clientName: String, publicKey: Data, ephemeralPublicKey: Data, signature: Data, autoTrustProof: Data?, pairingCode: String?, requestApproval: Bool? = nil, platform: ClientPlatform? = nil)
+    case authResponse(clientID: String, clientName: String, publicKey: Data, ephemeralPublicKey: Data, signature: Data, autoTrustProof: Data?, pairingCode: String?, requestApproval: Bool? = nil, platform: String? = nil)
     case authResult(accepted: Bool, reason: String?)
     case hello(protocolVersion: UInt16, clientName: String, display: DisplaySpec, mediaUDPPort: UInt16, forceTakeOver: Bool? = nil)
     case welcome(protocolVersion: UInt16, hostName: String, activeDisplay: DisplaySpec, mediaUDPPort: UInt16, tailscaleHosts: [String]? = nil, macAddress: String? = nil)
