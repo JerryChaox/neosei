@@ -139,13 +139,11 @@ final class MacDirectory {
     }
 
     private func refreshIrohMacs() {
-        let savedIDs = saved.compactMap { IrohTunnel.endpointID(fromHost: $0.host) }
         Task.detached {
             let macs = DeviceIdentity.irohMacs()
             await MainActor.run { if self.irohMacs != macs { self.irohMacs = macs } }
-            guard let selfID = try? await IrohTunnel.shared.start() else { return }
-            await RelayAdmission.shared.admit(selfID: selfID, macIDs: macs.map(\.endpointID) + savedIDs)
         }
+        Task { try? await IrohTunnel.shared.start() }
     }
 
     func add(name: String, host: String) {
