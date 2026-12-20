@@ -75,8 +75,20 @@ public final class EmbeddedTailscale {
     /// the node down would otherwise find it "already running" and be dropped; a status read would see the
     /// node as it was before the call just issued.
     private nonisolated static let bridgeQueue = DispatchQueue(label: "com.neosei.tsnet.bridge", qos: .utility)
-    @ObservationIgnored private let stateDir: URL
+    /// The coordination server: nil is Tailscale's own, otherwise one the user runs, such as Headscale.
+    public private(set) var controlURL: URL? = UserDefaults.standard.url(forKey: EmbeddedTailscale.controlURLKey)
+    @ObservationIgnored private let appSupportDir: URL
+    /// What the node was last started as, so a change of server can restart it the same way.
+    @ObservationIgnored private var lastLaunch: (hostname: String, hostMode: Bool)?
     @ObservationIgnored private static let enabledKey = "neosei.embeddedTailscale.enabled"
+    @ObservationIgnored private static let controlURLKey = "neosei.embeddedTailscale.controlURL"
+
+    /// Each server keeps its own sign-in, so trying another and coming back doesn't log out of the first.
+    private var stateDir: URL {
+        guard let host = controlURL?.host() else { return appSupportDir.appending(path: "Neosei/tsnet", directoryHint: .isDirectory) }
+        let name = String(host.lowercased().map { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" ? $0 : "_" })
+        return appSupportDir.appending(path: "Neosei/tsnet-\(name)", directoryHint: .isDirectory)
+    }
 
     public var isRunning: Bool {
         if case .running = state { return true }
@@ -125,8 +137,7 @@ public final class EmbeddedTailscale {
     }
 
     private init() {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        stateDir = appSupport.appending(path: "Neosei/tsnet", directoryHint: .isDirectory)
+        appSupportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         // Off by default so users can connect via LAN or existing system/Clash Tailscale with zero extra nodes.
         isEnabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
     }
@@ -144,9 +155,21 @@ public final class EmbeddedTailscale {
         launch(hostname: hostname, hostMode: hostMode, stoppingFirst: true)
     }
 
+    /// Switches to another coordination server (nil: Tailscale's own), restarting the node if it is on.
+    public func setControlURL(_ url: URL?) {
+        guard url != controlURL else { return }
+        controlURL = url
+        UserDefaults.standard.set(url, forKey: Self.controlURLKey)
+        if (isEnabled || state != .stopped), let lastLaunch {
+            restart(hostname: lastLaunch.hostname, hostMode: lastLaunch.hostMode)
+        }
+    }
+
     private func launch(hostname: String, hostMode: Bool, stoppingFirst: Bool) {
+        lastLaunch = (hostname, hostMode)
         let sanitized = Self.sanitizeHostname(hostname)
         let dirPath = stateDir.path
+        let control = controlURL?.absoluteString ?? ""
         isEnabled = true
         generation &+= 1
         state = .starting
@@ -155,13 +178,16 @@ public final class EmbeddedTailscale {
             if stoppingFirst { neosei_ts_stop() }
             dirPath.withCString { dirPtr in
                 sanitized.withCString { hostPtr in
-                    _ = neosei_ts_start(
-                        UnsafeMutablePointer(mutating: dirPtr),
-                        UnsafeMutablePointer(mutating: hostPtr),
-                        hostMode ? 1 : 0,
-                        NeoseiProtocol.defaultControlPort,
-                        NeoseiProtocol.defaultMediaPort
-                    )
+                    control.withCString { controlPtr in
+                        _ = neosei_ts_start(
+                            UnsafeMutablePointer(mutating: dirPtr),
+                            UnsafeMutablePointer(mutating: hostPtr),
+                            UnsafeMutablePointer(mutating: controlPtr),
+                            hostMode ? 1 : 0,
+                            NeoseiProtocol.defaultControlPort,
+                            NeoseiProtocol.defaultMediaPort
+                        )
+                    }
                 }
             }
         }

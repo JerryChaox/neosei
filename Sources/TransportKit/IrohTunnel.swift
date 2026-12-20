@@ -22,11 +22,16 @@ public final class IrohTunnel: @unchecked Sendable {
 
     private static let hostSuffix = ".iroh"
     private static let alpn = Data("neosei/tunnel/1".utf8)
-    /// Our relay, the only one every endpoint uses, so it is each Mac's home relay and a dial can name it
-    /// without first looking the Mac up through n0's DNS, which is slow or unreachable from mainland China.
-    /// n0's discovery stays on for a Mac's direct addresses.
-    static let relayURL = "https://relay-hk.neosei.app"
+    /// Our relay, the one every endpoint uses unless its user names their own, so it is each Mac's home relay
+    /// and a dial can name it without first looking the Mac up through n0's DNS, which is slow or unreachable
+    /// from mainland China. n0's discovery still finds a Mac whose home relay is another.
+    public static let defaultRelayURL = URL(string: "https://relay-hk.neosei.app")!
     private static let relayQUICPort: UInt16 = 7842
+    private static let relayURLKey = "neosei.iroh.relayURL"
+
+    /// A relay the user runs themselves, in place of ours; nil for ours.
+    public static var customRelayURL: URL? { UserDefaults.standard.url(forKey: relayURLKey) }
+    static var relayURL: String { (customRelayURL ?? defaultRelayURL).absoluteString }
 
     private let lock = NSLock()
     // Guarded by `lock`.
@@ -50,6 +55,7 @@ public final class IrohTunnel: @unchecked Sendable {
                 let secretKey: Data? = nil
                 #endif
                 let relays = RelayMap.empty()
+                // Port 7842 is iroh-relay's default for address discovery: a relay without it only loses that.
                 try relays.insert(config: RelayConfig(url: Self.relayURL, quicPort: Self.relayQUICPort))
                 let endpoint = try await Endpoint.bind(options: EndpointOptions(
                     preset: presetN0(),
@@ -73,6 +79,22 @@ public final class IrohTunnel: @unchecked Sendable {
         } catch {
             lock.withLock { if endpointTask == task { endpointTask = nil } }
             throw error
+        }
+    }
+
+    /// Moves to another relay (nil: ours). Connections on the old endpoint end and are dialled again; a Mac
+    /// keeps its id, being bound to the same key.
+    public func setRelay(_ url: URL?) {
+        guard url != Self.customRelayURL else { return }
+        UserDefaults.standard.set(url, forKey: Self.relayURLKey)
+        guard let old = lock.withLock({ () -> Task<Endpoint, Error>? in
+            defer { endpointTask = nil }
+            return endpointTask
+        }) else { return }
+        Task {
+            await peers.reset()
+            try? await old.value.close()
+            try? await start()
         }
     }
 
@@ -280,6 +302,11 @@ private actor Peers {
         let connection = try await dial.value
         connections[endpointID] = connection
         return connection
+    }
+
+    func reset() {
+        dials = [:]
+        connections = [:]
     }
 
     func established(_ endpointID: String) -> Connection? {

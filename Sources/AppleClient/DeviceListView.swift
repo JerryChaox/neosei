@@ -616,7 +616,7 @@ struct DeviceListView: View {
             // The same dark stage as the stream, so opening a Mac never flashes white.
             .preferredColorScheme(.dark)
             .sheet(isPresented: $showTailscale) {
-                TailscaleSheet(onlineMacCount: directory.onlineTailnetMacCount)
+                NetworkSheet(onlineMacCount: directory.onlineTailnetMacCount)
             }
             .sheet(item: $unlockSetup) { setup in
                 BiometricPasswordSheet(hostID: setup.hostID, hostName: setup.hostName) {
@@ -824,12 +824,12 @@ struct DeviceListView: View {
                 Button { showTailscale = true } label: {
                     TailscaleMark(size: 18)
                 }
-                    .accessibilityLabel("Tailscale")
+                    .accessibilityLabel("Network")
                     .buttonStyle(.plain)
                     .frame(width: 44, height: 44)
                     .overlay(alignment: .topTrailing) {
                         Circle()
-                            .fill(TailscaleSheet.statusColor(EmbeddedTailscale.shared.state))
+                            .fill(NetworkSheet.statusColor(EmbeddedTailscale.shared.state))
                             .frame(width: 7, height: 7)
                             .offset(x: -9, y: 9)
                     }
@@ -1342,12 +1342,13 @@ private struct BiometricPasswordSheet: View {
 
 // MARK: - Tailscale
 
-private struct TailscaleSheet: View {
+private struct NetworkSheet: View {
     let onlineMacCount: Int
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var copied = false
+    @State private var relayURL = IrohTunnel.customRelayURL
 
     private var tailscale: EmbeddedTailscale { .shared }
 
@@ -1396,16 +1397,31 @@ private struct TailscaleSheet: View {
                         .lineLimit(2)
                     Button("Retry", systemImage: "arrow.clockwise") { restartTailscale() }
                 }
+                NavigationLink {
+                    ServerURLForm(title: "Server", url: tailscale.controlURL, apply: tailscale.setControlURL)
+                } label: {
+                    LabeledContent("Server", value: tailscale.controlURL?.host() ?? "Tailscale")
+                }
+                Section {
+                    NavigationLink {
+                        ServerURLForm(title: "Relay", url: relayURL) { url in
+                            relayURL = url
+                            IrohTunnel.shared.setRelay(url)
+                        }
+                    } label: {
+                        LabeledContent("Relay", value: relayURL?.host() ?? "Neosei")
+                    }
+                }
             }
             .formStyle(.grouped)
-            .navigationTitle("Tailscale")
+            .navigationTitle("Network")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
         #if os(macOS)
         .frame(minWidth: 340, minHeight: 260)
         #endif
@@ -1448,5 +1464,59 @@ private struct TailscaleSheet: View {
             try? await Task.sleep(for: .seconds(1.5))
             withAnimation { copied = false }
         }
+    }
+}
+
+/// One server address, such as a Headscale server or an iroh relay of the user's own. Empty goes back to ours.
+private struct ServerURLForm: View {
+    let title: LocalizedStringKey
+    let apply: (URL?) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var text: String
+    @FocusState private var focused: Bool
+
+    init(title: LocalizedStringKey, url: URL?, apply: @escaping (URL?) -> Void) {
+        self.title = title
+        self.apply = apply
+        _text = State(initialValue: url?.absoluteString ?? "")
+    }
+
+    var body: some View {
+        Form {
+            TextField(title, text: $text, prompt: Text(verbatim: "https://"))
+                .textContentType(.URL)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                #endif
+                .focused($focused)
+                .onSubmit(save)
+        }
+        .formStyle(.grouped)
+        .navigationTitle(title)
+        .onAppear { focused = true }
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Save", action: save).disabled(!isValid)
+            }
+        }
+    }
+
+    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var parsed: URL? {
+        guard let url = URL(string: trimmed), ["https", "http"].contains(url.scheme?.lowercased()),
+              url.host()?.isEmpty == false else { return nil }
+        return url
+    }
+
+    private var isValid: Bool { trimmed.isEmpty || parsed != nil }
+
+    private func save() {
+        guard isValid else { return }
+        apply(parsed)
+        dismiss()
     }
 }
