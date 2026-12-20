@@ -1366,7 +1366,7 @@ private struct NetworkSheet: View {
                 Toggle(isOn: enabled) {
                     HStack(spacing: 6) {
                         Label("Tailscale", systemImage: "network")
-                        InfoButton("About Tailscale", "Neosei reaches your Macs from anywhere without it. Turn it on to also connect through your own Tailscale network, signed in to Tailscale or to a Headscale server of your own.")
+                        InfoButton("About Tailscale", "Neosei reaches your Macs from anywhere without it. Turn it on to also connect through your own [Tailscale](https://tailscale.com) network, signed in to Tailscale or to a [Headscale](https://headscale.net) server of your own.")
                     }
                 }
                 switch tailscale.state {
@@ -1419,7 +1419,7 @@ private struct NetworkSheet: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Text("Relay")
-                                InfoButton("About Relay", "Connections start through a relay and move to a direct path when they can. Everything is encrypted end to end, so the relay can't read anything you send. To use a relay of your own, set it on every device.")
+                                InfoButton("About Relay", "Connections start through a relay and move to a direct path when they can. Everything is **encrypted end to end**, so the relay **can't read anything you send**. To use a relay of your own, set it on every device.")
                             }
                         }
                     }
