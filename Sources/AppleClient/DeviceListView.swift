@@ -1420,6 +1420,27 @@ private struct AmbientBackdrop: View {
     }
 }
 
+/// What a Mac's Copy puts on the clipboard: its address and pairing code together, so one copy serves
+/// both places a new device asks: Add Mac takes the address out of the paste, the code card the code.
+enum PairingInvite {
+    static func text(address: String?, code: String) -> String {
+        [address, code].compactMap(\.self).joined(separator: " ")
+    }
+
+    static func code(in text: String) -> String? {
+        let tokens = text.split(whereSeparator: \.isWhitespace).map(String.init)
+        return (tokens + [tokens.joined()]).first(where: isCode)
+    }
+
+    static func address(in text: String) -> String? {
+        text.split(whereSeparator: \.isWhitespace).map(String.init).first { !isCode($0) }
+    }
+
+    private static func isCode(_ token: String) -> Bool {
+        token.count == 6 && token.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+}
+
 private struct AddMacSheet: View {
     let onAdd: (String, String) -> Void
 
@@ -1439,6 +1460,12 @@ private struct AddMacSheet: View {
                     .textInputAutocapitalization(.never)
                     .keyboardType(.URL)
                     #endif
+                    .onChange(of: host) { _, text in
+                        // No address has a space in it: a paste of a Mac's Copy keeps just the address.
+                        if text.contains(where: \.isWhitespace), let address = PairingInvite.address(in: text) {
+                            host = address
+                        }
+                    }
             }
             .formStyle(.grouped)
             .navigationTitle("Add Mac")

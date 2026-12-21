@@ -36,7 +36,6 @@ struct HostSettings: View {
     let permissions: Permissions
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var address = HostAddress.preferred()
-    @State private var copied = false
     @State private var codeCopied = false
     @State private var tailnetIPCopied = false
     private let tailscale = EmbeddedTailscale.shared
@@ -87,9 +86,6 @@ struct HostSettings: View {
             Divider()
 
             pairingRow
-            if let address {
-                addressRow(address)
-            }
             if !host.trust.trustedClients.isEmpty {
                 DeviceList(host: host)
                     .padding(.top, 4)
@@ -225,39 +221,31 @@ struct HostSettings: View {
             .frame(width: 6, height: 6)
     }
 
-    /// The code a new device types, or pastes: a copy here lands on a nearby iPhone through Universal Clipboard.
+    /// What a new device needs, copied in one go: a copy here pastes on a nearby iPhone through Universal Clipboard.
     private var pairingRow: some View {
         let code = host.trust.pairingCode
         return HStack(spacing: 8) {
             Image(systemName: "key")
                 .foregroundStyle(.secondary)
                 .frame(width: 18)
-            Text("\(code.prefix(3)) \(code.suffix(3))")
-                .font(.title3.monospacedDigit().bold())
-                .contentTransition(.numericText())
-                .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("\(code.prefix(3)) \(code.suffix(3))")
+                    .font(.title3.monospacedDigit().bold())
+                    .contentTransition(.numericText())
+                if let address {
+                    Text(address)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+            }
             Spacer()
-            copyButton(code, copied: $codeCopied)
+            copyButton(PairingInvite.text(address: address, code: code), copied: $codeCopied)
             Button("New Code", systemImage: "arrow.clockwise") {
                 withAnimation { host.trust.rotatePairingCode() }
             }
             .labelStyle(.iconOnly)
             .buttonStyle(.borderless)
             .help("New Code")
-        }
-    }
-
-    private func addressRow(_ address: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "network")
-                .foregroundStyle(.secondary)
-                .frame(width: 18)
-            Text(address)
-                .font(.callout.monospaced())
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-            Spacer()
-            copyButton(address, copied: $copied)
         }
     }
 
