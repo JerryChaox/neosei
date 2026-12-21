@@ -73,7 +73,7 @@ final class VirtualMicrophone {
         let voice = voice
         // A voice app opens the default input as its key goes down, and reads that input's format first: a switch
         // just before can crash it (Voxt). The key waits for the switch to settle, and the first word for the app.
-        let keyDelay = Self.defaultInput == mic ? 0 : 0.35
+        let keyDelay = max(Self.defaultInput == mic ? 0 : 0.35, voiceKey.settleSeconds)
         voice.reset(primeSeconds: voiceKey.setting.key == nil ? 0.1 : keyDelay + 0.4)
         converter = VoiceConverter()
         // @Sendable: without it the block is main-actor isolated, and traps on Core Audio's thread.
@@ -262,15 +262,23 @@ final class VirtualMicrophone {
 /// Absorbs network jitter between the control channel and the audio thread. A late word is still worth hearing,
 /// so it waits rather than drops, up to `maxSeconds`.
 private final class VoiceBuffer: Sendable {
-    static let maxSeconds = 1.0
+    static let maxSeconds = 1.5
     private static let maxFrames = Int(maxSeconds * 48_000)
+    private static let rebufferFrames = 4_800 // 100 ms at 48 kHz
 
     private struct State {
         var frames: [Float] = []
         var read = 0
-        var primeFrames = 4_800
+        /// Held back before the first word plays; after that, only `rebufferFrames` after running dry.
+        var primeFrames = rebufferFrames
+        var started = false
         /// Enough is buffered, or nothing more is coming: play it.
         var playing = false
+
+        mutating func play() {
+            playing = true
+            started = true
+        }
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -289,12 +297,19 @@ private final class VoiceBuffer: Sendable {
             state.read = 0
             state.frames += samples
             state.frames.removeFirst(max(0, state.frames.count - Self.maxFrames))
-            if state.frames.count >= state.primeFrames { state.playing = true }
+            if state.frames.count >= (state.started ? Self.rebufferFrames : state.primeFrames) { state.play() }
         }
     }
 
     func finish() {
-        state.withLock { $0.playing = true }
+        state.withLock { state in
+            // A short utterance ends before it is primed: the silence keeps its first word for the voice app too.
+            if !state.started {
+                let missing = state.primeFrames - (state.frames.count - state.read)
+                state.frames.insert(contentsOf: repeatElement(0, count: max(0, missing)), at: state.read)
+            }
+            state.play()
+        }
     }
 
     func render(into output: UnsafeMutableBufferPointer<Float>) {

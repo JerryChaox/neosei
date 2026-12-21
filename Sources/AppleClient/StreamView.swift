@@ -12,6 +12,9 @@ struct StreamView: View {
     @AppStorage("fullPointerMode") private var fullMode = PointerMode.trackpad
     @AppStorage("splitPointerMode") private var splitMode = PointerMode.touch
     @State private var keyboardActive = false
+    #if os(iOS)
+    @State private var choosesVoiceKey = false
+    #endif
     /// The unlock pill's own password field has the keyboard.
     @State private var enteringPassword = false
     /// The bottom safe-area inset as it is without a keyboard, remembered while one is up.
@@ -76,6 +79,21 @@ struct StreamView: View {
             .onDisappear {
                 UIApplication.shared.isIdleTimerDisabled = false
                 OrientationController.shared.set(.portrait)
+            }
+            // Here, not on the microphone button the folding bar may take away. An alert: a confirmation dialog
+            // asked for from the Microphone Ready alert never showed.
+            .onChange(of: session.voiceKeyRequested) { _, requested in
+                guard requested else { return }
+                session.voiceKeyRequested = false
+                choosesVoiceKey = true
+            }
+            .alert("Voice Key", isPresented: $choosesVoiceKey) {
+                ForEach(VoiceKey.Key.allCases, id: \.self) { key in
+                    Button(key.title) { session.setVoiceKey(VoiceKey(key: key, trigger: session.hostVoiceKey?.trigger ?? .tap)) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("The key that starts the voice app on your Mac.")
             }
             #else
             .overlay {
@@ -991,7 +1009,6 @@ struct MicrophoneButton: View {
     @GestureState private var isTouching = false
     @State private var wasTalking = false
     @State private var offersInstall = false
-    @State private var choosesVoiceKey = false
 
     var body: some View {
         if session.hostMicrophoneReady != nil {
@@ -1038,18 +1055,11 @@ struct MicrophoneButton: View {
                 }
                 .alert("Microphone Ready", isPresented: Bindable(session).microphoneJustInstalled) {
                     if session.hostVoiceKey != nil {
-                        Button("Choose Voice Key…") { choosesVoiceKey = true }
+                        Button("Choose Voice Key…") { session.voiceKeyRequested = true }
                     }
                     Button("OK") {}
                 } message: {
                     Text("Hold to talk, or tap to keep it on.")
-                }
-                .confirmationDialog("Voice Key", isPresented: $choosesVoiceKey) {
-                    ForEach(VoiceKey.Key.allCases, id: \.self) { key in
-                        Button(key.title) { session.setVoiceKey(VoiceKey(key: key, trigger: session.hostVoiceKey?.trigger ?? .tap)) }
-                    }
-                } message: {
-                    Text("The key that starts the voice app on your Mac.")
                 }
         }
     }

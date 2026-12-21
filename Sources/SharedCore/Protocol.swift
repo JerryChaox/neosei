@@ -120,7 +120,7 @@ public enum MicrophoneFormat {
     public static let sampleRate = 24_000.0
 }
 
-/// The key that wakes the Mac's own voice app (Voxt, Superwhisper, macOS Dictation…), pressed by the host while
+/// The key that wakes the Mac's own voice app (Voxt, Superwhisper…), pressed by the host while
 /// the client's microphone is on.
 public struct VoiceKey: Codable, Sendable, Equatable {
     public enum Key: String, Codable, Sendable, CaseIterable {

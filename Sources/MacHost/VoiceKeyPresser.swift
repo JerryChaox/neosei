@@ -11,7 +11,15 @@ final class VoiceKeyPresser {
     private(set) var setting: VoiceKey
     /// What was pressed, so changing the setting mid-utterance still ends the press that began it.
     private var pressed: VoiceKey?
+    private var releasedAt: ContinuousClock.Instant?
     private let source = CGEventSource(stateID: .hidSystemState)
+
+    /// How long the next press should wait: a tap right after the last one reads as a double tap, or reaches a
+    /// voice app still busy with the last utterance, and every later tap would then start what it meant to stop.
+    var settleSeconds: Double {
+        guard let releasedAt else { return 0 }
+        return max(0, 1 - (ContinuousClock.now - releasedAt) / .seconds(1))
+    }
 
     init() {
         setting = UserDefaults.standard.data(forKey: Self.defaultsKey)
@@ -37,6 +45,7 @@ final class VoiceKeyPresser {
         self.pressed = nil
         if pressed.trigger == .tap { post(key, down: true) }
         post(key, down: false)
+        releasedAt = .now
     }
 
     private func post(_ key: VoiceKey.Key, down: Bool) {
