@@ -676,6 +676,8 @@ struct DeviceListView: View {
                 if phase == .active {
                     #if os(iOS)
                     tailscale.setPollingPaused(false)
+                    #else
+                    permissions.refresh()
                     #endif
                     directory.startBrowsing()
                     previews.refresh(macs)
@@ -874,7 +876,7 @@ struct DeviceListView: View {
                     .contentShape(.circle)
                     .glassEffect(.regular.interactive(), in: .circle)
                 #if os(macOS)
-                Button("This Mac", systemImage: "gearshape") {
+                Button("Settings", systemImage: "gearshape") {
                     withAnimation { showsHostSettings.toggle() }
                 }
                     .labelStyle(.iconOnly)
@@ -891,7 +893,7 @@ struct DeviceListView: View {
                     }
                     .contentShape(.circle)
                     .glassEffect(.regular.interactive(), in: .circle)
-                    .help("This Mac")
+                    .help("Settings")
                 #endif
             }
         }
@@ -900,10 +902,9 @@ struct DeviceListView: View {
     }
 
     #if os(macOS)
-    /// Orange while this Mac still lacks a permission it needs to be controlled; green while it is.
+    /// Orange while this Mac still lacks a permission it needs to be controlled.
     private var hostAttention: Color? {
-        if permissions.needsAttention { return .orange }
-        return host.connectedClientID == nil ? nil : .green
+        permissions.needsAttention ? .orange : nil
     }
     #endif
 

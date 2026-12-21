@@ -542,8 +542,11 @@ private struct PairingCard: View {
                     // The field is hidden behind the digits, so it offers no paste of its own: a code
                     // copied on the Mac arrives here through Universal Clipboard.
                     PasteButton(payloadType: String.self) { strings in
-                        guard let pasted = strings.first else { return }
-                        code = String(pasted.filter(\.isWholeNumber).prefix(Self.length))
+                        // Only a whole code: anything else (an address copied last) would spend an attempt.
+                        guard let pasted = strings.first?.filter({ !$0.isWhitespace }),
+                              pasted.count == Self.length, pasted.allSatisfy(\.isASCII), pasted.allSatisfy(\.isNumber)
+                        else { return }
+                        code = pasted
                     }
                     .labelStyle(.titleAndIcon)
                     .buttonBorderShape(.capsule)

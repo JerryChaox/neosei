@@ -138,12 +138,14 @@ struct HostSettings: View {
 
             updateButton
         }
-        .onAppear {
-            permissions.refresh()
-            host.refreshMicrophone()
-            launchAtLogin = SMAppService.mainApp.status == .enabled
-            address = HostAddress.preferred()
-            host.updates.checkIfDue()
+        .onAppear { host.updates.checkIfDue() }
+        .task {
+            // The main window's panel stays open for as long as the user likes: what changes outside
+            // Neosei (System Settings, the network) shows up here without reopening it.
+            while !Task.isCancelled {
+                refresh()
+                try? await Task.sleep(for: .seconds(2))
+            }
         }
     }
 
@@ -277,6 +279,13 @@ struct HostSettings: View {
             try? await Task.sleep(for: .seconds(1.2))
             flag.wrappedValue = false
         }
+    }
+
+    private func refresh() {
+        permissions.refresh()
+        host.refreshMicrophone()
+        launchAtLogin = SMAppService.mainApp.status == .enabled
+        address = HostAddress.preferred()
     }
 
     private func setLaunchAtLogin(_ enabled: Bool) {
