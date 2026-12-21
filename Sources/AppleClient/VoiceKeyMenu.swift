@@ -62,7 +62,8 @@ struct VoiceKeyEditor: View {
                     .frame(maxWidth: .infinity, minHeight: 160)
                     .contentShape(.rect)
                     .onTapGesture { typing = true }
-                TextField("", text: $typed)
+                // Vertical, so Return is typed rather than submitting and taking the keyboard away.
+                TextField("", text: $typed, axis: .vertical)
                     .focused($typing)
                     .keyboardType(.asciiCapable)
                     .textInputAutocapitalization(.never)
@@ -72,11 +73,7 @@ struct VoiceKeyEditor: View {
                     .onChange(of: typed) { _, text in
                         guard let char = text.last else { return }
                         typed = ""
-                        if let code = MacKeyCode.forCharacter[Character(char.lowercased())] { keyCode = code }
-                    }
-                    .onSubmit {
-                        keyCode = MacKeyCode.returnKey
-                        typing = true
+                        type(char)
                     }
                 Spacer()
             }
@@ -119,6 +116,28 @@ struct VoiceKeyEditor: View {
             typing = true
         }
     }
+
+    /// A character the keyboard typed, as the Mac key that types it: a capital or a shifted symbol adds ⇧.
+    private func type(_ typed: Character) {
+        // iOS's smart punctuation types ' as a curly quote.
+        let char: Character = typed == "‘" || typed == "’" ? "'" : typed
+        if char == "\n" {
+            keyCode = MacKeyCode.returnKey
+        } else if let code = MacKeyCode.forCharacter[char] {
+            keyCode = code
+        } else if let base = Self.unshifted[char] ?? (char.isUppercase ? Character(char.lowercased()) : nil),
+                  let code = MacKeyCode.forCharacter[base] {
+            keyCode = code
+            modifiers.insert(.shift)
+        }
+    }
+
+    /// Each symbol typed with ⇧, as the key under it; " may come as a curly quote.
+    private static let unshifted: [Character: Character] = [
+        "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
+        "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\", ":": ";", "\"": "'", "<": ",", ">": ".", "?": "/", "~": "`",
+        "“": "'", "”": "'",
+    ]
 
     /// Modifiers alone are pressed as the last of them, held with the rest.
     private var key: VoiceKey.Key? {

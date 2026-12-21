@@ -74,7 +74,7 @@ final class VoiceKeyPresser {
         guard let event = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: down) else { return }
         // Voice apps watch modifier changes, and tell left from right by the device bits.
         if Self.modifierFlags[keyCode] != nil { event.type = .flagsChanged }
-        event.flags = flags
+        event.flags = flags.union(InputInjector.intrinsicFlags(of: keyCode))
         event.post(tap: .cghidEventTap)
     }
 
