@@ -63,6 +63,9 @@ struct HostPopover: View {
             permissionRow("Screen", systemImage: "rectangle.dashed", granted: permissions.screen, action: permissions.requestScreen)
             permissionRow("Control", systemImage: "cursorarrow", granted: permissions.accessibility, action: permissions.requestAccessibility)
             permissionRow("Microphone", systemImage: "microphone", granted: host.microphoneReady, title: "Install", action: host.installMicrophone)
+            if host.microphoneReady {
+                VoiceKeyRow(host: host)
+            }
 
             Divider()
 

@@ -89,7 +89,7 @@ Every view in `MacHost` and `AppleClient` MUST follow these rules:
    - One floating circular Liquid Glass `+` button top-right. Context menu for Refresh / Remove.
    - Tapping the preview card transitions seamlessly into full-screen edge-to-edge `StreamView`.
 5. **Mac Menu Bar & Permissions Onboarding (`MacHost`)**:
-   - Compact glass popover: status dot + connected client name + Hosting toggle + live FPS/Mbps + 2 permission rows (`Screen`, `Control` with `Allow` button only if missing) + Quit.
+   - Compact glass popover, in groups split by dividers: status dot + connected client name + live FPS/Mbps + Hosting toggle, with the address and Disconnect; pairing code + Devices; permission rows (`Screen`, `Control`, `Microphone`, each with its button only while missing) and, once the microphone is installed, `Voice Key` (press the voice app's shortcut to set it, plus its trigger); Tailscale + Auto-Accept, Keep Awake, Open at Login, updates; Open Neosei + Quit.
    - **Onboarding Checklist Window**: Auto-opens on launch ONLY when Screen Recording or Accessibility is missing. Compact Liquid Glass checklist with clickable `Allow` buttons (calling system API + opening exact `x-apple.systempreferences` Privacy pane), live 1s polling that animates rows to green checkmarks, a `Relaunch` button if Screen Recording was just granted, and auto-dismiss when all granted. Zero filler paragraphs.
 
 ## Hardware Test Rig

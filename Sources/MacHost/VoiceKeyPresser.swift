@@ -1,18 +1,19 @@
 import CoreGraphics
 import Foundation
+import Observation
 import SharedCore
 
 /// Presses the key that wakes the Mac's own voice app: once as the client starts talking, and again (or lets go)
 /// once its last word has played.
-@MainActor
+@MainActor @Observable
 final class VoiceKeyPresser {
     private static let defaultsKey = "neosei.voiceKey"
 
     private(set) var setting: VoiceKey
     /// What was pressed, so changing the setting mid-utterance still ends the press that began it.
-    private var pressed: VoiceKey?
-    private var releasedAt: ContinuousClock.Instant?
-    private let source = CGEventSource(stateID: .hidSystemState)
+    @ObservationIgnored private var pressed: VoiceKey?
+    @ObservationIgnored private var releasedAt: ContinuousClock.Instant?
+    @ObservationIgnored private let source = CGEventSource(stateID: .hidSystemState)
 
     /// How long the next press should wait: a tap right after the last one reads as a double tap, or reaches a
     /// voice app still busy with the last utterance, and every later tap would then start what it meant to stop.

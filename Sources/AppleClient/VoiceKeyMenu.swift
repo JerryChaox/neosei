@@ -91,7 +91,7 @@ struct VoiceKeyEditor: View {
                     .disabled(key == nil)
                 }
                 ToolbarItemGroup(placement: .keyboard) {
-                    ForEach(Self.modifierKeys, id: \.keyCode) { modifier in
+                    ForEach(VoiceKey.Key.modifierKeys, id: \.keyCode) { modifier in
                         Toggle(modifier.symbol, isOn: Binding(
                             get: { modifiers.contains(modifier.modifier) },
                             set: { if $0 { modifiers.insert(modifier.modifier) } else { modifiers.remove(modifier.modifier) } }
@@ -142,13 +142,13 @@ struct VoiceKeyEditor: View {
     /// Modifiers alone are pressed as the last of them, held with the rest.
     private var key: VoiceKey.Key? {
         if let keyCode { return VoiceKey.Key(keyCode: keyCode, modifiers: modifiers) }
-        guard let last = Self.modifierKeys.last(where: { modifiers.contains($0.modifier) }) else { return nil }
+        guard let last = VoiceKey.Key.modifierKeys.last(where: { modifiers.contains($0.modifier) }) else { return nil }
         return VoiceKey.Key(keyCode: last.keyCode, modifiers: modifiers.subtracting(last.modifier))
     }
 
     private func load() {
         guard let current = session.hostVoiceKey?.key, !VoiceKey.Key.presets.contains(current) else { return }
-        if let alone = Self.modifierKeys.first(where: { $0.keyCode == current.keyCode }) {
+        if let alone = VoiceKey.Key.modifierKeys.first(where: { $0.keyCode == current.keyCode }) {
             modifiers = current.modifiers.union(alone.modifier)
         } else {
             modifiers = current.modifiers
@@ -156,28 +156,11 @@ struct VoiceKeyEditor: View {
         }
     }
 
-    /// In the order a Mac writes them, each with the left-hand key that holds it.
-    static let modifierKeys: [(modifier: KeyModifiers, symbol: String, name: String, keyCode: UInt16)] = [
-        (.control, "⌃", "Control", 59), (.option, "⌥", "Option", 58), (.shift, "⇧", "Shift", 56), (.command, "⌘", "Command", 55),
-    ]
-
-    static let functionKeys: [UInt16] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111]
     /// What the iPhone's keyboard can't type.
-    private static let moreKeys: [UInt16] = [MacKeyCode.escape, MacKeyCode.tab] + functionKeys
+    private static let moreKeys: [UInt16] = [MacKeyCode.escape, MacKeyCode.tab] + VoiceKey.Key.functionKeys
 }
 
-@MainActor extension VoiceKey.Key {
-    var title: String {
-        switch self {
-        case .fn: "Fn"
-        case .rightOption: "Right Option"
-        case .leftOption: "Left Option"
-        case .rightCommand: "Right Command"
-        case .rightControl: "Right Control"
-        default: shortcut
-        }
-    }
-
+extension VoiceKey.Key {
     var symbol: String {
         switch self {
         case .fn: "globe"
@@ -187,18 +170,5 @@ struct VoiceKeyEditor: View {
         default: "keyboard"
         }
     }
-
-    /// As a Mac menu writes it, such as ⌃⌥Space.
-    var shortcut: String {
-        VoiceKeyEditor.modifierKeys.filter { modifiers.contains($0.modifier) }.map(\.symbol).joined() + (Self.names[keyCode] ?? "")
-    }
-
-    static let names: [UInt16: String] = {
-        var names: [UInt16: String] = [49: "Space", 36: "Return", 48: "Tab", 53: "Escape", 63: "Fn"]
-        for (char, code) in MacKeyCode.forCharacter where char != " " { names[code] = char.uppercased() }
-        for (number, code) in VoiceKeyEditor.functionKeys.enumerated() { names[code] = "F\(number + 1)" }
-        for modifier in VoiceKeyEditor.modifierKeys { names[modifier.keyCode] = modifier.symbol }
-        return names
-    }()
 }
 #endif
