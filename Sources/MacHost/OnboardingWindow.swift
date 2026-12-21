@@ -19,6 +19,7 @@ final class Permissions {
     private static let checkpointLifetime: TimeInterval = 120
 
     var allGranted: Bool { screen && accessibility }
+    var needsAttention: Bool { !allGranted || needsRelaunch }
 
     init() {
         let activeAt = UserDefaults.standard.double(forKey: Self.checkpointKey)

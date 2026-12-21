@@ -538,9 +538,20 @@ private struct PairingCard: View {
                     .contentShape(.rect)
                     .onTapGesture { focused = true }
                     .modifier(Shake(phase: shakes))
-                Button("Cancel", action: onCancel)
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 16) {
+                    // The field is hidden behind the digits, so it offers no paste of its own: a code
+                    // copied on the Mac arrives here through Universal Clipboard.
+                    PasteButton(payloadType: String.self) { strings in
+                        guard let pasted = strings.first else { return }
+                        code = String(pasted.filter(\.isWholeNumber).prefix(Self.length))
+                    }
+                    .labelStyle(.titleAndIcon)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
+                    Button("Cancel", action: onCancel)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .padding(28)

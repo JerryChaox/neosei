@@ -41,6 +41,9 @@ struct NeoseiApp: App {
         }
         #if os(macOS)
         .defaultSize(width: 1280, height: 800)
+        .commands {
+            CommandGroup(replacing: .appSettings) { HostSettingsCommand() }
+        }
         #endif
 
         #if os(macOS)

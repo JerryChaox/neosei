@@ -571,6 +571,24 @@ final class MacDirectory {
     }
 }
 
+#if os(macOS)
+extension FocusedValues {
+    /// The home stage's side panel for this Mac as a host; absent while a Mac is open.
+    @Entry var hostSettingsShown: Binding<Bool>?
+}
+
+/// Settings… (⌘,) in the app menu: from a menu item it works wherever focus is, even inside the panel.
+struct HostSettingsCommand: View {
+    @FocusedValue(\.hostSettingsShown) private var shown
+
+    var body: some View {
+        Button("Settings…") { withAnimation { shown?.wrappedValue.toggle() } }
+            .keyboardShortcut(",")
+            .disabled(shown == nil)
+    }
+}
+#endif
+
 struct DeviceListView: View {
     let directory: MacDirectory
     let previews: PreviewFetcher
@@ -588,6 +606,10 @@ struct DeviceListView: View {
     @Environment(\.scenePhase) private var scenePhase
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
+    #else
+    @Environment(HostServer.self) private var host
+    @Environment(Permissions.self) private var permissions
+    @SceneStorage("neosei.showsHostSettings") private var showsHostSettings = false
     #endif
 
     private var tailscale: EmbeddedTailscale { .shared }
@@ -694,6 +716,15 @@ struct DeviceListView: View {
             .animation(.spring(duration: 0.4, bounce: 0.2), value: tailscale.state)
             .animation(.spring(duration: 0.35, bounce: 0.15), value: dismissedTailscalePrompt)
             #if os(macOS)
+            .inspector(isPresented: $showsHostSettings) {
+                ScrollView {
+                    HostSettings(host: host, permissions: permissions)
+                        .padding(16)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .inspectorColumnWidth(min: 260, ideal: 280, max: 340)
+            }
+            .focusedSceneValue(\.hostSettingsShown, $showsHostSettings)
             .toolbar(removing: .title)
             .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
             #endif
@@ -842,11 +873,39 @@ struct DeviceListView: View {
                     .frame(width: 44, height: 44)
                     .contentShape(.circle)
                     .glassEffect(.regular.interactive(), in: .circle)
+                #if os(macOS)
+                Button("This Mac", systemImage: "gearshape") {
+                    withAnimation { showsHostSettings.toggle() }
+                }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .font(.title3.weight(.medium))
+                    .frame(width: 44, height: 44)
+                    .overlay(alignment: .topTrailing) {
+                        if let color = hostAttention {
+                            Circle()
+                                .fill(color)
+                                .frame(width: 7, height: 7)
+                                .offset(x: -9, y: 9)
+                        }
+                    }
+                    .contentShape(.circle)
+                    .glassEffect(.regular.interactive(), in: .circle)
+                    .help("This Mac")
+                #endif
             }
         }
         .padding(.horizontal, metrics.edge)
         .padding(.top, metrics.chromeTop)
     }
+
+    #if os(macOS)
+    /// Orange while this Mac still lacks a permission it needs to be controlled; green while it is.
+    private var hostAttention: Color? {
+        if permissions.needsAttention { return .orange }
+        return host.connectedClientID == nil ? nil : .green
+    }
+    #endif
 
     /// True with no Mac at all, or once one with a Tailscale route has been probed and is unreachable:
     /// the device has no active system/Clash Tailscale VPN and could benefit from built-in tsnet.

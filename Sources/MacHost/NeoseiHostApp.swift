@@ -8,6 +8,32 @@ struct HostPopover: View {
     let host: HostServer
     let permissions: Permissions
     @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HostSettings(host: host, permissions: permissions)
+
+            Divider()
+
+            HStack {
+                Button("Open Neosei") {
+                    openWindow(id: "main")
+                    NSApplication.shared.activate()
+                }
+                Spacer()
+                Button("Quit") { NSApplication.shared.terminate(nil) }
+                    .keyboardShortcut("q")
+            }
+        }
+        .padding(14)
+        .frame(width: 240)
+    }
+}
+
+/// This Mac as a host, shared by the menu bar popover and the main window's side panel.
+struct HostSettings: View {
+    let host: HostServer
+    let permissions: Permissions
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var address = HostAddress.preferred()
     @State private var copied = false
@@ -39,13 +65,45 @@ struct HostPopover: View {
                     .toggleStyle(.switch)
             }
 
-            HStack {
-                if let address {
-                    addressChip(address)
+            if host.connectedClientID != nil {
+                Button("Disconnect", action: host.disconnect)
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+            }
+
+            if permissions.needsAttention {
+                Divider()
+                if !permissions.screen {
+                    attentionRow("Screen", systemImage: "rectangle.dashed", button: "Allow", action: permissions.requestScreen)
                 }
-                Spacer()
-                if host.connectedClientID != nil {
-                    Button("Disconnect", action: host.disconnect)
+                if !permissions.accessibility {
+                    attentionRow("Control", systemImage: "cursorarrow", button: "Allow", action: permissions.requestAccessibility)
+                }
+                if permissions.allGranted, permissions.needsRelaunch {
+                    attentionRow("Screen", systemImage: "rectangle.dashed", button: "Relaunch", action: permissions.relaunch)
+                }
+            }
+
+            Divider()
+
+            pairingRow
+            if let address {
+                addressRow(address)
+            }
+            if !host.trust.trustedClients.isEmpty {
+                DeviceList(host: host)
+                    .padding(.top, 4)
+            }
+
+            Divider()
+
+            if host.microphoneReady {
+                VoiceKeyRow(host: host)
+            } else {
+                HStack {
+                    Label("Voice Input", systemImage: "microphone")
+                    Spacer()
+                    Button("Install", action: host.installMicrophone)
                         .buttonStyle(.glass)
                         .controlSize(.small)
                 }
@@ -53,80 +111,33 @@ struct HostPopover: View {
 
             Divider()
 
-            pairingRow
-            if !host.trust.trustedClients.isEmpty {
-                DeviceList(host: host)
-            }
-
-            Divider()
-
-            permissionRow("Screen", systemImage: "rectangle.dashed", granted: permissions.screen, action: permissions.requestScreen)
-            permissionRow("Control", systemImage: "cursorarrow", granted: permissions.accessibility, action: permissions.requestAccessibility)
-            permissionRow("Microphone", systemImage: "microphone", granted: host.microphoneReady, title: "Install", action: host.installMicrophone)
-            if host.microphoneReady {
-                VoiceKeyRow(host: host)
-            }
-
-            Divider()
-
-            HStack {
-                Toggle(isOn: Binding(
-                    get: { tailscale.isEnabled },
-                    set: { $0 ? host.startEmbeddedTailscale() : tailscale.stop() }
-                )) {
-                    HStack(spacing: 4) {
-                        Text("Tailscale")
-                        InfoButton("About Tailscale", "Neosei reaches this Mac from anywhere without it. Turn it on to also take connections through your [Tailscale](https://tailscale.com) network. With **Auto-Accept**, your devices on **the same Tailscale account** as this Mac connect without a code or your approval, here or through the Tailscale app. Each still shows under Devices.")
-                    }
+            switchRow(Binding(
+                get: { tailscale.isEnabled },
+                set: { $0 ? host.startEmbeddedTailscale() : tailscale.stop() }
+            )) {
+                HStack(spacing: 4) {
+                    Text("Tailscale")
+                    InfoButton("About Tailscale", "Neosei reaches this Mac from anywhere without it. Turn it on to also take connections through your [Tailscale](https://tailscale.com) network. With **Auto-Accept**, your devices on **the same Tailscale account** as this Mac connect without a code or your approval, here or through the Tailscale app. Each still shows under Devices.")
                 }
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-                    .fixedSize()
-                Spacer(minLength: 4)
-                Toggle("Auto-Accept", isOn: Binding(
+            }
+            if tailscale.isEnabled {
+                tailscaleStatus
+                switchRow(Binding(
                     get: { host.trust.trustSameTailscaleAccount },
                     set: { host.trust.trustSameTailscaleAccount = $0 }
-                ))
-                    .toggleStyle(.checkbox)
-                    .controlSize(.small)
-                    .font(.callout)
-                    .fixedSize()
+                )) { Text("Auto-Accept") }
             }
-            tailscaleStatus
-
-            Toggle("Keep Awake", isOn: Binding(
-                get: { host.power.keepAwakeEnabled },
-                set: { host.power.keepAwakeEnabled = $0 }
-            ))
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-
-            Toggle("Open at Login", isOn: Binding(get: { launchAtLogin }, set: setLaunchAtLogin))
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-
-            updateButton
 
             Divider()
 
-            HStack {
-                Button("Open Neosei") {
-                    openWindow(id: "main")
-                    NSApplication.shared.activate()
-                }
-                Spacer()
-                if !permissions.allGranted || permissions.needsRelaunch {
-                    Button("Setup…") {
-                        openWindow(id: OnboardingView.windowID)
-                        NSApplication.shared.activate()
-                    }
-                }
-                Button("Quit") { NSApplication.shared.terminate(nil) }
-                    .keyboardShortcut("q")
-            }
+            switchRow(Binding(
+                get: { host.power.keepAwakeEnabled },
+                set: { host.power.keepAwakeEnabled = $0 }
+            )) { Text("Keep Awake") }
+            switchRow(Binding(get: { launchAtLogin }, set: setLaunchAtLogin)) { Text("Open at Login") }
+
+            updateButton
         }
-        .padding(14)
-        .frame(width: 240)
         .onAppear {
             permissions.refresh()
             host.refreshMicrophone()
@@ -212,28 +223,50 @@ struct HostPopover: View {
             .frame(width: 6, height: 6)
     }
 
+    /// The code a new device types, or pastes: a copy here lands on a nearby iPhone through Universal Clipboard.
     private var pairingRow: some View {
         let code = host.trust.pairingCode
         return HStack(spacing: 8) {
-            Image(systemName: codeCopied ? "checkmark" : "key")
+            Image(systemName: "key")
                 .foregroundStyle(.secondary)
                 .frame(width: 18)
-                .contentTransition(.symbolEffect(.replace))
-            Button {
-                copy(code, flag: $codeCopied)
-            } label: {
-                Text("\(code.prefix(3)) \(code.suffix(3))")
-                    .font(.title3.monospacedDigit().bold())
-                    .contentTransition(.numericText())
-            }
-            .buttonStyle(.plain)
+            Text("\(code.prefix(3)) \(code.suffix(3))")
+                .font(.title3.monospacedDigit().bold())
+                .contentTransition(.numericText())
+                .textSelection(.enabled)
             Spacer()
-            Button("Rotate", systemImage: "arrow.clockwise") {
+            copyButton(code, copied: $codeCopied)
+            Button("New Code", systemImage: "arrow.clockwise") {
                 withAnimation { host.trust.rotatePairingCode() }
             }
             .labelStyle(.iconOnly)
             .buttonStyle(.borderless)
+            .help("New Code")
         }
+    }
+
+    private func addressRow(_ address: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "network")
+                .foregroundStyle(.secondary)
+                .frame(width: 18)
+            Text(address)
+                .font(.callout.monospaced())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            Spacer()
+            copyButton(address, copied: $copied)
+        }
+    }
+
+    private func copyButton(_ text: String, copied: Binding<Bool>) -> some View {
+        Button(copied.wrappedValue ? "Copied" : "Copy", systemImage: copied.wrappedValue ? "checkmark" : "doc.on.doc") {
+            copy(text, flag: copied)
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.borderless)
+        .contentTransition(.symbolEffect(.replace))
+        .help("Copy")
     }
 
     private func copy(_ text: String, flag: Binding<Bool>) {
@@ -244,22 +277,6 @@ struct HostPopover: View {
             try? await Task.sleep(for: .seconds(1.2))
             flag.wrappedValue = false
         }
-    }
-
-    private func addressChip(_ address: String) -> some View {
-        Button {
-            copy(address, flag: $copied)
-        } label: {
-            Label(address, systemImage: copied ? "checkmark" : "doc.on.doc")
-                .font(.caption.monospaced())
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(.quaternary, in: .capsule)
-                .contentTransition(.symbolEffect(.replace))
-        }
-        .buttonStyle(.plain)
-        .fixedSize()
     }
 
     private func setLaunchAtLogin(_ enabled: Bool) {
@@ -282,21 +299,29 @@ struct HostPopover: View {
 
     private var statusColor: Color {
         guard host.isHosting else { return .secondary }
-        return host.connectedClientName == nil ? .orange : .green
+        return .green
     }
 
-    private func permissionRow(_ title: String, systemImage: String, granted: Bool, title buttonTitle: String = "Allow", action: @escaping () -> Void) -> some View {
+    private func attentionRow(_ title: LocalizedStringKey, systemImage: String, button: LocalizedStringKey, action: @escaping () -> Void) -> some View {
         HStack {
             Label(title, systemImage: systemImage)
+                .foregroundStyle(.orange)
             Spacer()
-            if granted {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-            } else {
-                Button(buttonTitle, action: action)
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
-            }
+            Button(button, action: action)
+                .buttonStyle(.glassProminent)
+                .tint(.orange)
+                .controlSize(.small)
+        }
+    }
+
+    private func switchRow<Label: View>(_ isOn: Binding<Bool>, @ViewBuilder label: () -> Label) -> some View {
+        HStack {
+            label()
+            Spacer()
+            Toggle(isOn: isOn, label: label)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
         }
     }
 }
