@@ -242,7 +242,7 @@ final class InputInjector {
 
     /// Flags a real keyboard sets on the key itself. Without them ⌃ + arrow from a hardware keyboard never
     /// reaches Mission Control or switches Spaces.
-    private static func intrinsicFlags(of key: CGKeyCode) -> CGEventFlags {
+    static func intrinsicFlags(of key: CGKeyCode) -> CGEventFlags {
         switch key {
         case 123...126: [.maskSecondaryFn, .maskNumericPad]
         case 96...101, 103, 105...107, 109, 111, 113...122, 64, 79, 80, 90: .maskSecondaryFn // F1–F20, Help, Home, End, Page Up/Down, ⌦

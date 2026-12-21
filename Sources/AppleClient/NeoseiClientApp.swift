@@ -41,6 +41,9 @@ struct NeoseiApp: App {
         }
         #if os(macOS)
         .defaultSize(width: 1280, height: 800)
+        .commands {
+            CommandGroup(replacing: .appSettings) { HostSettingsCommand() }
+        }
         #endif
 
         #if os(macOS)
@@ -135,15 +138,17 @@ private struct RootView: View {
     @State private var directory = MacDirectory()
     @State private var previews = PreviewFetcher()
     @State private var activeMac: MacEntry?
+    @State private var pairingCode: String?
 
     var body: some View {
         ZStack {
             if let mac = activeMac {
-                StreamView(mac: mac, directory: directory) { exit(mac) }
+                StreamView(mac: mac, directory: directory, pairingCode: pairingCode) { exit(mac) }
                     .id(mac.id)
                     .transition(.scale(scale: 0.94).combined(with: .opacity))
             } else {
-                DeviceListView(directory: directory, previews: previews) { mac in
+                DeviceListView(directory: directory, previews: previews) { mac, code in
+                    pairingCode = code
                     withAnimation(.spring(duration: 0.4)) { activeMac = mac }
                 }
                 .transition(.opacity)

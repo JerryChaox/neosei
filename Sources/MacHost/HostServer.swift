@@ -395,6 +395,8 @@ final class HostServer {
             microphone.receive(pcm)
         case .installMicrophone:
             installMicrophone()
+        case let .setVoiceKey(key):
+            setVoiceKey(key)
         case let .setCursorVisible(visible):
             cursorVisible = visible
             pipeline?.setCursorVisible(visible)
@@ -417,7 +419,8 @@ final class HostServer {
             isLocked: power.isScreenLocked,
             keepAwake: power.keepAwakeEnabled,
             macAddress: power.primaryMACAddress,
-            microphoneReady: microphoneReady
+            microphoneReady: microphoneReady,
+            voiceKey: microphone.voiceKey.setting
         )
     }
 
@@ -425,6 +428,14 @@ final class HostServer {
 
     func refreshMicrophone() {
         microphoneReady = microphone.isReady
+    }
+
+    /// The key this Mac presses for its own voice app while a client's microphone is on.
+    var voiceKey: VoiceKey { microphone.voiceKey.setting }
+
+    func setVoiceKey(_ key: VoiceKey) {
+        microphone.voiceKey.set(key)
+        session?.send(hostState)
     }
 
     func installMicrophone() {

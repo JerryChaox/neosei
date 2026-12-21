@@ -19,7 +19,7 @@ final class UpdateChecker {
     private static let retryInterval: TimeInterval = 60 * 60
     private static let lastCheckKey = "updateLastCheck"
     private static let latestVersionKey = "updateLatestVersion"
-    private static let currentVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
+    static let currentVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
 
     init() {
         // An update found before the last quit stays on offer without spending another request.

@@ -12,6 +12,10 @@ struct StreamView: View {
     @AppStorage("fullPointerMode") private var fullMode = PointerMode.trackpad
     @AppStorage("splitPointerMode") private var splitMode = PointerMode.touch
     @State private var keyboardActive = false
+    #if os(iOS)
+    @State private var choosesVoiceKey = false
+    @State private var editsVoiceKey = false
+    #endif
     /// The unlock pill's own password field has the keyboard.
     @State private var enteringPassword = false
     /// The bottom safe-area inset as it is without a keyboard, remembered while one is up.
@@ -39,6 +43,7 @@ struct StreamView: View {
     init(
         mac: MacEntry,
         directory: MacDirectory,
+        pairingCode: String? = nil,
         onLearnedMacAddress: ((String, String) -> Void)? = nil,
         onExit: @escaping () -> Void
     ) {
@@ -59,7 +64,8 @@ struct StreamView: View {
             onUpdatedTailscaleHosts: { hostID, hostName, hosts in
                 directory.recordTailscaleHosts(hosts, forHostID: hostID, hostName: hostName)
             },
-            onLearnedMacAddress: learnedMacAddress
+            onLearnedMacAddress: learnedMacAddress,
+            pairingCode: pairingCode
         ))
     }
 
@@ -77,6 +83,26 @@ struct StreamView: View {
                 UIApplication.shared.isIdleTimerDisabled = false
                 OrientationController.shared.set(.portrait)
             }
+            // Here, not on the microphone button the folding bar may take away. An alert: a confirmation dialog
+            // asked for from the Microphone Ready alert never showed.
+            .onChange(of: session.voiceKeyPrompt) { _, prompt in
+                guard let prompt else { return }
+                session.voiceKeyPrompt = nil
+                switch prompt {
+                case .keys: choosesVoiceKey = true
+                case .custom: editsVoiceKey = true
+                }
+            }
+            .alert("Voice Key", isPresented: $choosesVoiceKey) {
+                ForEach(VoiceKey.Key.presets, id: \.self) { key in
+                    Button(key.title) { session.setVoiceKey(VoiceKey(key: key, trigger: session.hostVoiceKey?.trigger ?? .tap)) }
+                }
+                Button("Custom…") { session.voiceKeyPrompt = .custom }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("The key that starts the voice app on your Mac.")
+            }
+            .sheet(isPresented: $editsVoiceKey) { VoiceKeyEditor(session: session) }
             #else
             .overlay {
                 if !isExiting { status }
@@ -514,9 +540,21 @@ private struct PairingCard: View {
                     .contentShape(.rect)
                     .onTapGesture { focused = true }
                     .modifier(Shake(phase: shakes))
-                Button("Cancel", action: onCancel)
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 16) {
+                    // The field is hidden behind the digits, so it offers no paste of its own: a code
+                    // copied on the Mac arrives here through Universal Clipboard.
+                    PasteButton(payloadType: String.self) { strings in
+                        // Only a whole code: a stray number would spend one of the host's few attempts.
+                        guard let pasted = strings.first.flatMap(PairingInvite.code(in:)) else { return }
+                        code = pasted
+                    }
+                    .labelStyle(.titleAndIcon)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
+                    Button("Cancel", action: onCancel)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .padding(28)
@@ -997,6 +1035,17 @@ struct MicrophoneButton: View {
             Image(systemName: session.isTalking ? "microphone.fill" : "microphone")
                 .contentTransition(.symbolEffect(.replace))
                 .foregroundStyle(session.isTalking ? AnyShapeStyle(.orange) : AnyShapeStyle(.primary))
+                .overlay(alignment: .bottomTrailing) {
+                    // The Mac is holding this key for the voice app while the microphone is on.
+                    if session.isTalking, let key = session.hostVoiceKey?.key {
+                        Image(systemName: key.symbol)
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.orange)
+                            .offset(x: 9, y: 4)
+                            .transition(.scale.combined(with: .opacity))
+                    }
+                }
+                .animation(.spring(duration: 0.25), value: session.isTalking)
                 .frame(width: size.width, height: size.height)
                 .contentShape(.rect)
                 .gesture(
@@ -1025,6 +1074,9 @@ struct MicrophoneButton: View {
                     Text("To hear this \(UIDevice.current.model), your Mac will ask for its password once.")
                 }
                 .alert("Microphone Ready", isPresented: Bindable(session).microphoneJustInstalled) {
+                    if session.hostVoiceKey != nil {
+                        Button("Choose Voice Key…") { session.voiceKeyPrompt = .keys }
+                    }
                     Button("OK") {}
                 } message: {
                     Text("Hold to talk, or tap to keep it on.")

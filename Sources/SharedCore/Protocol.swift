@@ -83,7 +83,7 @@ public enum PointerAction: String, Codable, Sendable {
     case pinch
 }
 
-public struct KeyModifiers: OptionSet, Codable, Sendable, Equatable {
+public struct KeyModifiers: OptionSet, Codable, Sendable, Hashable {
     public let rawValue: UInt32
     public init(rawValue: UInt32) { self.rawValue = rawValue }
 
@@ -120,6 +120,50 @@ public enum MicrophoneFormat {
     public static let sampleRate = 24_000.0
 }
 
+/// The key that wakes the Mac's own voice app (Voxt, Superwhisper…), pressed by the host while
+/// the client's microphone is on.
+public struct VoiceKey: Codable, Sendable, Equatable {
+    /// A Mac key (virtual key code) with the modifiers held around it. A modifier key on its own is a key too:
+    /// voice apps often listen for one, and tell its side apart.
+    public struct Key: Codable, Sendable, Hashable {
+        public var keyCode: UInt16
+        public var modifiers: KeyModifiers
+
+        public init(keyCode: UInt16, modifiers: KeyModifiers = []) {
+            self.keyCode = keyCode
+            self.modifiers = modifiers
+        }
+
+        public static let fn = Key(keyCode: 63)
+        public static let rightOption = Key(keyCode: 61)
+        public static let leftOption = Key(keyCode: 58)
+        public static let rightCommand = Key(keyCode: 54)
+        public static let rightControl = Key(keyCode: 62)
+        public static let presets: [Key] = [.fn, .rightOption, .leftOption, .rightCommand, .rightControl]
+    }
+
+    /// How the voice app reads its key: a tap starts it and another ends it, or it listens while the key is held.
+    public enum Trigger: String, Codable, Sendable, CaseIterable {
+        case tap, hold
+    }
+
+    /// nil: the microphone wakes nothing.
+    public var key: Key?
+    public var trigger: Trigger
+
+    public init(key: Key? = nil, trigger: Trigger = .tap) {
+        self.key = key
+        self.trigger = trigger
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        // A key or trigger from a newer peer reads as none, not as a failed message.
+        key = (try? container.decodeIfPresent(Key.self, forKey: .key)) ?? nil
+        trigger = (try? container.decodeIfPresent(Trigger.self, forKey: .trigger)) ?? .tap
+    }
+}
+
 public enum ControlMessage: Codable, Sendable, Equatable {
     case authChallenge(hostID: String, hostName: String, nonce: Data, ephemeralPublicKey: Data)
     case authResponse(clientID: String, clientName: String, publicKey: Data, ephemeralPublicKey: Data, signature: Data, autoTrustProof: Data?, pairingCode: String?, requestApproval: Bool? = nil, platform: String? = nil)
@@ -140,11 +184,14 @@ public enum ControlMessage: Codable, Sendable, Equatable {
     case powerAction(PowerAction)
     case unlockSession(password: String)
     /// `microphoneReady` is nil from a host that can't take a microphone, and false until its audio driver is installed.
-    case hostState(isLocked: Bool, keepAwake: Bool, macAddress: String?, microphoneReady: Bool? = nil)
+    /// `voiceKey` is nil from a host that can't press one.
+    case hostState(isLocked: Bool, keepAwake: Bool, macAddress: String?, microphoneReady: Bool? = nil, voiceKey: VoiceKey? = nil)
     /// A chunk of the client's voice in `MicrophoneFormat`; an empty one ends the utterance.
     case microphone(Data)
     /// Asks for the audio driver, which the host installs once an administrator password is typed on its screen.
     case installMicrophone
+    /// Sent only to a host whose `hostState` carries a `voiceKey`.
+    case setVoiceKey(VoiceKey)
 }
 
 // MARK: - Media Packet Header (20 bytes, big-endian)

@@ -75,8 +75,12 @@ final class ClientSession {
     /// a lost connection doesn't uninstall anything.
     private(set) var hostMicrophoneReady: Bool?
     private(set) var isTalking = false
+    /// The key the Mac presses for its own voice app while the microphone is on; nil from a host that can't.
+    private(set) var hostVoiceKey: VoiceKey?
     /// Set when the driver arrives during the session, until the user has been told how to talk.
     var microphoneJustInstalled = false
+    /// What the stream view should open to choose the voice key: the controls that ask for it may be gone by then.
+    var voiceKeyPrompt: VoiceKeyPrompt?
     @ObservationIgnored private let microphone = MicrophoneCapture()
     #endif
     private(set) var resolvedHostID: String?
@@ -106,6 +110,9 @@ final class ClientSession {
     /// Set once the host accepts our identity; the control channel is encrypted from then on.
     @ObservationIgnored private var mediaCipher: SessionCipher?
     @ObservationIgnored private var pairingCode: String?
+    /// The code came from a copied invite, not from the user: it may be stale by now (used on another
+    /// device, or replaced on the Mac), and a code turns off the host's approval and same-account paths.
+    @ObservationIgnored private var invitedCode = false
     @ObservationIgnored private var helloSent = false
     /// True after a stream was established, until the user or host ends it deliberately.
     @ObservationIgnored private var autoReconnect = false
@@ -123,8 +130,11 @@ final class ClientSession {
         candidatesProvider: (@MainActor () -> [MacRouteCandidate])? = nil,
         onResolvedIdentity: (@MainActor (String, String, MacTarget) -> Void)? = nil,
         onUpdatedTailscaleHosts: (@MainActor (String, String, [String]) -> Void)? = nil,
-        onLearnedMacAddress: (@MainActor (String, String) -> Void)? = nil
+        onLearnedMacAddress: (@MainActor (String, String) -> Void)? = nil,
+        pairingCode: String? = nil
     ) {
+        self.pairingCode = pairingCode
+        self.invitedCode = pairingCode != nil
         self.activeTarget = target
         self.activeRoute = initialRoute
         self.candidatesProvider = candidatesProvider ?? { [MacRouteCandidate(route: initialRoute, target: target)] }
@@ -252,6 +262,12 @@ final class ClientSession {
     func installMicrophone() {
         guard helloSent else { return }
         control?.send(.installMicrophone)
+    }
+
+    func setVoiceKey(_ key: VoiceKey) {
+        guard helloSent, hostVoiceKey != nil else { return }
+        hostVoiceKey = key
+        control?.send(.setVoiceKey(key))
     }
 
     func stopTalking() {
@@ -517,12 +533,20 @@ final class ClientSession {
         case let .accepted(cipher):
             mediaCipher = cipher
             pairingCode = nil
+            invitedCode = false
             sendHelloIfReady()
         case let .awaitingApproval(hostName):
             autoReconnect = false
             reconnectTask?.cancel()
             connectionState = .awaitingApproval(hostName: hostName)
         case let .rejected(hostName, invalidCode):
+            if invalidCode, invitedCode {
+                // Try once as an uninvited device, which the host may let in on its own or ask about.
+                invitedCode = false
+                pairingCode = nil
+                startAttempt(.connecting)
+                return
+            }
             autoReconnect = false
             reconnectTask?.cancel()
             teardown()
@@ -557,10 +581,11 @@ final class ClientSession {
             learn(macAddress: macAddress)
             syncLocalClipboardToHost()
             startClipboardMonitoring()
-        case let .hostState(isLocked, keepAwake, macAddress, microphoneReady):
+        case let .hostState(isLocked, keepAwake, macAddress, microphoneReady, voiceKey):
             #if os(iOS)
             if hostMicrophoneReady == false, microphoneReady == true { microphoneJustInstalled = true }
             hostMicrophoneReady = microphoneReady
+            hostVoiceKey = voiceKey
             #endif
             if hostIsLocked, !isLocked { lockedFromHere = false }
             hostIsLocked = isLocked
@@ -586,7 +611,7 @@ final class ClientSession {
             connectionState = .sessionBusy(hostName: hostName, activeClientName: activeClientName)
         case let .ping(nonce, sentAtUs):
             control?.send(.pong(nonce: nonce, clientSentAtUs: sentAtUs, serverReceivedAtUs: Self.nowUs))
-        case .hello, .input, .requestIDR, .requestPreview, .previewFrame, .setCursorVisible, .authChallenge, .authResponse, .authResult, .powerAction, .unlockSession, .microphone, .installMicrophone:
+        case .hello, .input, .requestIDR, .requestPreview, .previewFrame, .setCursorVisible, .authChallenge, .authResponse, .authResult, .powerAction, .unlockSession, .microphone, .installMicrophone, .setVoiceKey:
             break
         }
     }

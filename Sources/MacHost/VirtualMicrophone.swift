@@ -13,10 +13,12 @@ final class VirtualMicrophone {
     private nonisolated static let installedDriver = "/Library/Audio/Plug-Ins/HAL/NeoseiMicrophone.driver"
     private static let previousInputKey = "neosei.microphone.previousInput"
 
+    let voiceKey = VoiceKeyPresser()
     private let voice = VoiceBuffer()
     private var converter = VoiceConverter()
     private var feed: (device: AudioObjectID, proc: AudioDeviceIOProcID)?
     private var stopTask: Task<Void, Never>?
+    private var pressTask: Task<Void, Never>?
     private var installing = false
 
     init() {
@@ -35,10 +37,17 @@ final class VirtualMicrophone {
         stopTask?.cancel()
         guard !pcm.isEmpty else {
             voice.finish()
-            // Long enough for whatever is still buffered to be heard.
             stopTask = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(VoiceBuffer.maxSeconds + 0.2))
-                if !Task.isCancelled { self?.stopFeed() }
+                // Whatever is still buffered is heard before the voice app is told the user is done.
+                let deadline = ContinuousClock.now + .seconds(VoiceBuffer.maxSeconds + VoiceBuffer.maxLeadSeconds)
+                while !Task.isCancelled, self?.voice.isDrained == false, ContinuousClock.now < deadline {
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled, let self else { return }
+                pressTask?.cancel()
+                voiceKey.release()
+                stopFeed()
             }
             return
         }
@@ -49,6 +58,8 @@ final class VirtualMicrophone {
     /// The session is over: the Mac gets its own microphone back.
     func endSession() {
         stopTask?.cancel()
+        pressTask?.cancel()
+        voiceKey.release()
         stopFeed()
         restoreDefaultInput()
     }
@@ -60,7 +71,10 @@ final class VirtualMicrophone {
         guard let device = Self.device(uid: Self.feedUID), let mic = Self.device(uid: Self.micUID) else { return false }
         var proc: AudioDeviceIOProcID?
         let voice = voice
-        voice.reset()
+        // A voice app opens the default input as its key goes down, and reads that input's format first: a switch
+        // just before can crash it (Voxt). The key waits for the switch to settle, and the first word for the app.
+        let keyDelay = max(Self.defaultInput == mic ? 0 : 0.35, voiceKey.settleSeconds)
+        voice.reset(primeSeconds: voiceKey.setting.key == nil ? 0.1 : min(keyDelay + 0.4, VoiceBuffer.maxLeadSeconds))
         converter = VoiceConverter()
         // @Sendable: without it the block is main-actor isolated, and traps on Core Audio's thread.
         let status = AudioDeviceCreateIOProcIDWithBlock(&proc, device, nil) { @Sendable _, _, _, output, _ in
@@ -80,6 +94,10 @@ final class VirtualMicrophone {
         }
         feed = (device, proc)
         makeDefaultInput(mic)
+        pressTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(keyDelay))
+            if !Task.isCancelled { self?.voiceKey.press() }
+        }
         return true
     }
 
@@ -245,20 +263,34 @@ final class VirtualMicrophone {
 /// so it waits rather than drops, up to `maxSeconds`.
 private final class VoiceBuffer: Sendable {
     static let maxSeconds = 1.0
-    private static let primeFrames = 4_800 // 100 ms at 48 kHz
+    /// The longest lead a voice key asks for before the first word: the key's own wait plus the voice app's start.
+    static let maxLeadSeconds = 1.4
     private static let maxFrames = Int(maxSeconds * 48_000)
+    private static let rebufferFrames = 4_800 // 100 ms at 48 kHz
 
     private struct State {
         var frames: [Float] = []
         var read = 0
+        /// Held back before the first word plays; after that, only `rebufferFrames` after running dry.
+        var primeFrames = rebufferFrames
+        var started = false
         /// Enough is buffered, or nothing more is coming: play it.
         var playing = false
+
+        mutating func play() {
+            playing = true
+            started = true
+        }
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
 
-    func reset() {
-        state.withLock { $0 = State() }
+    func reset(primeSeconds: Double) {
+        state.withLock { $0 = State(primeFrames: Int(primeSeconds * 48_000)) }
+    }
+
+    var isDrained: Bool {
+        state.withLock { $0.read >= $0.frames.count }
     }
 
     func append(_ samples: [Float]) {
@@ -266,13 +298,22 @@ private final class VoiceBuffer: Sendable {
             state.frames.removeFirst(state.read)
             state.read = 0
             state.frames += samples
-            state.frames.removeFirst(max(0, state.frames.count - Self.maxFrames))
-            if state.frames.count >= Self.primeFrames { state.playing = true }
+            // Before the first word plays, the lead is held on top of the jitter allowance, not out of it.
+            let limit = Self.maxFrames + (state.started ? 0 : state.primeFrames)
+            state.frames.removeFirst(max(0, state.frames.count - limit))
+            if state.frames.count >= (state.started ? Self.rebufferFrames : state.primeFrames) { state.play() }
         }
     }
 
     func finish() {
-        state.withLock { $0.playing = true }
+        state.withLock { state in
+            // A short utterance ends before it is primed: the silence keeps its first word for the voice app too.
+            if !state.started {
+                let missing = state.primeFrames - (state.frames.count - state.read)
+                state.frames.insert(contentsOf: repeatElement(0, count: max(0, missing)), at: state.read)
+            }
+            state.play()
+        }
     }
 
     func render(into output: UnsafeMutableBufferPointer<Float>) {

@@ -131,6 +131,7 @@ struct ControlBar: View {
             ) {
                 session.isMuted.toggle()
             }
+            VoiceKeyMenu(session: session)
             DisplayScalePicker(session: session)
             if includesAll {
                 Picker("Pointer", selection: $mode) {
