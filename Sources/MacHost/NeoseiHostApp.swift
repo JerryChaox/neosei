@@ -21,6 +21,7 @@ struct HostPopover: View {
                     NSApplication.shared.activate()
                 }
                 Spacer()
+                UpdateButton(updates: host.updates)
                 Button("Quit") { NSApplication.shared.terminate(nil) }
                     .keyboardShortcut("q")
             }
@@ -113,7 +114,7 @@ struct HostSettings: View {
             )) {
                 HStack(spacing: 4) {
                     Text("Tailscale")
-                    InfoButton("About Tailscale", "Neosei reaches this Mac from anywhere without it. Turn it on to also take connections through your [Tailscale](https://tailscale.com) network. With **Auto-Accept**, your devices on **the same Tailscale account** as this Mac connect without a code or your approval, here or through the Tailscale app. Each still shows under Devices.")
+                    InfoButton("About Tailscale", "Neosei reaches this Mac from anywhere without it. Turn it on to also take connections through your [Tailscale](https://tailscale.com) network. With **Auto-Detect**, your devices on **the same Tailscale account** as this Mac connect without a code or your approval, here or through the Tailscale app. Each still shows under Devices.")
                 }
             }
             if tailscale.isEnabled {
@@ -121,7 +122,7 @@ struct HostSettings: View {
                 switchRow(Binding(
                     get: { host.trust.trustSameTailscaleAccount },
                     set: { host.trust.trustSameTailscaleAccount = $0 }
-                )) { Text("Auto-Accept") }
+                )) { Text("Auto-Detect") }
             }
 
             Divider()
@@ -131,8 +132,6 @@ struct HostSettings: View {
                 set: { host.power.keepAwakeEnabled = $0 }
             )) { Text("Keep Awake") }
             switchRow(Binding(get: { launchAtLogin }, set: setLaunchAtLogin)) { Text("Open at Login") }
-
-            updateButton
         }
         .onAppear { host.updates.checkIfDue() }
         .task {
@@ -142,25 +141,6 @@ struct HostSettings: View {
                 refresh()
                 try? await Task.sleep(for: .seconds(2))
             }
-        }
-    }
-
-    @ViewBuilder
-    private var updateButton: some View {
-        switch host.updates.state {
-        case let .available(version):
-            Button("Update v\(version)", action: host.updates.openDownload)
-                .buttonStyle(.glass)
-                .controlSize(.small)
-        case .upToDate:
-            Text("Up to Date")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        case .idle, .checking:
-            Button("Check for Updates", action: host.updates.checkForUpdates)
-                .buttonStyle(.borderless)
-                .controlSize(.small)
-                .disabled(host.updates.state == .checking)
         }
     }
 
@@ -239,7 +219,14 @@ struct HostSettings: View {
                 }
             }
             Spacer()
-            copyButton(PairingInvite.text(address: address, code: code), copied: $codeCopied)
+            Button(codeCopied ? "Copied" : "Copy", systemImage: codeCopied ? "checkmark" : "doc.on.doc") {
+                PairingInvite.copy(address: address, code: code)
+                flash($codeCopied)
+            }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
+            .contentTransition(.symbolEffect(.replace))
+            .help("Copy")
             Button("New Code", systemImage: "arrow.clockwise") {
                 withAnimation { host.trust.rotatePairingCode() }
             }
@@ -249,19 +236,13 @@ struct HostSettings: View {
         }
     }
 
-    private func copyButton(_ text: String, copied: Binding<Bool>) -> some View {
-        Button(copied.wrappedValue ? "Copied" : "Copy", systemImage: copied.wrappedValue ? "checkmark" : "doc.on.doc") {
-            copy(text, flag: copied)
-        }
-        .labelStyle(.iconOnly)
-        .buttonStyle(.borderless)
-        .contentTransition(.symbolEffect(.replace))
-        .help("Copy")
-    }
-
     private func copy(_ text: String, flag: Binding<Bool>) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+        flash(flag)
+    }
+
+    private func flash(_ flag: Binding<Bool>) {
         flag.wrappedValue = true
         Task {
             try? await Task.sleep(for: .seconds(1.2))
@@ -319,6 +300,31 @@ struct HostSettings: View {
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.mini)
+        }
+    }
+}
+
+/// A corner of its own: the running version, which checks when clicked, and a green Update once there is one.
+struct UpdateButton: View {
+    let updates: UpdateChecker
+
+    var body: some View {
+        switch updates.state {
+        case let .available(version):
+            Button("Update to \(version)", systemImage: "arrow.down.circle.fill", action: updates.openDownload)
+                .buttonStyle(.glassProminent)
+                .tint(.green)
+                .controlSize(.small)
+        case .checking:
+            ProgressView()
+                .controlSize(.small)
+        case .idle, .upToDate:
+            let upToDate = updates.state == .upToDate
+            Button("v\(UpdateChecker.currentVersion)", systemImage: upToDate ? "checkmark" : "arrow.triangle.2.circlepath", action: updates.checkForUpdates)
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .foregroundStyle(.secondary)
+                .help(upToDate ? "Up to Date" : "Check for Updates")
         }
     }
 }

@@ -127,8 +127,10 @@ final class ClientSession {
         candidatesProvider: (@MainActor () -> [MacRouteCandidate])? = nil,
         onResolvedIdentity: (@MainActor (String, String, MacTarget) -> Void)? = nil,
         onUpdatedTailscaleHosts: (@MainActor (String, String, [String]) -> Void)? = nil,
-        onLearnedMacAddress: (@MainActor (String, String) -> Void)? = nil
+        onLearnedMacAddress: (@MainActor (String, String) -> Void)? = nil,
+        pairingCode: String? = nil
     ) {
+        self.pairingCode = pairingCode
         self.activeTarget = target
         self.activeRoute = initialRoute
         self.candidatesProvider = candidatesProvider ?? { [MacRouteCandidate(route: initialRoute, target: target)] }

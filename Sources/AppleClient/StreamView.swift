@@ -43,6 +43,7 @@ struct StreamView: View {
     init(
         mac: MacEntry,
         directory: MacDirectory,
+        pairingCode: String? = nil,
         onLearnedMacAddress: ((String, String) -> Void)? = nil,
         onExit: @escaping () -> Void
     ) {
@@ -63,7 +64,8 @@ struct StreamView: View {
             onUpdatedTailscaleHosts: { hostID, hostName, hosts in
                 directory.recordTailscaleHosts(hosts, forHostID: hostID, hostName: hostName)
             },
-            onLearnedMacAddress: learnedMacAddress
+            onLearnedMacAddress: learnedMacAddress,
+            pairingCode: pairingCode
         ))
     }
 

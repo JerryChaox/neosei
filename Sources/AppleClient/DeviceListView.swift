@@ -592,7 +592,8 @@ struct HostSettingsCommand: View {
 struct DeviceListView: View {
     let directory: MacDirectory
     let previews: PreviewFetcher
-    let onConnect: (MacEntry) -> Void
+    /// Opens a Mac, presenting a pairing code when one came with it.
+    let onConnect: (MacEntry, String?) -> Void
 
     @State private var showAddSheet = false
     @State private var showTailscale = false
@@ -602,6 +603,9 @@ struct DeviceListView: View {
     @State private var unlockSetup: UnlockSetup?
     @State private var sawNeedsLogin = false
     @State private var focusedID: MacEntry.ID?
+    @State private var copiedInvite = false
+    /// The clipboard change last offered and then pasted or dismissed: an invite is offered once.
+    @AppStorage("neosei.handledInviteChange") private var handledInviteChange = -1
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     #if os(iOS)
@@ -703,6 +707,18 @@ struct DeviceListView: View {
                     }
                 }
             }
+            .task(id: scenePhase) {
+                // Reading the clipboard's change count and types asks no permission; its content is read
+                // only through the system Paste button.
+                guard scenePhase == .active else { return }
+                while !Task.isCancelled {
+                    let offered = PairingInvite.changeCount != handledInviteChange && PairingInvite.isOnPasteboard
+                    if offered != copiedInvite {
+                        withAnimation(.spring(duration: 0.35)) { copiedInvite = offered }
+                    }
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            }
             .onChange(of: tailscale.state) { _, newState in
                 switch newState {
                 case .needsLogin:
@@ -724,6 +740,13 @@ struct DeviceListView: View {
                         .padding(16)
                 }
                 .scrollBounceBehavior(.basedOnSize)
+                .safeAreaInset(edge: .bottom) {
+                    HStack {
+                        Spacer()
+                        UpdateButton(updates: host.updates)
+                    }
+                    .padding(12)
+                }
                 .inspectorColumnWidth(min: 260, ideal: 280, max: 340)
             }
             .focusedSceneValue(\.hostSettingsShown, $showsHostSettings)
@@ -772,7 +795,7 @@ struct DeviceListView: View {
             activeClientName: previews.activeClients[mac.id],
             image: previews.image(for: mac)
         ) {
-            onConnect(mac)
+            onConnect(mac, nil)
         }
         .contextMenu {
             let macAddress = directory.macAddress(for: mac)
@@ -825,6 +848,34 @@ struct DeviceListView: View {
             // Give the Mac time to wake / lock / drop off the network before re-probing its card.
             try? await Task.sleep(for: action == .sleep ? .seconds(5) : .seconds(1.5))
             previews.refresh(mac)
+        }
+    }
+
+    private func handleInvite() {
+        handledInviteChange = PairingInvite.changeCount
+        withAnimation(.spring(duration: 0.35)) { copiedInvite = false }
+    }
+
+    /// Adds the Mac a pasted invite names, unless it is already here, and opens it with the invite's code.
+    private func addCopiedMac(_ text: String) {
+        handleInvite()
+        guard let address = PairingInvite.address(in: text) else {
+            showToast("Copied Mac", succeeded: false)
+            return
+        }
+        if entry(at: address) == nil {
+            directory.add(name: "", host: address)
+        }
+        guard let mac = entry(at: address) else { return }
+        onConnect(mac, PairingInvite.code(in: text))
+    }
+
+    private func entry(at address: String) -> MacEntry? {
+        directory.allEntries.first { mac in
+            mac.candidates.contains { candidate in
+                if case let .address(host, _) = candidate.target { return host.caseInsensitiveCompare(address) == .orderedSame }
+                return false
+            }
         }
     }
 
@@ -902,9 +953,11 @@ struct DeviceListView: View {
     }
 
     #if os(macOS)
-    /// Orange while this Mac still lacks a permission it needs to be controlled.
+    /// Orange while this Mac still lacks a permission it needs to be controlled; else green while an update waits.
     private var hostAttention: Color? {
-        permissions.needsAttention ? .orange : nil
+        if permissions.needsAttention { return .orange }
+        if case .available = host.updates.state { return .green }
+        return nil
     }
     #endif
 
@@ -931,6 +984,34 @@ struct DeviceListView: View {
             .fixedSize()
             .glassEffect(.regular, in: .capsule)
             .shadow(color: .black.opacity(0.25), radius: 18, y: 8)
+            .padding(.bottom, 24)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if copiedInvite {
+            HStack(spacing: 10) {
+                Image(systemName: "desktopcomputer")
+                    .font(.subheadline.weight(.semibold))
+                Text("Copied Mac")
+                    .font(.subheadline.weight(.medium))
+                PasteButton(payloadType: String.self) { strings in
+                    Task { @MainActor in addCopiedMac(strings.first ?? "") }
+                }
+                .labelStyle(.titleOnly)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
+                Button("Dismiss", systemImage: "xmark") { handleInvite() }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(.circle)
+            }
+            .padding(.leading, 16)
+            .padding(.trailing, 10)
+            .padding(.vertical, 8)
+            .fixedSize()
+            .glassEffect(.regular.interactive(), in: .capsule)
+            .shadow(color: .black.opacity(0.28), radius: 20, y: 10)
             .padding(.bottom, 24)
             .transition(.move(edge: .bottom).combined(with: .opacity))
         } else if case let .needsLogin(url) = tailscale.state, !dismissedTailscalePrompt {
@@ -1417,27 +1498,6 @@ private struct AmbientBackdrop: View {
         }
         .animation(.easeInOut(duration: 0.6), value: image)
         .ignoresSafeArea()
-    }
-}
-
-/// What a Mac's Copy puts on the clipboard: its address and pairing code together, so one copy serves
-/// both places a new device asks: Add Mac takes the address out of the paste, the code card the code.
-enum PairingInvite {
-    static func text(address: String?, code: String) -> String {
-        [address, code].compactMap(\.self).joined(separator: " ")
-    }
-
-    static func code(in text: String) -> String? {
-        let tokens = text.split(whereSeparator: \.isWhitespace).map(String.init)
-        return (tokens + [tokens.joined()]).first(where: isCode)
-    }
-
-    static func address(in text: String) -> String? {
-        text.split(whereSeparator: \.isWhitespace).map(String.init).first { !isCode($0) }
-    }
-
-    private static func isCode(_ token: String) -> Bool {
-        token.count == 6 && token.allSatisfy { $0.isASCII && $0.isNumber }
     }
 }
 
