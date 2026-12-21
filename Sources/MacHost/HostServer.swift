@@ -395,6 +395,9 @@ final class HostServer {
             microphone.receive(pcm)
         case .installMicrophone:
             installMicrophone()
+        case let .setVoiceKey(key):
+            microphone.voiceKey.set(key)
+            source.send(hostState)
         case let .setCursorVisible(visible):
             cursorVisible = visible
             pipeline?.setCursorVisible(visible)
@@ -417,7 +420,8 @@ final class HostServer {
             isLocked: power.isScreenLocked,
             keepAwake: power.keepAwakeEnabled,
             macAddress: power.primaryMACAddress,
-            microphoneReady: microphoneReady
+            microphoneReady: microphoneReady,
+            voiceKey: microphone.voiceKey.setting
         )
     }
 

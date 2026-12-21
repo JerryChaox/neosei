@@ -13,10 +13,12 @@ final class VirtualMicrophone {
     private nonisolated static let installedDriver = "/Library/Audio/Plug-Ins/HAL/NeoseiMicrophone.driver"
     private static let previousInputKey = "neosei.microphone.previousInput"
 
+    let voiceKey = VoiceKeyPresser()
     private let voice = VoiceBuffer()
     private var converter = VoiceConverter()
     private var feed: (device: AudioObjectID, proc: AudioDeviceIOProcID)?
     private var stopTask: Task<Void, Never>?
+    private var pressTask: Task<Void, Never>?
     private var installing = false
 
     init() {
@@ -35,10 +37,17 @@ final class VirtualMicrophone {
         stopTask?.cancel()
         guard !pcm.isEmpty else {
             voice.finish()
-            // Long enough for whatever is still buffered to be heard.
             stopTask = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(VoiceBuffer.maxSeconds + 0.2))
-                if !Task.isCancelled { self?.stopFeed() }
+                // Whatever is still buffered is heard before the voice app is told the user is done.
+                let deadline = ContinuousClock.now + .seconds(VoiceBuffer.maxSeconds)
+                while !Task.isCancelled, self?.voice.isDrained == false, ContinuousClock.now < deadline {
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled, let self else { return }
+                pressTask?.cancel()
+                voiceKey.release()
+                stopFeed()
             }
             return
         }
@@ -49,6 +58,8 @@ final class VirtualMicrophone {
     /// The session is over: the Mac gets its own microphone back.
     func endSession() {
         stopTask?.cancel()
+        pressTask?.cancel()
+        voiceKey.release()
         stopFeed()
         restoreDefaultInput()
     }
@@ -60,7 +71,10 @@ final class VirtualMicrophone {
         guard let device = Self.device(uid: Self.feedUID), let mic = Self.device(uid: Self.micUID) else { return false }
         var proc: AudioDeviceIOProcID?
         let voice = voice
-        voice.reset()
+        // A voice app opens the default input as its key goes down, and reads that input's format first: a switch
+        // just before can crash it (Voxt). The key waits for the switch to settle, and the first word for the app.
+        let keyDelay = Self.defaultInput == mic ? 0 : 0.35
+        voice.reset(primeSeconds: voiceKey.setting.key == nil ? 0.1 : keyDelay + 0.4)
         converter = VoiceConverter()
         // @Sendable: without it the block is main-actor isolated, and traps on Core Audio's thread.
         let status = AudioDeviceCreateIOProcIDWithBlock(&proc, device, nil) { @Sendable _, _, _, output, _ in
@@ -80,6 +94,10 @@ final class VirtualMicrophone {
         }
         feed = (device, proc)
         makeDefaultInput(mic)
+        pressTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(keyDelay))
+            if !Task.isCancelled { self?.voiceKey.press() }
+        }
         return true
     }
 
@@ -245,20 +263,24 @@ final class VirtualMicrophone {
 /// so it waits rather than drops, up to `maxSeconds`.
 private final class VoiceBuffer: Sendable {
     static let maxSeconds = 1.0
-    private static let primeFrames = 4_800 // 100 ms at 48 kHz
     private static let maxFrames = Int(maxSeconds * 48_000)
 
     private struct State {
         var frames: [Float] = []
         var read = 0
+        var primeFrames = 4_800
         /// Enough is buffered, or nothing more is coming: play it.
         var playing = false
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
 
-    func reset() {
-        state.withLock { $0 = State() }
+    func reset(primeSeconds: Double) {
+        state.withLock { $0 = State(primeFrames: Int(primeSeconds * 48_000)) }
+    }
+
+    var isDrained: Bool {
+        state.withLock { $0.read >= $0.frames.count }
     }
 
     func append(_ samples: [Float]) {
@@ -267,7 +289,7 @@ private final class VoiceBuffer: Sendable {
             state.read = 0
             state.frames += samples
             state.frames.removeFirst(max(0, state.frames.count - Self.maxFrames))
-            if state.frames.count >= Self.primeFrames { state.playing = true }
+            if state.frames.count >= state.primeFrames { state.playing = true }
         }
     }
 

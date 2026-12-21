@@ -131,6 +131,7 @@ struct ControlBar: View {
             ) {
                 session.isMuted.toggle()
             }
+            VoiceKeyMenu(session: session)
             DisplayScalePicker(session: session)
             if includesAll {
                 Picker("Pointer", selection: $mode) {
@@ -301,6 +302,61 @@ private struct ControlBarButtonStyle: ButtonStyle {
             .frame(width: size.width, height: size.height)
             .background { Circle().fill(.primary.opacity(configuration.isPressed ? 0.16 : 0)) }
             .contentShape(.rect)
+    }
+}
+/// The key the Mac presses for its own voice app (Voxt, Superwhisper…) while the microphone is on.
+struct VoiceKeyMenu: View {
+    let session: ClientSession
+
+    var body: some View {
+        if session.hostMicrophoneReady == true, let current = session.hostVoiceKey {
+            Menu {
+                Picker("Key", selection: Binding(
+                    get: { current.key },
+                    set: { session.setVoiceKey(VoiceKey(key: $0, trigger: current.trigger)) }
+                )) {
+                    Text("None").tag(VoiceKey.Key?.none)
+                    ForEach(VoiceKey.Key.allCases, id: \.self) { key in
+                        Label(key.title, systemImage: key.symbol).tag(Optional(key))
+                    }
+                }
+                .pickerStyle(.inline)
+                if current.key != nil {
+                    Picker("Trigger", selection: Binding(
+                        get: { current.trigger },
+                        set: { session.setVoiceKey(VoiceKey(key: current.key, trigger: $0)) }
+                    )) {
+                        Text("Tap to Start and Stop").tag(VoiceKey.Trigger.tap)
+                        Text("Hold While Talking").tag(VoiceKey.Trigger.hold)
+                    }
+                    .pickerStyle(.inline)
+                }
+            } label: {
+                Label("Voice Key", systemImage: "waveform")
+                Text(current.key?.title ?? "None")
+            }
+        }
+    }
+}
+
+extension VoiceKey.Key {
+    var title: String {
+        switch self {
+        case .fn: "Fn"
+        case .rightOption: "Right Option"
+        case .leftOption: "Left Option"
+        case .rightCommand: "Right Command"
+        case .rightControl: "Right Control"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .fn: "globe"
+        case .rightOption, .leftOption: "option"
+        case .rightCommand: "command"
+        case .rightControl: "control"
+        }
     }
 }
 #endif

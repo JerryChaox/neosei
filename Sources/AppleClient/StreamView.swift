@@ -991,12 +991,24 @@ struct MicrophoneButton: View {
     @GestureState private var isTouching = false
     @State private var wasTalking = false
     @State private var offersInstall = false
+    @State private var choosesVoiceKey = false
 
     var body: some View {
         if session.hostMicrophoneReady != nil {
             Image(systemName: session.isTalking ? "microphone.fill" : "microphone")
                 .contentTransition(.symbolEffect(.replace))
                 .foregroundStyle(session.isTalking ? AnyShapeStyle(.orange) : AnyShapeStyle(.primary))
+                .overlay(alignment: .bottomTrailing) {
+                    // The Mac is holding this key for the voice app while the microphone is on.
+                    if session.isTalking, let key = session.hostVoiceKey?.key {
+                        Image(systemName: key.symbol)
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.orange)
+                            .offset(x: 9, y: 4)
+                            .transition(.scale.combined(with: .opacity))
+                    }
+                }
+                .animation(.spring(duration: 0.25), value: session.isTalking)
                 .frame(width: size.width, height: size.height)
                 .contentShape(.rect)
                 .gesture(
@@ -1025,9 +1037,19 @@ struct MicrophoneButton: View {
                     Text("To hear this \(UIDevice.current.model), your Mac will ask for its password once.")
                 }
                 .alert("Microphone Ready", isPresented: Bindable(session).microphoneJustInstalled) {
+                    if session.hostVoiceKey != nil {
+                        Button("Choose Voice Key…") { choosesVoiceKey = true }
+                    }
                     Button("OK") {}
                 } message: {
                     Text("Hold to talk, or tap to keep it on.")
+                }
+                .confirmationDialog("Voice Key", isPresented: $choosesVoiceKey) {
+                    ForEach(VoiceKey.Key.allCases, id: \.self) { key in
+                        Button(key.title) { session.setVoiceKey(VoiceKey(key: key, trigger: session.hostVoiceKey?.trigger ?? .tap)) }
+                    }
+                } message: {
+                    Text("The key that starts the voice app on your Mac.")
                 }
         }
     }

@@ -75,6 +75,8 @@ final class ClientSession {
     /// a lost connection doesn't uninstall anything.
     private(set) var hostMicrophoneReady: Bool?
     private(set) var isTalking = false
+    /// The key the Mac presses for its own voice app while the microphone is on; nil from a host that can't.
+    private(set) var hostVoiceKey: VoiceKey?
     /// Set when the driver arrives during the session, until the user has been told how to talk.
     var microphoneJustInstalled = false
     @ObservationIgnored private let microphone = MicrophoneCapture()
@@ -252,6 +254,12 @@ final class ClientSession {
     func installMicrophone() {
         guard helloSent else { return }
         control?.send(.installMicrophone)
+    }
+
+    func setVoiceKey(_ key: VoiceKey) {
+        guard helloSent, hostVoiceKey != nil else { return }
+        hostVoiceKey = key
+        control?.send(.setVoiceKey(key))
     }
 
     func stopTalking() {
@@ -557,10 +565,11 @@ final class ClientSession {
             learn(macAddress: macAddress)
             syncLocalClipboardToHost()
             startClipboardMonitoring()
-        case let .hostState(isLocked, keepAwake, macAddress, microphoneReady):
+        case let .hostState(isLocked, keepAwake, macAddress, microphoneReady, voiceKey):
             #if os(iOS)
             if hostMicrophoneReady == false, microphoneReady == true { microphoneJustInstalled = true }
             hostMicrophoneReady = microphoneReady
+            hostVoiceKey = voiceKey
             #endif
             if hostIsLocked, !isLocked { lockedFromHere = false }
             hostIsLocked = isLocked
@@ -586,7 +595,7 @@ final class ClientSession {
             connectionState = .sessionBusy(hostName: hostName, activeClientName: activeClientName)
         case let .ping(nonce, sentAtUs):
             control?.send(.pong(nonce: nonce, clientSentAtUs: sentAtUs, serverReceivedAtUs: Self.nowUs))
-        case .hello, .input, .requestIDR, .requestPreview, .previewFrame, .setCursorVisible, .authChallenge, .authResponse, .authResult, .powerAction, .unlockSession, .microphone, .installMicrophone:
+        case .hello, .input, .requestIDR, .requestPreview, .previewFrame, .setCursorVisible, .authChallenge, .authResponse, .authResult, .powerAction, .unlockSession, .microphone, .installMicrophone, .setVoiceKey:
             break
         }
     }
