@@ -110,6 +110,9 @@ final class ClientSession {
     /// Set once the host accepts our identity; the control channel is encrypted from then on.
     @ObservationIgnored private var mediaCipher: SessionCipher?
     @ObservationIgnored private var pairingCode: String?
+    /// The code came from a copied invite, not from the user: it may be stale by now (used on another
+    /// device, or replaced on the Mac), and a code turns off the host's approval and same-account paths.
+    @ObservationIgnored private var invitedCode = false
     @ObservationIgnored private var helloSent = false
     /// True after a stream was established, until the user or host ends it deliberately.
     @ObservationIgnored private var autoReconnect = false
@@ -131,6 +134,7 @@ final class ClientSession {
         pairingCode: String? = nil
     ) {
         self.pairingCode = pairingCode
+        self.invitedCode = pairingCode != nil
         self.activeTarget = target
         self.activeRoute = initialRoute
         self.candidatesProvider = candidatesProvider ?? { [MacRouteCandidate(route: initialRoute, target: target)] }
@@ -529,12 +533,20 @@ final class ClientSession {
         case let .accepted(cipher):
             mediaCipher = cipher
             pairingCode = nil
+            invitedCode = false
             sendHelloIfReady()
         case let .awaitingApproval(hostName):
             autoReconnect = false
             reconnectTask?.cancel()
             connectionState = .awaitingApproval(hostName: hostName)
         case let .rejected(hostName, invalidCode):
+            if invalidCode, invitedCode {
+                // Try once as an uninvited device, which the host may let in on its own or ask about.
+                invitedCode = false
+                pairingCode = nil
+                startAttempt(.connecting)
+                return
+            }
             autoReconnect = false
             reconnectTask?.cancel()
             teardown()

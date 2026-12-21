@@ -605,7 +605,7 @@ struct DeviceListView: View {
     @State private var focusedID: MacEntry.ID?
     @State private var copiedInvite = false
     /// The clipboard change last offered and then pasted or dismissed: an invite is offered once.
-    @AppStorage("neosei.handledInviteChange") private var handledInviteChange = -1
+    @State private var handledInviteChange = -1
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     #if os(iOS)

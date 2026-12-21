@@ -49,12 +49,21 @@ enum PairingInvite {
     }
 
     #if os(macOS)
-    @MainActor private static var copiedHere: Int?
+    /// Kept across launches: the invite stays on the clipboard after a Relaunch or an update.
+    @MainActor private static var copiedHere: Int? {
+        get { UserDefaults.standard.object(forKey: "neosei.inviteCopiedHere") as? Int }
+        set { UserDefaults.standard.set(newValue, forKey: "neosei.inviteCopiedHere") }
+    }
 
+    /// Only an invite with an address is one a device can add; without one it is just the code.
     @MainActor static func copy(address: String?, code: String) {
         let text = text(address: address, code: code)
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
+        guard address != nil else {
+            pasteboard.setString(text, forType: .string)
+            return
+        }
         pasteboard.declareTypes([.string, .init(pasteboardType)], owner: nil)
         pasteboard.setString(text, forType: .string)
         pasteboard.setString(text, forType: .init(pasteboardType))

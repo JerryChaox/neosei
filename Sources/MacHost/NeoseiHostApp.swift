@@ -312,7 +312,8 @@ struct UpdateButton: View {
         switch updates.state {
         case let .available(version):
             Button("Update to \(version)", systemImage: "arrow.down.circle.fill", action: updates.openDownload)
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
                 .tint(.green)
                 .controlSize(.small)
         case .checking:
