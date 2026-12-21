@@ -171,6 +171,60 @@ p {
   background: var(--surface);
 }
 
+/* Store badges: Apple's own App Store badge, and two drawn to match it */
+
+.badges {
+  gap: 10px;
+}
+
+.badge-art {
+  display: inline-flex;
+  transition: opacity 0.2s ease;
+}
+
+.badge-art img {
+  height: 48px;
+  width: auto;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 48px;
+  padding: 0 14px 0 10px;
+  border: 1px solid #a6a6a6;
+  border-radius: 8px;
+  background: #000;
+  color: #fff;
+  text-align: left;
+  text-decoration: none;
+  transition: opacity 0.2s ease;
+}
+
+.badge img {
+  border-radius: 6.5px;
+}
+
+.badge span {
+  font-size: 20px;
+  font-weight: 500;
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+}
+
+.badge small {
+  display: block;
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+.badge:hover,
+.badge-art:hover {
+  opacity: 0.82;
+}
+
 .note {
   font-size: 14px;
   color: var(--muted);
