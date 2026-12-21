@@ -39,7 +39,7 @@ final class VirtualMicrophone {
             voice.finish()
             stopTask = Task { [weak self] in
                 // Whatever is still buffered is heard before the voice app is told the user is done.
-                let deadline = ContinuousClock.now + .seconds(VoiceBuffer.maxSeconds)
+                let deadline = ContinuousClock.now + .seconds(VoiceBuffer.maxSeconds + VoiceBuffer.maxLeadSeconds)
                 while !Task.isCancelled, self?.voice.isDrained == false, ContinuousClock.now < deadline {
                     try? await Task.sleep(for: .milliseconds(50))
                 }
@@ -74,7 +74,7 @@ final class VirtualMicrophone {
         // A voice app opens the default input as its key goes down, and reads that input's format first: a switch
         // just before can crash it (Voxt). The key waits for the switch to settle, and the first word for the app.
         let keyDelay = max(Self.defaultInput == mic ? 0 : 0.35, voiceKey.settleSeconds)
-        voice.reset(primeSeconds: voiceKey.setting.key == nil ? 0.1 : keyDelay + 0.4)
+        voice.reset(primeSeconds: voiceKey.setting.key == nil ? 0.1 : min(keyDelay + 0.4, VoiceBuffer.maxLeadSeconds))
         converter = VoiceConverter()
         // @Sendable: without it the block is main-actor isolated, and traps on Core Audio's thread.
         let status = AudioDeviceCreateIOProcIDWithBlock(&proc, device, nil) { @Sendable _, _, _, output, _ in
@@ -262,7 +262,9 @@ final class VirtualMicrophone {
 /// Absorbs network jitter between the control channel and the audio thread. A late word is still worth hearing,
 /// so it waits rather than drops, up to `maxSeconds`.
 private final class VoiceBuffer: Sendable {
-    static let maxSeconds = 1.5
+    static let maxSeconds = 1.0
+    /// The longest lead a voice key asks for before the first word: the key's own wait plus the voice app's start.
+    static let maxLeadSeconds = 1.4
     private static let maxFrames = Int(maxSeconds * 48_000)
     private static let rebufferFrames = 4_800 // 100 ms at 48 kHz
 
@@ -296,7 +298,9 @@ private final class VoiceBuffer: Sendable {
             state.frames.removeFirst(state.read)
             state.read = 0
             state.frames += samples
-            state.frames.removeFirst(max(0, state.frames.count - Self.maxFrames))
+            // Before the first word plays, the lead is held on top of the jitter allowance, not out of it.
+            let limit = Self.maxFrames + (state.started ? 0 : state.primeFrames)
+            state.frames.removeFirst(max(0, state.frames.count - limit))
             if state.frames.count >= (state.started ? Self.rebufferFrames : state.primeFrames) { state.play() }
         }
     }
