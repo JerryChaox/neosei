@@ -83,7 +83,7 @@ public enum PointerAction: String, Codable, Sendable {
     case pinch
 }
 
-public struct KeyModifiers: OptionSet, Codable, Sendable, Equatable {
+public struct KeyModifiers: OptionSet, Codable, Sendable, Hashable {
     public let rawValue: UInt32
     public init(rawValue: UInt32) { self.rawValue = rawValue }
 
@@ -123,8 +123,23 @@ public enum MicrophoneFormat {
 /// The key that wakes the Mac's own voice app (Voxt, Superwhisper…), pressed by the host while
 /// the client's microphone is on.
 public struct VoiceKey: Codable, Sendable, Equatable {
-    public enum Key: String, Codable, Sendable, CaseIterable {
-        case fn, rightOption, leftOption, rightCommand, rightControl
+    /// A Mac key (virtual key code) with the modifiers held around it. A modifier key on its own is a key too:
+    /// voice apps often listen for one, and tell its side apart.
+    public struct Key: Codable, Sendable, Hashable {
+        public var keyCode: UInt16
+        public var modifiers: KeyModifiers
+
+        public init(keyCode: UInt16, modifiers: KeyModifiers = []) {
+            self.keyCode = keyCode
+            self.modifiers = modifiers
+        }
+
+        public static let fn = Key(keyCode: 63)
+        public static let rightOption = Key(keyCode: 61)
+        public static let leftOption = Key(keyCode: 58)
+        public static let rightCommand = Key(keyCode: 54)
+        public static let rightControl = Key(keyCode: 62)
+        public static let presets: [Key] = [.fn, .rightOption, .leftOption, .rightCommand, .rightControl]
     }
 
     /// How the voice app reads its key: a tap starts it and another ends it, or it listens while the key is held.

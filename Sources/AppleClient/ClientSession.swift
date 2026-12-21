@@ -79,8 +79,8 @@ final class ClientSession {
     private(set) var hostVoiceKey: VoiceKey?
     /// Set when the driver arrives during the session, until the user has been told how to talk.
     var microphoneJustInstalled = false
-    /// The user asked, from that alert, to choose the voice key.
-    var voiceKeyRequested = false
+    /// What the stream view should open to choose the voice key: the controls that ask for it may be gone by then.
+    var voiceKeyPrompt: VoiceKeyPrompt?
     @ObservationIgnored private let microphone = MicrophoneCapture()
     #endif
     private(set) var resolvedHostID: String?

@@ -48,34 +48,47 @@ final class VoiceKeyPresser {
         releasedAt = .now
     }
 
+    /// Presses or lets go of the key as a hand would: its modifiers go down first and up last.
     private func post(_ key: VoiceKey.Key, down: Bool) {
-        let event = CGEvent(keyboardEventSource: source, virtualKey: key.keyCode, keyDown: down)
+        let held = Self.heldKeys.filter { key.modifiers.contains($0.modifier) }.map(\.keyCode)
+        let heldFlags = held.reduce(into: CGEventFlags()) { $0.formUnion(Self.modifierFlags[$1]!) }
+        var flags = CGEventFlags()
+        if down {
+            for code in held {
+                flags.formUnion(Self.modifierFlags[code]!)
+                send(code, down: true, flags: flags)
+            }
+        }
+        let own = down ? Self.modifierFlags[key.keyCode] ?? [] : []
+        send(key.keyCode, down: down, flags: heldFlags.union(own))
+        if !down {
+            flags = heldFlags
+            for code in held.reversed() {
+                flags.subtract(Self.modifierFlags[code]!)
+                send(code, down: false, flags: flags)
+            }
+        }
+    }
+
+    private func send(_ keyCode: CGKeyCode, down: Bool, flags: CGEventFlags) {
+        guard let event = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: down) else { return }
         // Voice apps watch modifier changes, and tell left from right by the device bits.
-        event?.type = .flagsChanged
-        event?.flags = down ? key.flags : []
-        event?.post(tap: .cghidEventTap)
-    }
-}
-
-private extension VoiceKey.Key {
-    var keyCode: CGKeyCode {
-        switch self {
-        case .fn: 63
-        case .rightOption: 61
-        case .leftOption: 58
-        case .rightCommand: 54
-        case .rightControl: 62
-        }
+        if Self.modifierFlags[keyCode] != nil { event.type = .flagsChanged }
+        event.flags = flags
+        event.post(tap: .cghidEventTap)
     }
 
-    /// The modifier and its side (IOKit's NX_DEVICE…KEYMASK bits).
-    var flags: CGEventFlags {
-        switch self {
-        case .fn: .maskSecondaryFn
-        case .rightOption: [.maskAlternate, CGEventFlags(rawValue: 0x40)]
-        case .leftOption: [.maskAlternate, CGEventFlags(rawValue: 0x20)]
-        case .rightCommand: [.maskCommand, CGEventFlags(rawValue: 0x10)]
-        case .rightControl: [.maskControl, CGEventFlags(rawValue: 0x2000)]
-        }
-    }
+    /// Each modifier key's flag and side (IOKit's NX_DEVICE…KEYMASK bits).
+    private static let modifierFlags: [CGKeyCode: CGEventFlags] = [
+        63: .maskSecondaryFn,
+        59: [.maskControl, CGEventFlags(rawValue: 0x1)], 62: [.maskControl, CGEventFlags(rawValue: 0x2000)],
+        56: [.maskShift, CGEventFlags(rawValue: 0x2)], 60: [.maskShift, CGEventFlags(rawValue: 0x4)],
+        58: [.maskAlternate, CGEventFlags(rawValue: 0x20)], 61: [.maskAlternate, CGEventFlags(rawValue: 0x40)],
+        55: [.maskCommand, CGEventFlags(rawValue: 0x8)], 54: [.maskCommand, CGEventFlags(rawValue: 0x10)],
+    ]
+
+    /// The left-hand key that holds each modifier of a shortcut, in the order they go down.
+    private static let heldKeys: [(modifier: KeyModifiers, keyCode: CGKeyCode)] = [
+        (.control, 59), (.option, 58), (.shift, 56), (.command, 55),
+    ]
 }

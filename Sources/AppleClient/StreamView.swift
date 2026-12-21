@@ -14,6 +14,7 @@ struct StreamView: View {
     @State private var keyboardActive = false
     #if os(iOS)
     @State private var choosesVoiceKey = false
+    @State private var editsVoiceKey = false
     #endif
     /// The unlock pill's own password field has the keyboard.
     @State private var enteringPassword = false
@@ -82,19 +83,24 @@ struct StreamView: View {
             }
             // Here, not on the microphone button the folding bar may take away. An alert: a confirmation dialog
             // asked for from the Microphone Ready alert never showed.
-            .onChange(of: session.voiceKeyRequested) { _, requested in
-                guard requested else { return }
-                session.voiceKeyRequested = false
-                choosesVoiceKey = true
+            .onChange(of: session.voiceKeyPrompt) { _, prompt in
+                guard let prompt else { return }
+                session.voiceKeyPrompt = nil
+                switch prompt {
+                case .keys: choosesVoiceKey = true
+                case .custom: editsVoiceKey = true
+                }
             }
             .alert("Voice Key", isPresented: $choosesVoiceKey) {
-                ForEach(VoiceKey.Key.allCases, id: \.self) { key in
+                ForEach(VoiceKey.Key.presets, id: \.self) { key in
                     Button(key.title) { session.setVoiceKey(VoiceKey(key: key, trigger: session.hostVoiceKey?.trigger ?? .tap)) }
                 }
+                Button("Custom…") { session.voiceKeyPrompt = .custom }
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("The key that starts the voice app on your Mac.")
             }
+            .sheet(isPresented: $editsVoiceKey) { VoiceKeyEditor(session: session) }
             #else
             .overlay {
                 if !isExiting { status }
@@ -1055,7 +1061,7 @@ struct MicrophoneButton: View {
                 }
                 .alert("Microphone Ready", isPresented: Bindable(session).microphoneJustInstalled) {
                     if session.hostVoiceKey != nil {
-                        Button("Choose Voice Key…") { session.voiceKeyRequested = true }
+                        Button("Choose Voice Key…") { session.voiceKeyPrompt = .keys }
                     }
                     Button("OK") {}
                 } message: {
