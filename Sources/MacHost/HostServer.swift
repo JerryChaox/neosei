@@ -51,6 +51,10 @@ final class HostServer {
     @ObservationIgnored private var resizeGeneration = 0
     /// The client's choice outlives a pipeline, which is rebuilt on every resize.
     @ObservationIgnored private var cursorVisible = true
+    @ObservationIgnored private var requestedQuality: StreamQuality = .standard
+    @ObservationIgnored private var activeScale = 2.0
+    /// Cleared if hardware 4:4:4 fails at runtime so the session stays on 4:2:0 without looping.
+    @ObservationIgnored private var allowChroma444 = true
     @ObservationIgnored private var selfCheck: Task<Void, Never>?
     @ObservationIgnored private var captureRestarts: [ContinuousClock.Instant] = []
 
@@ -678,6 +682,9 @@ final class HostServer {
         input?.releaseAll()
         input = nil
         cursorVisible = true
+        requestedQuality = .standard
+        activeScale = 2.0
+        allowChroma444 = true
         captureRestarts = []
         let stopping = stopPipeline()
         let oldDisplay = display
@@ -779,12 +786,17 @@ final class HostServer {
         _ = await power.wakeAndRefreshLockState()
         guard source === session, display === handle else { return }
 
+        requestedQuality = spec.effectiveQuality
+        activeScale = spec.scale
+        allowChroma444 = true
+
         let active = DisplaySpec(
             pixelWidth: Int(handle.pixelWidth),
             pixelHeight: Int(handle.pixelHeight),
             scale: spec.scale,
             refreshRate: spec.refreshRate,
-            codec: .hevc
+            codec: .hevc,
+            quality: requestedQuality == .standard ? nil : requestedQuality
         )
         let tsHosts = currentTailscaleHosts()
         source.send(.welcome(
@@ -797,8 +809,8 @@ final class HostServer {
         ))
         refreshMicrophone()
         source.send(hostState)
-        hostLog.info("Streaming \(active.pixelWidth)x\(active.pixelHeight)@\(active.refreshRate)Hz (media port \(NeoseiProtocol.defaultMediaPort))")
-        await startPipeline()
+        hostLog.info("Streaming \(active.pixelWidth)x\(active.pixelHeight)@\(active.refreshRate)Hz \(self.requestedQuality.rawValue, privacy: .public) (media port \(NeoseiProtocol.defaultMediaPort))")
+        await startPipeline(notifyOnFallbackOnly: true)
     }
 
     /// Replaces the virtual display with one built for `spec`, mirroring the physical displays onto it. Nil when
@@ -867,32 +879,39 @@ final class HostServer {
         guard let handle = display, let source = session else { return }
         let hiDPI = spec.scale >= 2.0
         let size = Self.usablePixelSize(for: spec)
+        let displayChanged = size.width != Int(handle.pixelWidth) || size.height != Int(handle.pixelHeight)
+            || Double(spec.refreshRate) != handle.refreshRate || hiDPI != handle.hiDPI
+        let qualityChanged = spec.effectiveQuality != requestedQuality
         // A client that was given a larger desktop than it asked for asks again: there is nothing to change.
-        guard size.width != Int(handle.pixelWidth) || size.height != Int(handle.pixelHeight)
-            || Double(spec.refreshRate) != handle.refreshRate || hiDPI != handle.hiDPI else { return }
+        guard displayChanged || qualityChanged else { return }
+        requestedQuality = spec.effectiveQuality
+        activeScale = spec.scale
         await stopPipeline()?.value
         guard display === handle else { return }
-        if handle.applyPixelWidth(UInt(size.width), pixelHeight: UInt(size.height),
-                                  refreshRate: Double(spec.refreshRate), hiDPI: hiDPI) {
-            await displayMirror?.ensureMirrored(
-                pixelWidth: Int(handle.pixelWidth),
-                pixelHeight: Int(handle.pixelHeight),
-                hiDPI: hiDPI
-            )
-            guard display === handle else { return }
-            curtain.syncPanelFrames()
-            input?.updateDisplay()
-        } else {
-            // A display can't grow past the headroom it was created with; a new one can.
-            hostLog.info("Virtual display can't resize in place to \(spec.pixelWidth)x\(spec.pixelHeight); rebuilding it")
-            guard await replaceDisplay(with: spec, for: source) != nil else { return }
-            curtain.syncPanelFrames()
+        if displayChanged {
+            if handle.applyPixelWidth(UInt(size.width), pixelHeight: UInt(size.height),
+                                      refreshRate: Double(spec.refreshRate), hiDPI: hiDPI) {
+                await displayMirror?.ensureMirrored(
+                    pixelWidth: Int(handle.pixelWidth),
+                    pixelHeight: Int(handle.pixelHeight),
+                    hiDPI: hiDPI
+                )
+                guard display === handle else { return }
+                curtain.syncPanelFrames()
+                input?.updateDisplay()
+            } else {
+                // A display can't grow past the headroom it was created with; a new one can.
+                hostLog.info("Virtual display can't resize in place to \(spec.pixelWidth)x\(spec.pixelHeight); rebuilding it")
+                guard await replaceDisplay(with: spec, for: source) != nil else { return }
+                curtain.syncPanelFrames()
+            }
         }
-        await startPipeline()
+        await startPipeline(notifyClient: true)
     }
 
-    private func startPipeline() async {
+    private func startPipeline(notifyClient: Bool = false, notifyOnFallbackOnly: Bool = false) async {
         guard let handle = display, let mediaServer else { return }
+        let targetQuality = allowChroma444 ? requestedQuality : requestedQuality.fallbackWithoutChroma444
         let pipeline: StreamPipeline
         do {
             pipeline = try StreamPipeline(
@@ -900,6 +919,7 @@ final class HostServer {
                 width: Int(handle.pixelWidth),
                 height: Int(handle.pixelHeight),
                 refreshRate: Int(handle.refreshRate),
+                quality: targetQuality,
                 showsCursor: cursorVisible,
                 excludedWindowIDs: curtain.excludedWindowIDs,
                 sender: mediaServer
@@ -912,6 +932,10 @@ final class HostServer {
         pipeline.setInterruptionHandler { [weak self, weak pipeline] in
             guard let self, let pipeline else { return }
             DispatchQueue.main.async { MainActor.assumeIsolated { self.restartPipeline(after: pipeline) } }
+        }
+        pipeline.setChromaFallbackHandler { [weak self, weak pipeline] in
+            guard let self, let pipeline else { return }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self.fallbackPipelineTo420(after: pipeline) } }
         }
         self.pipeline = pipeline
         let capturedDisplayID: CGDirectDisplayID
@@ -928,6 +952,19 @@ final class HostServer {
         input?.updateDisplay(capturedDisplayID)
         isStreaming = true
         power.setStreamingActive(true)
+        let actualQuality = pipeline.actualQuality
+        let fellBack = actualQuality != requestedQuality
+        if notifyClient || (notifyOnFallbackOnly && fellBack) {
+            let active = DisplaySpec(
+                pixelWidth: Int(handle.pixelWidth),
+                pixelHeight: Int(handle.pixelHeight),
+                scale: activeScale,
+                refreshRate: Int(handle.refreshRate),
+                codec: .hevc,
+                quality: actualQuality == .standard ? nil : actualQuality
+            )
+            session?.send(.displayResize(active))
+        }
         statsTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
@@ -935,6 +972,16 @@ final class HostServer {
                 self.currentFPS = stats.frames
                 self.currentMbps = Double(stats.bytes) * 8 / 1_000_000
             }
+        }
+    }
+
+    private func fallbackPipelineTo420(after failed: StreamPipeline) {
+        reconfigure { server in
+            guard server.pipeline === failed else { return }
+            server.allowChroma444 = false
+            await server.stopPipeline()?.value
+            guard server.display != nil else { return }
+            await server.startPipeline(notifyClient: true)
         }
     }
 

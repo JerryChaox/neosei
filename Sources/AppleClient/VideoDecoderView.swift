@@ -15,6 +15,8 @@ final class VideoStreamDecoder: @unchecked Sendable {
     private var needsKeyframe = true
     private var lastIDRRequest = DispatchTime(uptimeNanoseconds: 0)
     private var renderedFrames = 0
+    private var failuresForCurrentFormat = 0
+    private var renderedSinceFormatChange = 0
     private let frameSize = OSAllocatedUnfairLock<CGSize?>(initialState: nil)
 
     /// Pixel size of the picture being decoded, which a resize changes before the host says so.
@@ -22,6 +24,8 @@ final class VideoStreamDecoder: @unchecked Sendable {
 
     /// Invoked on the decode queue when the stream cannot continue without a fresh keyframe.
     var onRequestIDR: (@Sendable () -> Void)?
+    /// Invoked on the decode queue when the renderer repeatedly fails on the current format (e.g. unsupported 4:4:4).
+    var onDecodeFailure: (@Sendable () -> Void)?
 
     func attach(_ renderer: AVSampleBufferVideoRenderer) {
         queue.sync { self.renderer = renderer }
@@ -64,6 +68,14 @@ final class VideoStreamDecoder: @unchecked Sendable {
 
         guard let renderer else { return }
         if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
+            if renderer.status == .failed {
+                failuresForCurrentFormat += 1
+                renderedSinceFormatChange = 0
+                if failuresForCurrentFormat >= 2 {
+                    failuresForCurrentFormat = 0
+                    onDecodeFailure?()
+                }
+            }
             flushAndRequestKeyframe()
         }
 
@@ -79,15 +91,27 @@ final class VideoStreamDecoder: @unchecked Sendable {
         needsKeyframe = false
         renderer.enqueue(sample)
         renderedFrames += 1
+        renderedSinceFormatChange += 1
+        if renderedSinceFormatChange >= 5, renderer.status != .failed {
+            failuresForCurrentFormat = 0
+        }
     }
 
     private func updateFormat(_ payload: Data) {
         guard let sets = HEVCParameterSetCodec.decode(payload), sets.count >= 3, sets != parameterSets else { return }
         guard let format = Self.makeFormatDescription(sets) else { return }
+        let hadPreviousFormat = formatDescription != nil
         parameterSets = sets
         formatDescription = format
+        failuresForCurrentFormat = 0
+        renderedSinceFormatChange = 0
         let dimensions = CMVideoFormatDescriptionGetDimensions(format)
         frameSize.withLock { $0 = CGSize(width: Int(dimensions.width), height: Int(dimensions.height)) }
+        if hadPreviousFormat {
+            // Reset queued decode state on HEVC profile/chroma or resolution switches while keeping the last frame visible.
+            renderer?.flush()
+            needsKeyframe = true
+        }
     }
 
     private func flushAndRequestKeyframe(force: Bool = false) {

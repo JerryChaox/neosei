@@ -1001,6 +1001,60 @@ private struct UnlockPill: View {
 
 // MARK: - Chrome
 
+/// Quality and frame-rate choices, shared by iOS's More menu and macOS's StreamChrome.
+struct StreamQualityMenuItems: View {
+    let session: ClientSession
+    let inline: Bool
+
+    var body: some View {
+        let quality = Binding(
+            get: { session.effectiveStreamQuality },
+            set: { session.setStreamQuality($0) }
+        )
+        let frameRate = Binding(
+            get: { session.frameRatePreference },
+            set: { session.setFrameRatePreference($0) }
+        )
+        if inline {
+            Picker("Quality", selection: quality) {
+                qualityOptions
+            }
+            .pickerStyle(.inline)
+            if session.supportsHighRefreshRate {
+                Divider()
+                Picker("Frame Rate", selection: frameRate) {
+                    frameRateOptions
+                }
+                .pickerStyle(.inline)
+            }
+        } else {
+            Picker("Quality", systemImage: "sparkles.tv", selection: quality) {
+                qualityOptions
+            }
+            .pickerStyle(.menu)
+            if session.supportsHighRefreshRate {
+                Picker("Frame Rate", systemImage: "gauge.with.needle", selection: frameRate) {
+                    frameRateOptions
+                }
+                .pickerStyle(.menu)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var qualityOptions: some View {
+        Text("Standard").tag(StreamQuality.standard)
+        Text("High").tag(StreamQuality.high)
+        Text("Sharp Text (4:4:4)").tag(StreamQuality.sharpText)
+    }
+
+    @ViewBuilder
+    private var frameRateOptions: some View {
+        Text("Auto (120 Hz)").tag(FrameRatePreference.auto)
+        Text("60 Hz").tag(FrameRatePreference.cap60)
+    }
+}
+
 /// Power actions, shared by each platform's controls.
 struct PowerMenuItems: View {
     let session: ClientSession
@@ -1325,6 +1379,7 @@ private struct StreamChrome: View {
                 session.isMuted.toggle()
             }
             .contentTransition(.symbolEffect(.replace))
+            qualityMenu
             Button("Refresh", systemImage: "arrow.triangle.2.circlepath") { session.requestIDR() }
             powerMenu
             telemetry
@@ -1354,6 +1409,21 @@ private struct StreamChrome: View {
         .font(.caption2.monospacedDigit())
         .foregroundStyle(.secondary)
         .fixedSize()
+    }
+
+    private var qualityMenu: some View {
+        Menu {
+            StreamQualityMenuItems(session: session, inline: true)
+        } label: {
+            Image(systemName: "sparkles.tv")
+                .frame(width: 30, height: 30)
+                .contentShape(.circle)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("Quality")
     }
 
     private var powerMenu: some View {

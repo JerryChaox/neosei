@@ -12,13 +12,46 @@ import VideoToolbox
 final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     struct Stats { var frames = 0; var bytes = 0 }
 
+    private struct EncoderMode: Equatable {
+        let profileLevel: String
+        let capturePixelFormat: OSType
+        /// Guides VideoToolbox's internal color conversion (e.g. BGRA -> 444v) so RGB frames do not silently downsample to 4:2:0.
+        let encoderSourcePixelFormat: OSType?
+        let isChroma444: Bool
+        let label: String
+
+        static let hevc444_8bit = EncoderMode(
+            profileLevel: "HEVC_Main444_AutoLevel",
+            capturePixelFormat: kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
+            encoderSourcePixelFormat: kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
+            isChroma444: true,
+            label: "HEVC 4:4:4 8-bit"
+        )
+        static let hevc444_10bit = EncoderMode(
+            profileLevel: "HEVC_Main44410_AutoLevel",
+            capturePixelFormat: kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
+            encoderSourcePixelFormat: nil,
+            isChroma444: true,
+            label: "HEVC 4:4:4 10-bit"
+        )
+        static let hevc420_8bit = EncoderMode(
+            profileLevel: kVTProfileLevel_HEVC_Main_AutoLevel as String,
+            capturePixelFormat: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            encoderSourcePixelFormat: nil,
+            isChroma444: false,
+            label: "HEVC 4:2:0 8-bit"
+        )
+    }
+
     private let displayID: CGDirectDisplayID
     private let width: Int
     private let height: Int
     private let refreshRate: Int
+    private let encodingProfile: StreamEncodingProfile
     private let showsCursor: Bool
     private let sender: any MediaFrameSink
-    private let encoder: VTCompressionSession
+    private var encoder: VTCompressionSession
+    private var encoderMode: EncoderMode
     private let captureQueue = DispatchQueue(label: "com.neosei.host.capture", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "com.neosei.host.audio", qos: .userInteractive)
     /// Consecutive near-silent audio frames, confined to `audioQueue`.
@@ -41,9 +74,10 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var latestFrame: CVPixelBuffer?
     private var lastPTS = CMTime.invalid
     private var onInterrupted: (@Sendable () -> Void)?
+    private var onChromaFallback: (@Sendable () -> Void)?
+    private var chromaFallbackTriggered = false
 
     // ABR state, confined to `captureQueue` (the same queue that submits frames to the encoder).
-    private static let bitrateLadder = [8_000_000, 5_000_000, 3_000_000]
     private let maxBitrate: Int
     private var targetBitrate: Int
     private var lastDropAt: UInt64 = 0
@@ -52,18 +86,38 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var lastRecoveryKeyframeAt: UInt64 = 0
     private var recoveryPending = false
 
-    init(displayID: CGDirectDisplayID, width: Int, height: Int, refreshRate: Int, showsCursor: Bool = true,
+    /// Whether the active hardware encoder is producing 4:4:4 chroma.
+    var isUsingChroma444: Bool {
+        lock.withLock { encoderMode.isChroma444 }
+    }
+
+    /// Effective quality achieved by this pipeline (`.high` if `.sharpText` fell back to 4:2:0).
+    var actualQuality: StreamQuality {
+        isUsingChroma444 ? encodingProfile.quality : encodingProfile.quality.fallbackWithoutChroma444
+    }
+
+    init(displayID: CGDirectDisplayID, width: Int, height: Int, refreshRate: Int,
+         quality: StreamQuality = .standard, showsCursor: Bool = true,
          excludedWindowIDs: Set<CGWindowID> = [], sender: any MediaFrameSink) throws {
         self.displayID = displayID
         self.width = width
         self.height = height
         self.refreshRate = refreshRate
+        self.encodingProfile = StreamEncodingProfile.resolve(quality: quality, refreshRate: refreshRate)
         self.showsCursor = showsCursor
         self.excludedWindowIDs = excludedWindowIDs
         self.sender = sender
-        self.maxBitrate = refreshRate >= 120 ? 18_000_000 : 12_000_000
+        self.maxBitrate = encodingProfile.maxBitrate
         self.targetBitrate = maxBitrate
-        self.encoder = try Self.makeEncoder(width: width, height: height, refreshRate: refreshRate, bitrate: maxBitrate)
+        let (session, mode) = try Self.makeBestEncoder(
+            width: width,
+            height: height,
+            refreshRate: refreshRate,
+            bitrate: maxBitrate,
+            prefersChroma444: encodingProfile.prefersChroma444
+        )
+        self.encoder = session
+        self.encoderMode = mode
         super.init()
     }
 
@@ -74,11 +128,55 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     @discardableResult
     func start() async throws -> CGDirectDisplayID {
         let display = try await locateDisplay()
+        do {
+            try await startCapture(on: display, pixelFormat: encoderMode.capturePixelFormat)
+        } catch where encoderMode.isChroma444 {
+            // If ScreenCaptureKit rejects direct 444v on a host GPU/OS, try BGRA (encoded via VT to 444v),
+            // and if 4:4:4 still cannot start, fall back cleanly to 4:2:0.
+            var started = false
+            if encoderMode == .hevc444_8bit {
+                hostLog.warning("SCStream rejected 444v capture (\(error.localizedDescription, privacy: .public)); retrying BGRA -> 4:4:4")
+                do {
+                    try await startCapture(on: display, pixelFormat: kCVPixelFormatType_32BGRA)
+                    started = true
+                } catch {
+                    hostLog.warning("SCStream BGRA -> 4:4:4 failed (\(error.localizedDescription, privacy: .public)); falling back to 4:2:0")
+                }
+            } else {
+                hostLog.warning("SCStream 4:4:4 capture failed (\(error.localizedDescription, privacy: .public)); falling back to 4:2:0")
+            }
+            if !started {
+                let fallback = try Self.makeEncoder(
+                    width: width,
+                    height: height,
+                    refreshRate: refreshRate,
+                    bitrate: maxBitrate,
+                    mode: .hevc420_8bit
+                )
+                let oldEncoder = lock.withLock { () -> VTCompressionSession in
+                    let old = self.encoder
+                    self.encoder = fallback
+                    self.encoderMode = .hevc420_8bit
+                    return old
+                }
+                VTCompressionSessionInvalidate(oldEncoder)
+                try await startCapture(on: display, pixelFormat: EncoderMode.hevc420_8bit.capturePixelFormat)
+            }
+        }
+        // A static desktop yields a single frame; if its packets drop the client would stay black.
+        captureQueue.asyncAfter(deadline: .now() + .milliseconds(400)) { [weak self] in
+            guard let self, self.lock.withLock({ self.emittedFrames <= 1 }) else { return }
+            self.resendLatestAsKeyframe()
+        }
+        return display.displayID
+    }
+
+    private func startCapture(on display: SCDisplay, pixelFormat: OSType) async throws {
         let config = SCStreamConfiguration()
         config.width = width
         config.height = height
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(refreshRate))
-        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        config.pixelFormat = pixelFormat
         config.showsCursor = showsCursor
         config.queueDepth = 3
         config.colorSpaceName = CGColorSpace.displayP3
@@ -101,18 +199,22 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             }
             return stopped
         }
-        guard !alreadyStopped else { return display.displayID }
-        try await stream.startCapture()
+        guard !alreadyStopped else { return }
+        do {
+            try await stream.startCapture()
+        } catch {
+            lock.withLock {
+                if self.stream === stream {
+                    self.stream = nil
+                    self.scDisplay = nil
+                    self.streamConfig = nil
+                }
+            }
+            throw error
+        }
         if lock.withLock({ stopped }) {
             try? await stream.stopCapture()
-            return display.displayID
         }
-        // A static desktop yields a single frame; if its packets drop the client would stay black.
-        captureQueue.asyncAfter(deadline: .now() + .milliseconds(400)) { [weak self] in
-            guard let self, self.lock.withLock({ self.emittedFrames <= 1 }) else { return }
-            self.resendLatestAsKeyframe()
-        }
-        return display.displayID
     }
 
     func stop() async {
@@ -135,6 +237,11 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     /// Runs, on an arbitrary queue, when capture stops without `stop()` having asked for it. Set before `start()`.
     func setInterruptionHandler(_ handler: @escaping @Sendable () -> Void) {
         lock.withLock { onInterrupted = handler }
+    }
+
+    /// Runs once when 4:4:4 hardware encoding fails at runtime before producing any frame, so the host can rebuild in 4:2:0.
+    func setChromaFallbackHandler(_ handler: @escaping @Sendable () -> Void) {
+        lock.withLock { onChromaFallback = handler }
     }
 
     /// The transport shed frames and its backlog has now drained: only a keyframe makes the stream decodable
@@ -213,19 +320,19 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             let now = DispatchTime.now().uptimeNanoseconds
             self.lastDropAt = now
             guard now - self.lastStepDownAt >= 1_500_000_000,
-                  let lower = Self.bitrateLadder.first(where: { $0 < self.targetBitrate })
+                  let lower = self.encodingProfile.nextLowerBitrate(from: self.targetBitrate)
             else { return }
             self.lastStepDownAt = now
             self.applyBitrate(lower, at: now)
         }
     }
 
-    /// Called per encoded frame on `captureQueue`: +2 Mbps after every 5s without drops, up to `maxBitrate`.
+    /// Called per encoded frame on `captureQueue`: step back up after every 5s without drops, up to `maxBitrate`.
     private func recoverBitrateIfIdle() {
         guard targetBitrate < maxBitrate else { return }
         let now = DispatchTime.now().uptimeNanoseconds
         guard now - lastDropAt >= 5_000_000_000, now - lastBitrateChangeAt >= 5_000_000_000 else { return }
-        applyBitrate(min(maxBitrate, targetBitrate + 2_000_000), at: now)
+        applyBitrate(encodingProfile.nextRecoveredBitrate(from: targetBitrate), at: now)
     }
 
     private func applyBitrate(_ bitrate: Int, at now: UInt64) {
@@ -418,12 +525,26 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             }
             guard status == noErr, let encoded else {
                 hostLog.error("HEVC encode failed: status=\(status, privacy: .public) flags=\(infoFlags.rawValue, privacy: .public)")
+                self?.triggerChromaFallbackIfNeeded()
                 return
             }
             self?.send(encoded)
         }
         if status != noErr {
             hostLog.error("HEVC encode submit failed: \(status, privacy: .public)")
+            triggerChromaFallbackIfNeeded()
+        }
+    }
+
+    private func triggerChromaFallbackIfNeeded() {
+        let handler: (@Sendable () -> Void)? = lock.withLock {
+            guard !stopped, encoderMode.isChroma444, emittedFrames == 0, !chromaFallbackTriggered else { return nil }
+            chromaFallbackTriggered = true
+            return onChromaFallback
+        }
+        if let handler {
+            hostLog.warning("4:4:4 runtime encode failed before first frame; falling back to 4:2:0")
+            handler()
         }
     }
 
@@ -474,11 +595,50 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
     }
 
-    private static func makeEncoder(width: Int, height: Int, refreshRate: Int, bitrate: Int) throws -> VTCompressionSession {
+    private static func makeBestEncoder(
+        width: Int,
+        height: Int,
+        refreshRate: Int,
+        bitrate: Int,
+        prefersChroma444: Bool
+    ) throws -> (VTCompressionSession, EncoderMode) {
+        let candidates: [EncoderMode] = prefersChroma444
+            ? [.hevc444_8bit, .hevc444_10bit, .hevc420_8bit]
+            : [.hevc420_8bit]
+        var lastError: Error?
+        for mode in candidates {
+            do {
+                let session = try makeEncoder(width: width, height: height, refreshRate: refreshRate, bitrate: bitrate, mode: mode)
+                if prefersChroma444 && !mode.isChroma444 {
+                    hostLog.warning("Hardware 4:4:4 HEVC unavailable; fell back to \(mode.label, privacy: .public)")
+                } else {
+                    hostLog.info("Encoder ready: \(mode.label, privacy: .public) @ \(bitrate / 1_000_000, privacy: .public) Mbps")
+                }
+                return (session, mode)
+            } catch {
+                lastError = error
+                if mode.isChroma444 {
+                    hostLog.warning("\(mode.label, privacy: .public) unavailable (\(error.localizedDescription, privacy: .public)); trying next profile")
+                }
+            }
+        }
+        throw lastError ?? NSError(domain: "StreamPipeline", code: -1, userInfo: [NSLocalizedDescriptionKey: "No supported HEVC encoder"])
+    }
+
+    private static func makeEncoder(
+        width: Int,
+        height: Int,
+        refreshRate: Int,
+        bitrate: Int,
+        mode: EncoderMode
+    ) throws -> VTCompressionSession {
         let spec: [CFString: Any] = [
             kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true,
             kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true,
         ]
+        let sourceAttributes: CFDictionary? = mode.encoderSourcePixelFormat.map {
+            [kCVPixelBufferPixelFormatTypeKey: $0] as CFDictionary
+        }
         var session: VTCompressionSession?
         let status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
@@ -486,7 +646,7 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             height: Int32(height),
             codecType: kCMVideoCodecType_HEVC,
             encoderSpecification: spec as CFDictionary,
-            imageBufferAttributes: nil,
+            imageBufferAttributes: sourceAttributes,
             compressedDataAllocator: nil,
             outputCallback: nil,
             refcon: nil,
@@ -496,16 +656,40 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             throw NSError(domain: "StreamPipeline", code: Int(status), userInfo: [NSLocalizedDescriptionKey: "VTCompressionSessionCreate failed: \(status)"])
         }
 
+        if mode.isChroma444 {
+            // Verify the hardware encoder advertises this 4:4:4 profile before accepting it.
+            var supportedProps: CFDictionary?
+            if VTSessionCopySupportedPropertyDictionary(session, supportedPropertyDictionaryOut: &supportedProps) == noErr,
+               let dict = supportedProps as? [String: Any],
+               let profileInfo = dict[kVTCompressionPropertyKey_ProfileLevel as String] as? [String: Any],
+               let values = profileInfo["SupportedValueList"] as? [String],
+               !values.contains(mode.profileLevel) {
+                VTCompressionSessionInvalidate(session)
+                throw NSError(domain: "StreamPipeline", code: Int(kVTPropertyNotSupportedErr),
+                              userInfo: [NSLocalizedDescriptionKey: "Profile \(mode.profileLevel) not supported by hardware encoder"])
+            }
+        }
+
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+        let profileStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: mode.profileLevel as CFString)
+        if mode.isChroma444 && profileStatus != noErr {
+            VTCompressionSessionInvalidate(session)
+            throw NSError(domain: "StreamPipeline", code: Int(profileStatus),
+                          userInfo: [NSLocalizedDescriptionKey: "Profile \(mode.profileLevel) rejected: \(profileStatus)"])
+        }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_P3_D65)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: refreshRate))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2))
-        VTCompressionSessionPrepareToEncodeFrames(session)
+        let prepareStatus = VTCompressionSessionPrepareToEncodeFrames(session)
+        if mode.isChroma444 && prepareStatus != noErr {
+            VTCompressionSessionInvalidate(session)
+            throw NSError(domain: "StreamPipeline", code: Int(prepareStatus),
+                          userInfo: [NSLocalizedDescriptionKey: "Prepare \(mode.profileLevel) failed: \(prepareStatus)"])
+        }
         return session
     }
 }

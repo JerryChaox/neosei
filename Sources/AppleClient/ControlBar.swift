@@ -145,6 +145,7 @@ struct ControlBar: View {
             VoiceKeyMenu(session: session)
             HardwareShortcutsMenu(selection: $shortcutMap)
             DisplayScalePicker(session: session)
+            StreamQualityMenuItems(session: session, inline: false)
             if includesAll {
                 Picker("Pointer", selection: $mode) {
                     Label("Touch", systemImage: "hand.point.up.left").tag(PointerMode.touch)
