@@ -28,15 +28,25 @@ public struct CurtainStateMachine: Sendable, Equatable {
     public private(set) var isEnabled: Bool
     public private(set) var isStreaming: Bool
     public private(set) var hasPhysicalDisplay: Bool
+    /// True when a remote client toggled Curtain Mode on from its preview card before starting a stream,
+    /// shielding the physical Mac immediately while keeping remote previews & streams 100% visible.
+    public private(set) var isRemoteRequested: Bool
 
-    public init(isEnabled: Bool = false, isStreaming: Bool = false, hasPhysicalDisplay: Bool = false) {
+    public init(
+        isEnabled: Bool = false,
+        isStreaming: Bool = false,
+        hasPhysicalDisplay: Bool = false,
+        isRemoteRequested: Bool = false
+    ) {
         self.isEnabled = isEnabled
         self.isStreaming = isStreaming
         self.hasPhysicalDisplay = hasPhysicalDisplay
+        self.isRemoteRequested = isRemoteRequested
     }
 
     public var status: CurtainStatus {
         guard hasPhysicalDisplay else { return .unavailable }
+        if isRemoteRequested { return .active }
         guard isEnabled else { return .off }
         return isStreaming ? .active : .armed
     }
@@ -45,9 +55,8 @@ public struct CurtainStateMachine: Sendable, Equatable {
         status == .active
     }
 
-    /// Wire representation for `ControlMessage.hostState(curtainMode:)`:
-    /// `nil` on headless Macs, `true` when actively shielding (or armed if queried idle? `false` when not active),
-    /// matching live shield state during streaming.
+    /// Wire representation for `ControlMessage.hostState(curtainMode:)` and `.previewFrame(curtainMode:)`:
+    /// `nil` on headless Macs, `true` when the shield is active (or armed while streaming), `false` otherwise.
     public var wireState: Bool? {
         switch status {
         case .unavailable: nil
@@ -58,12 +67,28 @@ public struct CurtainStateMachine: Sendable, Equatable {
 
     @discardableResult
     public mutating func setEnabled(_ enabled: Bool) -> Transition {
-        transition { $0.isEnabled = enabled }
+        transition {
+            $0.isEnabled = enabled
+            if !enabled { $0.isRemoteRequested = false }
+        }
+    }
+
+    /// Toggled from a remote preview card (idle) or live stream: shields the physical Mac immediately on `true`,
+    /// and lifts the shield immediately on `false`.
+    @discardableResult
+    public mutating func setRemoteRequested(_ enabled: Bool) -> Transition {
+        transition {
+            $0.isRemoteRequested = enabled
+            $0.isEnabled = enabled
+        }
     }
 
     @discardableResult
     public mutating func setStreaming(_ streaming: Bool) -> Transition {
-        transition { $0.isStreaming = streaming }
+        transition {
+            $0.isStreaming = streaming
+            if !streaming { $0.isRemoteRequested = false }
+        }
     }
 
     @discardableResult
@@ -74,7 +99,10 @@ public struct CurtainStateMachine: Sendable, Equatable {
     /// Local user pressed the emergency escape shortcut on the physical Mac.
     @discardableResult
     public mutating func localEscapeTriggered() -> Transition {
-        transition { $0.isEnabled = false }
+        transition {
+            $0.isEnabled = false
+            $0.isRemoteRequested = false
+        }
     }
 
     private mutating func transition(_ mutate: (inout Self) -> Void) -> Transition {

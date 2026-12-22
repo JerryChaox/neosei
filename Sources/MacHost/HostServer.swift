@@ -531,6 +531,23 @@ final class HostServer {
         }
     }
 
+    /// Handles a remote client's one-shot Curtain toggle from its preview card (even before streaming begins),
+    /// blacking out the Mac's real physical display immediately while keeping previews & streams visible.
+    func setCurtainModeFromRemoteCard(_ enabled: Bool) {
+        let transition = curtain.setRemoteRequested(enabled)
+        if transition.shouldActivateShield {
+            if session != nil {
+                engageCurtainIfStreaming()
+            } else {
+                _ = curtain.activateBeforeStreamStart()
+            }
+        } else if transition.shouldDeactivateShield {
+            reconfigure { server in
+                _ = await server.pipeline?.setExcludedWindowIDs([])
+            }
+        }
+    }
+
     /// Zero-flicker mid-stream activation: create invisible panels, exclude them in ScreenCaptureKit first,
     /// and only then reveal the black shield on the physical display(s).
     private func engageCurtainIfStreaming() {
@@ -605,8 +622,12 @@ final class HostServer {
                 return
             }
             pendingConnections[id] = nil
-            let displaced = session != nil && activeClientID != pending.clientID
-            endSession(reason: displaced ? "Taken over by \(clientName)" : nil)
+            if session != nil {
+                let displaced = activeClientID != pending.clientID
+                endSession(reason: displaced ? "Taken over by \(clientName)" : nil)
+            } else {
+                mediaServer?.closeClient()
+            }
             // Set before the pipeline exists so no media frame ever leaves unencrypted.
             mediaServer?.setCipher(pending.mediaCipher)
             session = source
@@ -617,6 +638,9 @@ final class HostServer {
             servePreview(maxWidth: maxWidth, requesterClientID: pending.clientID, to: source, closeAfter: true)
         case let .powerAction(action):
             power.perform(action)
+            finishPowerRequest(from: source)
+        case let .setCurtainMode(enabled):
+            setCurtainModeFromRemoteCard(enabled)
             finishPowerRequest(from: source)
         case let .unlockSession(password):
             power.unlockSession(password: password)
@@ -797,8 +821,10 @@ final class HostServer {
 
     private func servePreview(maxWidth: Int, requesterClientID: String?, to source: ControlSession, closeAfter: Bool) {
         let maxWidth = min(max(maxWidth, 64), Self.previewMaxWidth)
+        curtain.refreshPhysicalDisplays()
         let cached = pipeline?.latestPixelBuffer
         let excludedWindowIDs = curtain.excludedWindowIDs
+        let curtainState = curtain.wireState
         let activeName: String? = (session != nil && activeClientID != requesterClientID) ? connectedClientName : nil
         Task { [hostName] in
             let thumbnail: PreviewCapture.Thumbnail?
@@ -821,7 +847,8 @@ final class HostServer {
                 width: thumbnail.width,
                 height: thumbnail.height,
                 jpegData: thumbnail.jpeg,
-                activeClientName: activeName
+                activeClientName: activeName,
+                curtainMode: curtainState
             )
             if closeAfter {
                 source.close(afterSending: frame)

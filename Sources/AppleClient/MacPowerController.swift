@@ -313,9 +313,19 @@ final class MacPowerController {
         guard let channel = await Self.firstTrustedChannel(among: candidates) else { return false }
         channel.session.send(.powerAction(action))
         // The host answers a one-shot action with its `.hostState` once it has run it.
-        let acknowledged = await channel.acknowledged.wait(timeout: .seconds(2), fallback: false)
+        let acknowledged = await channel.acknowledged.wait(timeout: .seconds(2), fallback: nil) != nil
         channel.close()
         return acknowledged
+    }
+
+    /// Toggles Curtain Mode on the remote Mac's real physical display from its preview card.
+    /// Returns the confirmed `curtainMode` state from `.hostState`, or `nil` if unreachable/unsupported.
+    func setCurtainMode(_ enabled: Bool, to candidates: [MacRouteCandidate]) async -> Bool? {
+        guard let channel = await Self.firstTrustedChannel(among: candidates) else { return nil }
+        channel.session.send(.setCurtainMode(enabled))
+        let confirmed = await channel.acknowledged.wait(timeout: .seconds(2), fallback: nil)
+        channel.close()
+        return confirmed ?? nil
     }
 
     /// Magic packet for a sleeping Mac, plus a control-channel `.wake` that lights the display of a reachable one.
@@ -334,7 +344,8 @@ final class MacPowerController {
     private struct TrustedChannel: Sendable {
         let session: ControlSession
         let proxy: TailnetRoute?
-        let acknowledged = OneShot<Bool>()
+        /// Resolves with `.some(curtainMode)` when `.hostState` acknowledges the one-shot request, or `nil` on close/timeout.
+        let acknowledged = OneShot<Bool??>()
 
         func close() {
             session.close()
@@ -392,15 +403,15 @@ final class MacPowerController {
                     trusted.resolve(true)
                 case .rejected, .awaitingApproval, .selfHost:
                     trusted.resolve(false)
-                case .passthrough(.hostState):
-                    channel.acknowledged.resolve(true)
+                case let .passthrough(.hostState(_, _, _, _, _, curtainMode)):
+                    channel.acknowledged.resolve(.some(curtainMode))
                 case .passthrough, .consumed:
                     break
                 }
             },
             onClose: { _ in
                 trusted.resolve(false)
-                channel.acknowledged.resolve(false)
+                channel.acknowledged.resolve(nil)
             }
         )
         guard await trusted.wait(timeout: timeout, fallback: false) else {

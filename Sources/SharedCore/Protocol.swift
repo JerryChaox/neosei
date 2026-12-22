@@ -280,7 +280,7 @@ public enum ControlMessage: Codable, Sendable, Equatable {
     case welcome(protocolVersion: UInt16, hostName: String, activeDisplay: DisplaySpec, mediaUDPPort: UInt16, tailscaleHosts: [String]? = nil, macAddress: String? = nil, irohEndpointID: String? = nil, irohRelayURL: String? = nil)
     case sessionBusy(hostName: String, activeClientName: String)
     case requestPreview(maxWidth: Int)
-    case previewFrame(hostName: String, width: Int, height: Int, jpegData: Data, activeClientName: String? = nil)
+    case previewFrame(hostName: String, width: Int, height: Int, jpegData: Data, activeClientName: String? = nil, curtainMode: Bool? = nil)
     case displayResize(DisplaySpec)
     case input(InputEvent)
     case clipboard(text: String)

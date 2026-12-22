@@ -215,3 +215,37 @@ import Testing
     #expect(!cmdEsc)
     #expect(!afterCmdEsc)
 }
+
+@Test func remoteCardCurtainEngagesImmediatelyAndAutoLiftsOnStreamEnd() throws {
+    var sm = CurtainStateMachine(isEnabled: false, isStreaming: false, hasPhysicalDisplay: true)
+    #expect(sm.status == .off)
+    #expect(sm.wireState == false)
+
+    // Turning Curtain Mode on from a remote preview card shields immediately before any stream starts.
+    let engage = sm.setRemoteRequested(true)
+    #expect(engage.shouldActivateShield)
+    #expect(sm.status == .active)
+    #expect(sm.wireState == true)
+
+    // Starting a stream keeps the shield active seamlessly; ending the stream lifts it automatically.
+    let streamStart = sm.setStreaming(true)
+    #expect(!streamStart.shouldDeactivateShield)
+    #expect(sm.status == .active)
+
+    let streamEnd = sm.setStreaming(false)
+    #expect(streamEnd.shouldDeactivateShield)
+    #expect(sm.status == .armed)
+    #expect(sm.wireState == false)
+
+    // PreviewFrame wire format carries optional curtainMode and stays backward-compatible.
+    let msg = ControlMessage.previewFrame(hostName: "MacBook Pro", width: 960, height: 600, jpegData: Data([1, 2, 3]), activeClientName: nil, curtainMode: true)
+    let encoded = try JSONEncoder().encode(msg)
+    let decoded = try JSONDecoder().decode(ControlMessage.self, from: encoded)
+    #expect(decoded == msg)
+
+    var json = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: [String: Any]])
+    #expect(json["previewFrame"]?.removeValue(forKey: "curtainMode") != nil)
+    let legacyData = try JSONSerialization.data(withJSONObject: json)
+    let legacyDecoded = try JSONDecoder().decode(ControlMessage.self, from: legacyData)
+    #expect(legacyDecoded == .previewFrame(hostName: "MacBook Pro", width: 960, height: 600, jpegData: Data([1, 2, 3]), activeClientName: nil, curtainMode: nil))
+}

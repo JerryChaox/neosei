@@ -83,6 +83,23 @@ final class CurtainController {
         return transition
     }
 
+    /// Remote preview-card or stream toggle: immediately shields (or unshields) the physical Mac display
+    /// without waiting for a stream to start, while keeping remote previews & streams unblocked.
+    @discardableResult
+    func setRemoteRequested(_ enabled: Bool) -> CurtainStateMachine.Transition {
+        let hasPhysical = !DisplayMirror.onlinePhysicalDisplays().isEmpty
+        _ = machine.setHasPhysicalDisplay(hasPhysical)
+        UserDefaults.standard.set(enabled, forKey: Self.enabledKey)
+        let transition = machine.setRemoteRequested(enabled)
+        if transition.shouldDeactivateShield {
+            hideAllImmediately()
+        }
+        if transition.wireStateChanged {
+            onStateChanged?()
+        }
+        return transition
+    }
+
     /// Updates streaming lifecycle state. When streaming ends, the physical shield drops immediately and
     /// synchronously so the local Mac screen and keyboard/mouse recover in 0 ms.
     @discardableResult

@@ -907,13 +907,18 @@ struct DeviceListView: View {
     }
 
     private func card(_ mac: MacEntry) -> some View {
-        PreviewCard(
+        let curtainMode = previews.curtainModes[mac.id]
+        return PreviewCard(
             name: displayName(mac),
             route: previews.activeRoute[mac.id] ?? mac.route,
             isOnline: previews.isOnline(mac),
             needsPairing: previews.needsPairing[mac.id] == true,
             activeClientName: previews.activeClients[mac.id],
-            image: previews.image(for: mac)
+            curtainMode: curtainMode,
+            image: previews.image(for: mac),
+            onToggleCurtain: curtainMode.map { current in
+                { toggleCurtain(!current, on: mac) }
+            }
         ) {
             onConnect(mac, nil)
         }
@@ -923,6 +928,14 @@ struct DeviceListView: View {
             // Sections, not dividers: a group that isn't shown leaves no stray separator behind.
             if macAddress != nil || isReachable {
                 Section {
+                    if isReachable, let curtainMode {
+                        Button(
+                            curtainMode ? "Lift Curtain" : "Curtain Mode",
+                            systemImage: curtainMode ? "eye" : "eye.slash.fill"
+                        ) {
+                            toggleCurtain(!curtainMode, on: mac)
+                        }
+                    }
                     Button("Wake", systemImage: "bolt.fill") { power(.wake, "Wake", on: mac, macAddress: macAddress) }
                     if isReachable {
                         Button("Lock Mac", systemImage: "lock.fill") { power(.lock, "Lock", on: mac) }
@@ -955,6 +968,21 @@ struct DeviceListView: View {
             }
         }
         .onHover { if $0 { focusedID = mac.id } }
+    }
+
+    private func toggleCurtain(_ enabled: Bool, on mac: MacEntry) {
+        let previous = previews.curtainModes[mac.id]
+        previews.setCurtainMode(enabled, for: mac.id)
+        let candidates = directory.candidates(for: mac)
+        Task {
+            let confirmed = await MacPowerController.shared.setCurtainMode(enabled, to: candidates)
+            if let confirmed {
+                previews.setCurtainMode(confirmed, for: mac.id)
+            } else {
+                previews.setCurtainMode(previous, for: mac.id)
+                showToast("Curtain Mode", succeeded: false)
+            }
+        }
     }
 
     private func power(_ action: PowerAction, _ title: String, on mac: MacEntry, macAddress: String? = nil) {
@@ -1255,7 +1283,9 @@ private struct PreviewCard: View {
     let isOnline: Bool
     let needsPairing: Bool
     let activeClientName: String?
+    let curtainMode: Bool?
     let image: PlatformImage?
+    let onToggleCurtain: (() -> Void)?
     let action: () -> Void
 
     static let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
@@ -1303,11 +1333,46 @@ private struct PreviewCard: View {
                         .padding(12)
                     }
                 }
-                .overlay(alignment: .bottomLeading) { caption.padding(12) }
+                .overlay(alignment: .bottomLeading) {
+                    caption
+                        .padding(.leading, 12)
+                        .padding(.bottom, 12)
+                        .padding(.trailing, showsCurtainButton ? (curtainMode == true ? 116 : 60) : 12)
+                }
                 .contentShape(Self.shape)
         }
         .buttonStyle(PressScaleStyle())
+        .overlay(alignment: .bottomTrailing) {
+            if showsCurtainButton, let curtain = curtainMode, let onToggleCurtain {
+                Button(action: onToggleCurtain) {
+                    HStack(spacing: 6) {
+                        Image(systemName: curtain ? "eye.slash.fill" : "eye.slash")
+                            .contentTransition(.symbolEffect(.replace))
+                        if curtain {
+                            Text("Curtain")
+                        }
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(curtain ? AnyShapeStyle(.orange) : AnyShapeStyle(.primary))
+                    .padding(.horizontal, curtain ? 12 : 0)
+                    .frame(minWidth: 36, minHeight: 36)
+                    .contentShape(.capsule)
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: .capsule)
+                .accessibilityLabel(curtain ? "Lift Curtain" : "Curtain Mode")
+                #if os(macOS)
+                .help(curtain ? "Mac display blacked out — click to restore" : "Black out Mac's display")
+                #endif
+                .animation(.spring(duration: 0.25), value: curtain)
+                .padding(12)
+            }
+        }
         .accessibilityLabel(name)
+    }
+
+    private var showsCurtainButton: Bool {
+        isOnline && !needsPairing && curtainMode != nil && onToggleCurtain != nil
     }
 
     /// Keeps the caption readable over a bright wallpaper, and dims a Mac that still needs pairing.

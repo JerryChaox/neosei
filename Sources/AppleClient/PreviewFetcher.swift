@@ -32,6 +32,8 @@ final class PreviewFetcher {
     private(set) var activeRoute: [MacEntry.ID: ConnectionRoute] = [:]
     /// Name of the other client currently streaming this Mac, if any.
     private(set) var activeClients: [MacEntry.ID: String] = [:]
+    /// Live Curtain Mode state on the remote Mac (`nil` on headless Macs or legacy hosts).
+    private(set) var curtainModes: [MacEntry.ID: Bool] = [:]
     /// Reachable, but the host doesn't trust this device yet.
     private(set) var needsPairing: [MacEntry.ID: Bool] = [:]
     /// Entries whose authChallenge hostID matches this exact Mac (hidden to prevent mirror loop).
@@ -58,6 +60,10 @@ final class PreviewFetcher {
     func isSelf(_ mac: MacEntry) -> Bool { selfHostIDs.contains(mac.id) }
 
     func image(for mac: MacEntry) -> PlatformImage? { images[mac.id] }
+
+    func setCurtainMode(_ enabled: Bool?, for id: MacEntry.ID) {
+        curtainModes[id] = enabled
+    }
 
     /// Shows cached previews immediately, then refreshes each Mac in the background.
     func refresh(_ macs: [MacEntry]) {
@@ -86,7 +92,7 @@ final class PreviewFetcher {
                 needsPairing[mac.id] = true
                 activeRoute[mac.id] = route
                 if let hostName, !hostName.isEmpty { hostNames[mac.id] = hostName }
-            case let .frame(route, target, hostID, hostName, jpegData, activeClientName, lanHost):
+            case let .frame(route, target, hostID, hostName, jpegData, activeClientName, curtainMode, lanHost):
                 if let hostID {
                     onResolvedIdentity?(hostID, hostName, target)
                     if let lanHost { onTrustedLANHost?(hostID, lanHost) }
@@ -102,6 +108,7 @@ final class PreviewFetcher {
                 activeRoute[mac.id] = route
                 hostNames[mac.id] = hostName
                 activeClients[mac.id] = activeClientName
+                curtainModes[mac.id] = curtainMode
                 let url = cacheURL(for: mac.id)
                 Task.detached(priority: .utility) { try? jpegData.write(to: url, options: .atomic) }
             case .unreachable:
@@ -117,6 +124,7 @@ final class PreviewFetcher {
         hostNames[id] = nil
         activeRoute[id] = nil
         activeClients[id] = nil
+        curtainModes[id] = nil
         needsPairing[id] = nil
         try? FileManager.default.removeItem(at: cacheURL(for: id))
     }
@@ -147,7 +155,7 @@ final class PreviewFetcher {
     }
 
     private enum PreviewResult: Sendable {
-        case frame(route: ConnectionRoute, target: MacTarget, hostID: String?, hostName: String, jpeg: Data, activeClientName: String?, lanHost: String?)
+        case frame(route: ConnectionRoute, target: MacTarget, hostID: String?, hostName: String, jpeg: Data, activeClientName: String?, curtainMode: Bool?, lanHost: String?)
         case pairingRequired(route: ConnectionRoute, target: MacTarget, hostID: String?, hostName: String?)
         case selfHost
         case unreachable
@@ -224,7 +232,7 @@ final class PreviewFetcher {
                     ))
                 case .selfHost:
                     outcome.resolve(.selfHost)
-                case let .passthrough(.previewFrame(hostName, _, _, jpeg, activeClientName)):
+                case let .passthrough(.previewFrame(hostName, _, _, jpeg, activeClientName, curtainMode)):
                     outcome.resolve(.frame(
                         route: candidate.route,
                         target: candidate.target,
@@ -232,6 +240,7 @@ final class PreviewFetcher {
                         hostName: hostName,
                         jpeg: jpeg,
                         activeClientName: activeClientName,
+                        curtainMode: curtainMode,
                         lanHost: lanIPv4(of: candidate, session: session)
                     ))
                 case .passthrough, .consumed:
