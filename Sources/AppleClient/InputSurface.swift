@@ -9,34 +9,6 @@ enum PointerMode: String {
     case trackpad
 }
 
-extension MacKeyCode {
-    #if os(iOS)
-    /// USB HID usage (UIKey.keyCode) → macOS virtual key code, for hardware keyboards on iPad/iPhone.
-    static let forHIDUsage: [Int: UInt16] = {
-        var map: [Int: UInt16] = [:]
-        for (offset, char) in "abcdefghijklmnopqrstuvwxyz1234567890".enumerated() {
-            map[0x04 + offset] = forCharacter[char]
-        }
-        let punctuation: [(Int, Character)] = [
-            (0x2C, " "), (0x2D, "-"), (0x2E, "="), (0x2F, "["), (0x30, "]"), (0x31, "\\"),
-            (0x33, ";"), (0x34, "'"), (0x35, "`"), (0x36, ","), (0x37, "."), (0x38, "/"),
-        ]
-        for (usage, char) in punctuation { map[usage] = forCharacter[char] }
-        let special: [Int: UInt16] = [
-            0x28: returnKey, 0x29: escape, 0x2A: delete, 0x2B: tab, 0x39: 57,
-            0x3A: 122, 0x3B: 120, 0x3C: 99, 0x3D: 118, 0x3E: 96, 0x3F: 97,
-            0x40: 98, 0x41: 100, 0x42: 101, 0x43: 109, 0x44: 103, 0x45: 111,
-            0x4A: 115, 0x4B: 116, 0x4C: 117, 0x4D: 119, 0x4E: 121,
-            0x4F: rightArrow, 0x50: leftArrow, 0x51: downArrow, 0x52: upArrow,
-            // Left and right Control, Shift, Option, Command.
-            0xE0: 59, 0xE1: 56, 0xE2: 58, 0xE3: 55, 0xE4: 62, 0xE5: 60, 0xE6: 61, 0xE7: 54,
-        ]
-        map.merge(special) { $1 }
-        return map
-    }()
-    #endif
-}
-
 /// Maps a point in the stream surface to normalized display coordinates under aspect-fill.
 private func normalizedPoint(_ point: CGPoint, bounds: CGSize, picture: CGSize?) -> (x: Double, y: Double) {
     guard bounds.width > 0, bounds.height > 0 else { return (0, 0) }
@@ -68,6 +40,7 @@ private let fingerTouchTypes = [UITouch.TouchType.direct, .pencil].map { NSNumbe
 struct IOSStreamCanvas: UIViewRepresentable {
     let session: ClientSession
     let mode: PointerMode
+    let shortcutMap: HardwareShortcutMap
     let softKeyboard: Bool
     /// False while an overlay (pairing card) needs the keyboard.
     let capturesKeyboard: Bool
@@ -89,6 +62,7 @@ struct IOSStreamCanvas: UIViewRepresentable {
     func updateUIView(_ view: StreamCanvasView, context: Context) {
         view.session = session
         view.mode = mode
+        view.shortcutMap = shortcutMap
         view.softKeyboard = softKeyboard
         view.capturesKeyboard = capturesKeyboard
         view.hidesPointer = hidesPointer
@@ -102,9 +76,18 @@ struct IOSStreamCanvas: UIViewRepresentable {
 }
 
 final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate, UIPointerInteractionDelegate {
-    weak var session: ClientSession?
+    weak var session: ClientSession? {
+        didSet {
+            if session !== oldValue {
+                HardwareKeyboard.syncMap(shortcutMap, to: session)
+            }
+        }
+    }
     var mode: PointerMode = .touch {
         didSet { if mode != oldValue { updateGestureRouting() } }
+    }
+    var shortcutMap: HardwareShortcutMap = .option {
+        didSet { HardwareKeyboard.syncMap(shortcutMap, to: session) }
     }
     var onMetrics: ((ViewportMetrics) -> Void)?
     var onZoomStateChanged: ((Bool) -> Void)?
@@ -121,7 +104,14 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
     /// The pairing card's code field gives the keyboard up to no one: take it back, or a hardware
     /// keyboard stays dead until the software one is toggled.
     var capturesKeyboard = true {
-        didSet { if capturesKeyboard, !oldValue { claimKeyboard() } }
+        didSet {
+            guard capturesKeyboard != oldValue else { return }
+            if capturesKeyboard {
+                claimKeyboard()
+            } else {
+                HardwareKeyboard.releaseAll(to: session)
+            }
+        }
     }
 
     var hidesPointer = false {
@@ -231,6 +221,7 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         trackpad.canBeginScroll = { [weak self] in self?.fingers.isPairSpreading() != true }
 
         keyboardProxy.session = { [weak self] in self?.session }
+        keyboardProxy.isCapturing = { [weak self] in self?.capturesKeyboard ?? false }
         keyboardProxy.onEndEditing = { [weak self] in self?.softKeyboardEnded() }
         addSubview(keyboardProxy)
         updateGestureRouting()
@@ -239,14 +230,34 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
             name: UIApplication.willResignActiveNotification, object: nil
         )
         NotificationCenter.default.addObserver(
+            self, selector: #selector(sceneWillDeactivate),
+            name: UIScene.willDeactivateNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(sceneDidActivate),
+            name: UIScene.didActivateNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
             self, selector: #selector(windowResignedKey),
             name: UIWindow.didResignKeyNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(windowBecameKey),
+            name: UIWindow.didBecomeKeyNotification, object: nil
         )
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
+    private lazy var interceptedKeyCommands: [UIKeyCommand] = HardwareKeyboard.makeInterceptedKeyCommands(
+        action: #selector(handleInterceptedKeyCommand(_:))
+    )
+
     override var canBecomeFirstResponder: Bool { true }
+
+    override var keyCommands: [UIKeyCommand]? {
+        capturesKeyboard ? interceptedKeyCommands : nil
+    }
 
     /// Three-finger swipes belong to the remote Mac, not to iOS undo/redo.
     override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
@@ -262,17 +273,37 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         if newWindow == nil { releasePointer() }
     }
 
-    /// The remote mouse button must never stay down once our gestures can no longer end it.
+    /// The remote mouse button and hardware keys must never stay down once our gestures or presses
+    /// can no longer end them.
     @objc private func releasePointer() {
         endTouchDrag()
         endPointerPress()
         trackpad.cancel()
-        HardwareKeyboard.releaseModifiers(to: session)
+        HardwareKeyboard.releaseAll(to: session)
+    }
+
+    /// Stage Manager / Split View / iPadOS multi-window focus moved to another scene.
+    @objc private func sceneWillDeactivate(_ note: Notification) {
+        if note.object as? UIScene === window?.windowScene { releasePointer() }
+    }
+
+    @objc private func sceneDidActivate(_ note: Notification) {
+        if note.object as? UIScene === window?.windowScene { reclaimKeyboardIfNeeded() }
     }
 
     /// Another window beside ours took the keyboard: a modifier's release would go there.
     @objc private func windowResignedKey(_ note: Notification) {
-        if note.object as? UIWindow === window { HardwareKeyboard.releaseModifiers(to: session) }
+        if note.object as? UIWindow === window { releasePointer() }
+    }
+
+    @objc private func windowBecameKey(_ note: Notification) {
+        if note.object as? UIWindow === window { reclaimKeyboardIfNeeded() }
+    }
+
+    private func reclaimKeyboardIfNeeded() {
+        guard capturesKeyboard, window != nil else { return }
+        let target: UIResponder = softKeyboard ? keyboardProxy : self
+        if !target.isFirstResponder { target.becomeFirstResponder() }
     }
 
     override func layoutSubviews() {
@@ -407,6 +438,7 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
 
     @objc private func handleTap(_ g: UITapGestureRecognizer) {
         guard !isPinching() else { return }
+        reclaimKeyboardIfNeeded()
         let p = g.location(in: videoView)
         absolute(.move, inVideoPoint: p)
         absolute(.down, inVideoPoint: p)
@@ -519,6 +551,7 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
         let p = g.location(in: videoView)
         switch g.state {
         case .began:
+            reclaimKeyboardIfNeeded()
             absolute(.move, inVideoPoint: p)
             absolute(g.isSecondary ? .rightDown : .down, inVideoPoint: p)
             pointerPress = (p, g.isSecondary)
@@ -528,6 +561,12 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
             absolute(.move, inVideoPoint: p)
             pointerPress?.point = p
             pointerLocation = p
+        case .ended:
+            if pointerPress != nil {
+                pointerPress?.point = p
+                pointerLocation = p
+            }
+            endPointerPress()
         default:
             endPointerPress()
         }
@@ -551,6 +590,10 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
     }
 
     // MARK: Hardware keyboard
+
+    @objc private func handleInterceptedKeyCommand(_ command: UIKeyCommand) {
+        HardwareKeyboard.handle(command, to: session)
+    }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         if !HardwareKeyboard.forward(presses, isDown: true, to: session) { super.pressesBegan(presses, with: event) }
@@ -1111,50 +1154,173 @@ final class TrackpadSurfaceView: UIView {
 
 // MARK: - Keyboard
 
-/// Bluetooth / USB keyboard presses → Mac key events, whichever view is first responder.
+/// Bluetooth / USB keyboard presses and preempted `UIKeyCommand`s → Mac key events, whichever view
+/// is first responder.
 @MainActor
 private enum HardwareKeyboard {
+    private struct CommandLookupKey: Hashable {
+        let input: String
+        let modifiers: Int
+    }
+
+    private struct PreemptedShortcut {
+        let input: String
+        let modifiers: UIKeyModifierFlags
+        let hidUsage: Int
+    }
+
+    /// Shortcuts that iPadOS 26's menu bar, focus engine, text system, or input-source switcher
+    /// would otherwise steal before `pressesBegan`. Registered with `wantsPriorityOverSystemBehavior`
+    /// so they route straight through `HardwareKeyboardState` to the Mac.
+    ///
+    /// Note: SpringBoard still hard-intercepts ⌘Tab, ⌘Space, ⌘⇧3/4, and fullscreen ⌘H globally;
+    /// ⌘Space / ⌘H / ⌘⇧3/4 are still listed here on a best-effort basis while `HardwareShortcutMap`
+    /// provides the hardware substitute remap (default ⌥Tab / ⌥Space).
+    private static let preemptedShortcuts: [PreemptedShortcut] = [
+        // Window & app lifecycle (iPadOS 26 menu bar + multi-scene commands)
+        PreemptedShortcut(input: "h", modifiers: .command, hidUsage: 0x0B),
+        PreemptedShortcut(input: "h", modifiers: [.command, .alternate], hidUsage: 0x0B),
+        PreemptedShortcut(input: "m", modifiers: .command, hidUsage: 0x10),
+        PreemptedShortcut(input: "m", modifiers: [.command, .alternate], hidUsage: 0x10),
+        PreemptedShortcut(input: "q", modifiers: .command, hidUsage: 0x14),
+        PreemptedShortcut(input: "w", modifiers: .command, hidUsage: 0x1A),
+        PreemptedShortcut(input: "w", modifiers: [.command, .shift], hidUsage: 0x1A),
+        PreemptedShortcut(input: "w", modifiers: [.command, .alternate], hidUsage: 0x1A),
+        PreemptedShortcut(input: "n", modifiers: .command, hidUsage: 0x11),
+        PreemptedShortcut(input: "n", modifiers: [.command, .shift], hidUsage: 0x11),
+        PreemptedShortcut(input: "n", modifiers: [.command, .alternate], hidUsage: 0x11),
+        PreemptedShortcut(input: "t", modifiers: .command, hidUsage: 0x17),
+        PreemptedShortcut(input: "t", modifiers: [.command, .shift], hidUsage: 0x17),
+        PreemptedShortcut(input: ",", modifiers: .command, hidUsage: 0x36),
+        PreemptedShortcut(input: "f", modifiers: [.command, .control], hidUsage: 0x09),
+        // System, Spotlight, input source, cancel, screenshots
+        PreemptedShortcut(input: " ", modifiers: .command, hidUsage: 0x2C),
+        PreemptedShortcut(input: " ", modifiers: [.command, .alternate], hidUsage: 0x2C),
+        PreemptedShortcut(input: " ", modifiers: .control, hidUsage: 0x2C),
+        PreemptedShortcut(input: " ", modifiers: [.control, .shift], hidUsage: 0x2C),
+        PreemptedShortcut(input: " ", modifiers: .alternate, hidUsage: 0x2C),
+        PreemptedShortcut(input: ".", modifiers: .command, hidUsage: 0x37),
+        PreemptedShortcut(input: "3", modifiers: [.command, .shift], hidUsage: 0x20),
+        PreemptedShortcut(input: "4", modifiers: [.command, .shift], hidUsage: 0x21),
+        PreemptedShortcut(input: "5", modifiers: [.command, .shift], hidUsage: 0x22),
+        // Focus & tab navigation (preempts Full Keyboard Access and UITextView focus)
+        PreemptedShortcut(input: "\t", modifiers: [], hidUsage: 0x2B),
+        PreemptedShortcut(input: "\t", modifiers: .shift, hidUsage: 0x2B),
+        PreemptedShortcut(input: "\t", modifiers: .alternate, hidUsage: 0x2B),
+        PreemptedShortcut(input: "\t", modifiers: [.alternate, .shift], hidUsage: 0x2B),
+        PreemptedShortcut(input: "\t", modifiers: .control, hidUsage: 0x2B),
+        PreemptedShortcut(input: "\t", modifiers: [.control, .shift], hidUsage: 0x2B),
+        PreemptedShortcut(input: UIKeyCommand.inputEscape, modifiers: [], hidUsage: 0x29),
+        // Standard Edit / Document / Find menu (iPadOS 26 menu bar + UITextView proxy)
+        PreemptedShortcut(input: "z", modifiers: .command, hidUsage: 0x1D),
+        PreemptedShortcut(input: "z", modifiers: [.command, .shift], hidUsage: 0x1D),
+        PreemptedShortcut(input: "x", modifiers: .command, hidUsage: 0x1B),
+        PreemptedShortcut(input: "c", modifiers: .command, hidUsage: 0x06),
+        PreemptedShortcut(input: "v", modifiers: .command, hidUsage: 0x19),
+        PreemptedShortcut(input: "a", modifiers: .command, hidUsage: 0x04),
+        PreemptedShortcut(input: "f", modifiers: .command, hidUsage: 0x09),
+        PreemptedShortcut(input: "f", modifiers: [.command, .alternate], hidUsage: 0x09),
+        PreemptedShortcut(input: "g", modifiers: .command, hidUsage: 0x0A),
+        PreemptedShortcut(input: "g", modifiers: [.command, .shift], hidUsage: 0x0A),
+        PreemptedShortcut(input: "s", modifiers: .command, hidUsage: 0x16),
+        PreemptedShortcut(input: "s", modifiers: [.command, .shift], hidUsage: 0x16),
+        PreemptedShortcut(input: "o", modifiers: .command, hidUsage: 0x12),
+        PreemptedShortcut(input: "p", modifiers: .command, hidUsage: 0x13),
+        PreemptedShortcut(input: "b", modifiers: .command, hidUsage: 0x05),
+        PreemptedShortcut(input: "i", modifiers: .command, hidUsage: 0x0C),
+        PreemptedShortcut(input: "u", modifiers: .command, hidUsage: 0x18),
+    ]
+
+    private static let relevantModifiers: UIKeyModifierFlags = [.shift, .control, .alternate, .command]
+
+    private static let hidUsageByCommand: [CommandLookupKey: Int] = {
+        var table: [CommandLookupKey: Int] = [:]
+        for item in preemptedShortcuts {
+            let key = CommandLookupKey(
+                input: item.input,
+                modifiers: item.modifiers.intersection(relevantModifiers).rawValue
+            )
+            table[key] = item.hidUsage
+        }
+        return table
+    }()
+
+    static func makeInterceptedKeyCommands(action: Selector) -> [UIKeyCommand] {
+        preemptedShortcuts.map { item in
+            let command = UIKeyCommand(input: item.input, modifierFlags: item.modifiers, action: action)
+            command.wantsPriorityOverSystemBehavior = true
+            command.allowsAutomaticLocalization = false
+            command.allowsAutomaticMirroring = false
+            return command
+        }
+    }
+
+    static func syncMap(_ map: HardwareShortcutMap, to session: ClientSession?) {
+        guard let session else { return }
+        for event in session.hardwareKeyboard.setMap(map) {
+            session.sendInput(event)
+        }
+    }
+
+    static func handle(_ command: UIKeyCommand, to session: ClientSession?) {
+        guard let session, let input = command.input else { return }
+        let lookup = CommandLookupKey(
+            input: input,
+            modifiers: command.modifierFlags.intersection(relevantModifiers).rawValue
+        )
+        guard let hidUsage = hidUsageByCommand[lookup] else { return }
+        let result = session.hardwareKeyboard.handleInterceptedCommand(
+            hidUsage: hidUsage,
+            physicalModifiers: modifiers(command.modifierFlags),
+            latchedModifiers: session.latchedModifiers
+        )
+        for event in result.events {
+            session.sendInput(event)
+        }
+        if result.consumedLatched {
+            session.latchedModifiers = []
+        }
+    }
+
     /// Returns true when every press mapped to a Mac key and was sent. Modifiers latched on the
     /// accessory bar join the hardware ones and release with the key.
     static func forward(_ presses: Set<UIPress>, isDown: Bool, to session: ClientSession?) -> Bool {
         guard let session else { return false }
         var handled = true
-        var sent = false
+        var consumedLatched = false
         for press in presses {
-            guard let key = press.key, let code = MacKeyCode.forHIDUsage[key.keyCode.rawValue] else {
+            guard let key = press.key else {
                 handled = false
                 continue
             }
-            if let modifier = modifierKeys[code] {
-                if isDown { session.heldModifierKeys.insert(code) } else { session.heldModifierKeys.remove(code) }
-                // UIKit still reports a modifier as held while its own key comes up.
-                var mods = modifiers(key.modifierFlags)
-                if !isDown, !session.heldModifierKeys.contains(where: { modifierKeys[$0] == modifier }) { mods.remove(modifier) }
-                session.sendInput(.key(keyCode: code, isDown: isDown, modifiers: mods))
-            } else {
-                // The Mac holds these already; iPadOS drops ⌘ from the flags of ⌘-period.
-                let held = session.heldModifierKeys.reduce(into: KeyModifiers()) { $0.formUnion(modifierKeys[$1] ?? []) }
-                let mods = modifiers(key.modifierFlags).union(held).union(session.latchedModifiers)
-                session.sendInput(.key(keyCode: code, isDown: isDown, modifiers: mods))
-                sent = true
+            let result = session.hardwareKeyboard.handlePress(
+                hidUsage: key.keyCode.rawValue,
+                isDown: isDown,
+                physicalModifiers: modifiers(key.modifierFlags),
+                latchedModifiers: consumedLatched ? [] : session.latchedModifiers
+            )
+            if !result.recognized {
+                handled = false
+                continue
             }
+            for event in result.events {
+                session.sendInput(event)
+            }
+            if result.consumedLatched { consumedLatched = true }
         }
-        if sent, !isDown, !session.latchedModifiers.isEmpty {
+        if consumedLatched {
             session.latchedModifiers = []
         }
         return handled
     }
 
-    private static let modifierKeys: [UInt16: KeyModifiers] = [
-        54: .command, 55: .command, 56: .shift, 60: .shift, 58: .option, 61: .option, 59: .control, 62: .control,
-    ]
-    /// Lets go of modifiers whose release will never arrive: iPadOS keeps the rest of a ⌘-Tab.
-    static func releaseModifiers(to session: ClientSession?) {
+    /// Lets go of every held key and modifier whose release will never arrive (⌘Tab away, Spotlight,
+    /// Stage Manager focus switch, or overlay takeover).
+    static func releaseAll(to session: ClientSession?) {
         guard let session else { return }
-        for keyCode in session.heldModifierKeys {
-            session.sendInput(.key(keyCode: keyCode, isDown: false, modifiers: []))
+        for event in session.hardwareKeyboard.releaseAll() {
+            session.sendInput(event)
         }
-        session.heldModifierKeys = []
     }
 
     private static func modifiers(_ flags: UIKeyModifierFlags) -> KeyModifiers {
@@ -1171,8 +1337,12 @@ private enum HardwareKeyboard {
 /// IMEs (Pinyin, emoji, dictation) compose normally; only committed text is sent to the host.
 private final class KeyboardProxyView: UITextView, UITextViewDelegate {
     var session: () -> ClientSession? = { nil }
+    var isCapturing: () -> Bool = { true }
     var onEndEditing: (() -> Void)?
     private var dictationFlush: Task<Void, Never>?
+    private lazy var interceptedKeyCommands: [UIKeyCommand] = HardwareKeyboard.makeInterceptedKeyCommands(
+        action: #selector(handleInterceptedKeyCommand(_:))
+    )
 
     init() {
         // Outside the parent's bounds so it never intercepts touches.
@@ -1198,6 +1368,14 @@ private final class KeyboardProxyView: UITextView, UITextViewDelegate {
     required init?(coder: NSCoder) { fatalError() }
 
     override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
+
+    override var keyCommands: [UIKeyCommand]? {
+        isCapturing() ? interceptedKeyCommands : nil
+    }
+
+    @objc private func handleInterceptedKeyCommand(_ command: UIKeyCommand) {
+        HardwareKeyboard.handle(command, to: session())
+    }
 
     private var isDictating: Bool { textInputMode?.primaryLanguage == "dictation" }
 
