@@ -97,3 +97,8 @@ Every view in `MacHost` and `AppleClient` MUST follow these rules:
 - **Host test machine**: `macmini` (`ssh://macmini`, Apple M6, macOS 27.0, Tailscale Direct `100.75.204.89`).
 - **Dev & macOS Client**: local MacBook (`jiawei-macbook`, macOS 26.6.2, Xcode 27.2, Tailscale `100.91.2.97`).
 - **iOS Client**: paired physical iPhone (`00008150-001E611C1439401C`).
+
+## Release Checklist
+- **TestFlight → always update external `Beta` group**: Every time a new iOS/iPadOS build is uploaded (`make testflight`) and finishes processing (`VALID`), **always** update its `en-US` "What to Test" (`betaBuildLocalizations`), add the build to the external **`Beta`** TestFlight group (not just internal `Team`), and submit it to Beta App Review (`betaAppReviewSubmissions`) so public-link testers stay on the latest build.
+- **macOS release**: Run `make release-macos VERSION=x.y.z` (Developer ID sign + Apple notarize + staple + upload `Neosei.dmg` & `SHA256SUMS.txt` to GitHub Release `v<VERSION>`), update release notes, and install the notarized DMG on both the local MacBook and `macmini`.
+- **iOS App Store release**: Attach the latest verified build to the target `appStoreVersion`, update `en-US` `whatsNew`, and submit for review (`releaseType: AFTER_APPROVAL`).
