@@ -1055,44 +1055,50 @@ struct DeviceListView: View {
                 Spacer()
                 Button { showTailscale = true } label: {
                     TailscaleMark(size: 18)
-                }
-                    .accessibilityLabel("Network")
-                    .buttonStyle(.plain)
-                    .frame(width: 44, height: 44)
-                    .overlay(alignment: .topTrailing) {
-                        Circle()
-                            .fill(NetworkSheet.statusColor(EmbeddedTailscale.shared.state))
-                            .frame(width: 7, height: 7)
-                            .offset(x: -9, y: 9)
-                    }
-                    .contentShape(.circle)
-                    .glassEffect(.regular.interactive(), in: .circle)
-                Button("Add Mac", systemImage: "plus") { showAddSheet = true }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.plain)
-                    .font(.title3.weight(.medium))
-                    .frame(width: 44, height: 44)
-                    .contentShape(.circle)
-                    .glassEffect(.regular.interactive(), in: .circle)
-                #if os(macOS)
-                Button("Settings", systemImage: "gearshape") {
-                    withAnimation { showsHostSettings.toggle() }
-                }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.plain)
-                    .font(.title3.weight(.medium))
-                    .frame(width: 44, height: 44)
-                    .overlay(alignment: .topTrailing) {
-                        if let color = hostAttention {
+                        .frame(width: 44, height: 44)
+                        .overlay(alignment: .topTrailing) {
                             Circle()
-                                .fill(color)
+                                .fill(NetworkSheet.statusColor(EmbeddedTailscale.shared.state))
                                 .frame(width: 7, height: 7)
                                 .offset(x: -9, y: 9)
+                                .allowsHitTesting(false)
                         }
-                    }
-                    .contentShape(.circle)
-                    .glassEffect(.regular.interactive(), in: .circle)
-                    .help("Settings")
+                        .contentShape(.circle)
+                }
+                .accessibilityLabel("Network")
+                .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: .circle)
+                Button { showAddSheet = true } label: {
+                    Image(systemName: "plus")
+                        .font(.title3.weight(.medium))
+                        .frame(width: 44, height: 44)
+                        .contentShape(.circle)
+                }
+                .accessibilityLabel("Add Mac")
+                .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: .circle)
+                #if os(macOS)
+                Button {
+                    withAnimation { showsHostSettings.toggle() }
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.title3.weight(.medium))
+                        .frame(width: 44, height: 44)
+                        .overlay(alignment: .topTrailing) {
+                            if let color = hostAttention {
+                                Circle()
+                                    .fill(color)
+                                    .frame(width: 7, height: 7)
+                                    .offset(x: -9, y: 9)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .contentShape(.circle)
+                }
+                .accessibilityLabel("Settings")
+                .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: .circle)
+                .help("Settings")
                 #endif
             }
         }
@@ -1146,13 +1152,15 @@ struct DeviceListView: View {
                 .labelStyle(.titleOnly)
                 .buttonBorderShape(.capsule)
                 .controlSize(.small)
-                Button("Dismiss", systemImage: "xmark") { handleInvite() }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.plain)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
-                    .contentShape(.circle)
+                Button { handleInvite() } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(.circle)
+                }
+                .accessibilityLabel("Dismiss")
+                .buttonStyle(.plain)
             }
             .padding(.leading, 16)
             .padding(.trailing, 10)
@@ -1173,15 +1181,17 @@ struct DeviceListView: View {
                 .buttonStyle(.glassProminent)
                 .buttonBorderShape(.capsule)
                 .controlSize(.small)
-                Button("Dismiss", systemImage: "xmark") {
+                Button {
                     dismissedTailscalePrompt = true
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(.circle)
                 }
-                .labelStyle(.iconOnly)
+                .accessibilityLabel("Dismiss")
                 .buttonStyle(.plain)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 24, height: 24)
-                .contentShape(.circle)
             }
             .padding(.leading, 16)
             .padding(.trailing, 10)
@@ -1206,15 +1216,17 @@ struct DeviceListView: View {
                 .buttonStyle(.glassProminent)
                 .buttonBorderShape(.capsule)
                 .controlSize(.small)
-                Button("Dismiss", systemImage: "xmark") {
+                Button {
                     dismissedTailscalePrompt = true
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(.circle)
                 }
-                .labelStyle(.iconOnly)
+                .accessibilityLabel("Dismiss")
                 .buttonStyle(.plain)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 24, height: 24)
-                .contentShape(.circle)
             }
             .padding(.leading, 16)
             .padding(.trailing, 10)
