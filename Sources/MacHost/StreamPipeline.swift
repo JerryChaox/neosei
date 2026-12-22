@@ -30,7 +30,9 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     private let lock = NSLock()
     private var stream: SCStream?
+    private var scDisplay: SCDisplay?
     private var streamConfig: SCStreamConfiguration?
+    private var excludedWindowIDs: Set<CGWindowID>
     private var stopped = false
     private var forceKeyframe = true
     private var stats = Stats()
@@ -51,12 +53,13 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var recoveryPending = false
 
     init(displayID: CGDirectDisplayID, width: Int, height: Int, refreshRate: Int, showsCursor: Bool = true,
-         sender: any MediaFrameSink) throws {
+         excludedWindowIDs: Set<CGWindowID> = [], sender: any MediaFrameSink) throws {
         self.displayID = displayID
         self.width = width
         self.height = height
         self.refreshRate = refreshRate
         self.showsCursor = showsCursor
+        self.excludedWindowIDs = excludedWindowIDs
         self.sender = sender
         self.maxBitrate = refreshRate >= 120 ? 18_000_000 : 12_000_000
         self.targetBitrate = maxBitrate
@@ -84,13 +87,16 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         config.channelCount = 2
         config.excludesCurrentProcessAudio = true
 
-        let stream = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: config, delegate: self)
+        let excludedIDs = lock.withLock { excludedWindowIDs }
+        let excludedWindows = try await Self.resolveExcludedWindows(ids: excludedIDs)
+        let stream = SCStream(filter: SCContentFilter(display: display, excludingWindows: excludedWindows), configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
         try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
 
         let alreadyStopped = lock.withLock {
             if !stopped {
                 self.stream = stream
+                self.scDisplay = display
                 self.streamConfig = config
             }
             return stopped
@@ -112,6 +118,7 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     func stop() async {
         let stream = lock.withLock {
             stopped = true
+            scDisplay = nil
             defer { self.stream = nil }
             return self.stream
         }
@@ -146,6 +153,43 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 self.resendLatestAsKeyframe()
             }
         }
+    }
+
+    /// Dynamically updates excluded curtain windows on a live stream without restarting capture.
+    /// Returns `true` when every requested window ID was found and excluded (or stream is not started yet).
+    @discardableResult
+    func setExcludedWindowIDs(_ ids: Set<CGWindowID>) async -> Bool {
+        let target: (SCStream, SCDisplay)? = lock.withLock {
+            excludedWindowIDs = ids
+            guard !stopped, let stream, let scDisplay else { return nil }
+            return (stream, scDisplay)
+        }
+        guard let (stream, display) = target else { return true }
+        do {
+            let windows = try await Self.resolveExcludedWindows(ids: ids)
+            if !ids.isEmpty && windows.count < ids.count {
+                hostLog.warning("Curtain exclusion incomplete: found \(windows.count, privacy: .public)/\(ids.count, privacy: .public) window(s)")
+                return false
+            }
+            let filter = SCContentFilter(display: display, excludingWindows: windows)
+            try await stream.updateContentFilter(filter)
+            return true
+        } catch {
+            hostLog.error("Failed to update SCContentFilter for Curtain Mode: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    private static func resolveExcludedWindows(ids: Set<CGWindowID>) async throws -> [SCWindow] {
+        guard !ids.isEmpty else { return [] }
+        var matched: [SCWindow] = []
+        for attempt in 0..<8 {
+            if attempt > 0 { try await Task.sleep(for: .milliseconds(40)) }
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            matched = content.windows.filter { ids.contains($0.windowID) }
+            if matched.count == ids.count { return matched }
+        }
+        return matched
     }
 
     /// Dynamically toggles remote cursor capture without restarting SCStream so macOS clients

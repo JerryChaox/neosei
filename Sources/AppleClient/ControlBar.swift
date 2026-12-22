@@ -131,6 +131,16 @@ struct ControlBar: View {
             ) {
                 session.isMuted.toggle()
             }
+            if includesAll, let curtain = session.hostCurtainMode {
+                Toggle(
+                    "Curtain Mode",
+                    systemImage: curtain ? "eye.slash.fill" : "eye.slash",
+                    isOn: Binding(
+                        get: { curtain },
+                        set: { session.setCurtainMode($0) }
+                    )
+                )
+            }
             VoiceKeyMenu(session: session)
             DisplayScalePicker(session: session)
             if includesAll {
@@ -145,7 +155,7 @@ struct ControlBar: View {
             }
             Button("Refresh Stream", systemImage: "arrow.triangle.2.circlepath") { session.requestIDR() }
             if includesAll {
-                Menu("Power", systemImage: "power") { PowerMenuItems(session: session) }
+                Menu("Power", systemImage: "power") { PowerMenuItems(session: session, includesCurtain: false) }
                 if let onHide { Button("Hide Controls", systemImage: hidesUpward ? "chevron.up" : "chevron.down", action: onHide) }
             }
             Divider()

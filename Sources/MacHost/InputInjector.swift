@@ -5,6 +5,9 @@ import SharedCore
 /// Posts remote input as CGEvents confined to the virtual display's global bounds.
 @MainActor
 final class InputInjector {
+    /// Stamped onto every CGEvent posted by Neosei so Curtain Mode's event tap passes remote input through.
+    static let remoteEventTag: Int64 = 0x4E53_4352_544E // "NSCRTN"
+
     private var displayID: CGDirectDisplayID
     private let source = CGEventSource(stateID: .hidSystemState)
     private var cursor: CGPoint
@@ -70,7 +73,7 @@ final class InputInjector {
             let event = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: isDown)
             // A modifier latched on the client never gets a key-up of its own, so the key's must not carry it.
             event?.flags = (isDown ? Self.flags(modifiers) : heldModifiers).union(Self.intrinsicFlags(of: keyCode))
-            event?.post(tap: .cghidEventTap)
+            Self.postRemote(event)
         case let .text(text):
             Self.typeText(text, source: source)
         case let .systemGesture(gesture):
@@ -92,7 +95,7 @@ final class InputInjector {
         for key in keysDown {
             let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false)
             event?.flags = []
-            event?.post(tap: .cghidEventTap)
+            Self.postRemote(event)
         }
         keysDown.removeAll()
     }
@@ -109,13 +112,19 @@ final class InputInjector {
         tap(shiftKey, flags: .maskShift)
     }
 
+    static func postRemote(_ event: CGEvent?) {
+        guard let event else { return }
+        event.setIntegerValueField(.eventSourceUserData, value: remoteEventTag)
+        event.post(tap: .cghidEventTap)
+    }
+
     static func tap(_ key: CGKeyCode, flags: CGEventFlags = [], source: CGEventSource? = CGEventSource(stateID: .hidSystemState)) {
         for isDown in [true, false] {
             let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: isDown)
             // macOS keeps the flags of the last key event as its modifier state: a key-up carrying ⌃ leaves it
             // held, and every later click is a right click.
             event?.flags = isDown ? flags : []
-            event?.post(tap: .cghidEventTap)
+            Self.postRemote(event)
         }
     }
 
@@ -160,7 +169,7 @@ final class InputInjector {
             )
             event?.location = cursor
             event?.flags = heldModifiers
-            event?.post(tap: .cghidEventTap)
+            Self.postRemote(event)
         case .pinch:
             break // macOS has no public API to synthesize magnify gestures.
         }
@@ -179,7 +188,7 @@ final class InputInjector {
             event?.setIntegerValueField(.mouseEventDeltaX, value: Int64(whole.dx))
             event?.setIntegerValueField(.mouseEventDeltaY, value: Int64(whole.dy))
         }
-        event?.post(tap: .cghidEventTap)
+        Self.postRemote(event)
     }
 
     private func registerClick() -> Int64 {
@@ -207,7 +216,7 @@ final class InputInjector {
                 // Otherwise a modifier still held on the host turns the text into shortcuts.
                 event?.flags = []
                 event?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-                event?.post(tap: .cghidEventTap)
+                Self.postRemote(event)
             }
             chunk.removeAll(keepingCapacity: true)
         }

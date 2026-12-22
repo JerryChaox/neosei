@@ -185,13 +185,16 @@ public enum ControlMessage: Codable, Sendable, Equatable {
     case unlockSession(password: String)
     /// `microphoneReady` is nil from a host that can't take a microphone, and false until its audio driver is installed.
     /// `voiceKey` is nil from a host that can't press one.
-    case hostState(isLocked: Bool, keepAwake: Bool, macAddress: String?, microphoneReady: Bool? = nil, voiceKey: VoiceKey? = nil)
+    /// `curtainMode` is nil from a host that doesn't support Curtain Mode or has no physical display.
+    case hostState(isLocked: Bool, keepAwake: Bool, macAddress: String?, microphoneReady: Bool? = nil, voiceKey: VoiceKey? = nil, curtainMode: Bool? = nil)
     /// A chunk of the client's voice in `MicrophoneFormat`; an empty one ends the utterance.
     case microphone(Data)
     /// Asks for the audio driver, which the host installs once an administrator password is typed on its screen.
     case installMicrophone
     /// Sent only to a host whose `hostState` carries a `voiceKey`.
     case setVoiceKey(VoiceKey)
+    /// Sent only to a host whose `hostState` carries a non-nil `curtainMode`.
+    case setCurtainMode(Bool)
 }
 
 // MARK: - Media Packet Header (20 bytes, big-endian)

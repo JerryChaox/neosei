@@ -127,6 +127,17 @@ struct HostSettings: View {
 
             Divider()
 
+            if host.curtain.hasPhysicalDisplay {
+                switchRow(Binding(
+                    get: { host.curtain.isEnabled },
+                    set: { host.setCurtainMode($0) }
+                )) {
+                    HStack(spacing: 4) {
+                        Text("Curtain Mode")
+                        InfoButton("About Curtain Mode", "Blacks out this Mac's display while streaming. Press **⌃⌥⌘C** or **Esc** five times on this Mac to lift it.")
+                    }
+                }
+            }
             switchRow(Binding(
                 get: { host.power.keepAwakeEnabled },
                 set: { host.power.keepAwakeEnabled = $0 }
@@ -253,6 +264,7 @@ struct HostSettings: View {
     private func refresh() {
         permissions.refresh()
         host.refreshMicrophone()
+        host.curtain.refreshPhysicalDisplays()
         launchAtLogin = SMAppService.mainApp.status == .enabled
         address = HostAddress.preferred()
     }

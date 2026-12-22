@@ -16,11 +16,12 @@ enum PreviewCapture {
     }
 
     /// Captures the main display, or — on a headless Mac — a short-lived virtual display.
-    static func captureScreen(maxWidth: Int) async throws -> Thumbnail? {
+    static func captureScreen(maxWidth: Int, excludingWindowIDs: Set<CGWindowID> = []) async throws -> Thumbnail? {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let excluded = excludingWindowIDs.isEmpty ? [] : content.windows.filter { excludingWindowIDs.contains($0.windowID) }
         let mainID = CGMainDisplayID()
         if let display = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first {
-            return try await capture(display, maxWidth: maxWidth)
+            return try await capture(display, excludingWindows: excluded, maxWidth: maxWidth)
         }
 
         let temporary = try NSVirtualDisplayHandle.create(
@@ -32,14 +33,14 @@ enum PreviewCapture {
             try await Task.sleep(for: .milliseconds(150))
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             if let display = content.displays.first(where: { $0.displayID == temporary.displayID }) {
-                return try await capture(display, maxWidth: maxWidth)
+                return try await capture(display, excludingWindows: [], maxWidth: maxWidth)
             }
         }
         return nil
     }
 
-    private static func capture(_ display: SCDisplay, maxWidth: Int) async throws -> Thumbnail? {
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+    private static func capture(_ display: SCDisplay, excludingWindows: [SCWindow], maxWidth: Int) async throws -> Thumbnail? {
+        let filter = SCContentFilter(display: display, excludingWindows: excludingWindows)
         let scale = CGFloat(filter.pointPixelScale)
         let fullWidth = filter.contentRect.width * scale
         let fullHeight = filter.contentRect.height * scale

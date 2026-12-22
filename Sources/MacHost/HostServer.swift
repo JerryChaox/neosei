@@ -24,6 +24,7 @@ final class HostServer {
 
     let trust = TrustStore()
     let power = PowerManager()
+    let curtain = CurtainController()
     let updates = UpdateChecker()
 
     @ObservationIgnored private let clipboard = ClipboardSync()
@@ -61,11 +62,28 @@ final class HostServer {
             guard let self else { return }
             self.session?.send(self.hostState)
         }
+        curtain.onStateChanged = { [weak self] in
+            guard let self else { return }
+            self.session?.send(self.hostState)
+        }
+        curtain.onLocalEscape = { [weak self] in
+            guard let self else { return }
+            self.reconfigure { server in
+                _ = await server.pipeline?.setExcludedWindowIDs([])
+            }
+        }
+        curtain.onNeedsShieldActivation = { [weak self] in
+            self?.engageCurtainIfStreaming()
+        }
+        curtain.onExcludeWindowIDs = { [weak self] ids in
+            await self?.pipeline?.setExcludedWindowIDs(ids) ?? true
+        }
         // The mirror is configured for the login session, so it outlives the app: quitting mid-stream has to
         // undo it here or the Mac's own display keeps the client's resolution.
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                self.curtain.hideAllImmediately()
                 self.input?.releaseAll()
                 self.microphone.endSession()
                 self.displayMirror?.stop()
@@ -397,6 +415,8 @@ final class HostServer {
             installMicrophone()
         case let .setVoiceKey(key):
             setVoiceKey(key)
+        case let .setCurtainMode(enabled):
+            setCurtainMode(enabled)
         case let .setCursorVisible(visible):
             cursorVisible = visible
             pipeline?.setCursorVisible(visible)
@@ -420,8 +440,43 @@ final class HostServer {
             keepAwake: power.keepAwakeEnabled,
             macAddress: power.primaryMACAddress,
             microphoneReady: microphoneReady,
-            voiceKey: microphone.voiceKey.setting
+            voiceKey: microphone.voiceKey.setting,
+            curtainMode: curtain.wireState
         )
+    }
+
+    // MARK: - Curtain Mode
+
+    func setCurtainMode(_ enabled: Bool) {
+        let transition = curtain.setEnabled(enabled)
+        if transition.shouldActivateShield {
+            engageCurtainIfStreaming()
+        } else if transition.shouldDeactivateShield {
+            reconfigure { server in
+                _ = await server.pipeline?.setExcludedWindowIDs([])
+            }
+        }
+    }
+
+    /// Zero-flicker mid-stream activation: create invisible panels, exclude them in ScreenCaptureKit first,
+    /// and only then reveal the black shield on the physical display(s).
+    private func engageCurtainIfStreaming() {
+        reconfigure { server in
+            guard server.session != nil, server.curtain.isShieldActive else { return }
+            let ids = server.curtain.prepareHiddenPanelsForExclusion()
+            guard !ids.isEmpty else { return }
+            let excluded = await server.pipeline?.setExcludedWindowIDs(ids) ?? true
+            guard server.session != nil, server.curtain.isShieldActive else {
+                server.curtain.hideAllImmediately()
+                return
+            }
+            if excluded {
+                server.curtain.revealPreparedPanels(animated: true)
+            } else {
+                hostLog.error("Skipping curtain reveal because ScreenCaptureKit could not exclude curtain window(s)")
+                server.curtain.setEnabled(false)
+            }
+        }
     }
 
     // MARK: - Microphone
@@ -616,6 +671,7 @@ final class HostServer {
 
     /// - Parameter reason: told to the client in a `bye` before its connection closes; nil just closes it.
     private func endSession(reason: String? = nil) {
+        curtain.setStreaming(false)
         clipboard.stop()
         microphone.endSession()
         power.setStreamingActive(false)
@@ -662,6 +718,7 @@ final class HostServer {
     private func servePreview(maxWidth: Int, requesterClientID: String?, to source: ControlSession, closeAfter: Bool) {
         let maxWidth = min(max(maxWidth, 64), Self.previewMaxWidth)
         let cached = pipeline?.latestPixelBuffer
+        let excludedWindowIDs = curtain.excludedWindowIDs
         let activeName: String? = (session != nil && activeClientID != requesterClientID) ? connectedClientName : nil
         Task { [hostName] in
             let thumbnail: PreviewCapture.Thumbnail?
@@ -669,7 +726,7 @@ final class HostServer {
                 thumbnail = PreviewCapture.thumbnail(of: cached, maxWidth: maxWidth)
             } else {
                 do {
-                    thumbnail = try await PreviewCapture.captureScreen(maxWidth: maxWidth)
+                    thumbnail = try await PreviewCapture.captureScreen(maxWidth: maxWidth, excludingWindowIDs: excludedWindowIDs)
                 } catch {
                     hostLog.error("Preview capture failed: \(error.localizedDescription, privacy: .public)")
                     thumbnail = nil
@@ -708,7 +765,15 @@ final class HostServer {
     private func beginStreaming(spec: DisplaySpec, for source: ControlSession) async {
         guard source === session else { return }
         await power.wakeDisplayAndWait()
-        guard source === session, let handle = await replaceDisplay(with: spec, for: source) else { return }
+        guard source === session else { return }
+
+        curtain.setStreaming(true)
+        if curtain.isShieldActive {
+            _ = curtain.activateBeforeStreamStart()
+        }
+
+        guard let handle = await replaceDisplay(with: spec, for: source) else { return }
+        curtain.syncPanelFrames()
 
         // End any password-free idle screen saver before reporting initial lock state.
         _ = await power.wakeAndRefreshLockState()
@@ -815,11 +880,13 @@ final class HostServer {
                 hiDPI: hiDPI
             )
             guard display === handle else { return }
+            curtain.syncPanelFrames()
             input?.updateDisplay()
         } else {
             // A display can't grow past the headroom it was created with; a new one can.
             hostLog.info("Virtual display can't resize in place to \(spec.pixelWidth)x\(spec.pixelHeight); rebuilding it")
             guard await replaceDisplay(with: spec, for: source) != nil else { return }
+            curtain.syncPanelFrames()
         }
         await startPipeline()
     }
@@ -834,6 +901,7 @@ final class HostServer {
                 height: Int(handle.pixelHeight),
                 refreshRate: Int(handle.refreshRate),
                 showsCursor: cursorVisible,
+                excludedWindowIDs: curtain.excludedWindowIDs,
                 sender: mediaServer
             )
         } catch {

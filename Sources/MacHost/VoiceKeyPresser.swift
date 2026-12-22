@@ -76,7 +76,7 @@ final class VoiceKeyPresser {
         // Voice apps watch modifier changes, and tell left from right by the device bits.
         if Self.modifierFlags[keyCode] != nil { event.type = .flagsChanged }
         event.flags = flags.union(InputInjector.intrinsicFlags(of: keyCode))
-        event.post(tap: .cghidEventTap)
+        InputInjector.postRemote(event)
     }
 
     /// Each modifier key's flag and side (IOKit's NX_DEVICE…KEYMASK bits).

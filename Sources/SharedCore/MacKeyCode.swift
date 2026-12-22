@@ -6,6 +6,7 @@ public enum MacKeyCode {
     public static let tab: UInt16 = 48
     public static let delete: UInt16 = 51
     public static let escape: UInt16 = 53
+    public static let c: UInt16 = 8
     public static let v: UInt16 = 9
     public static let leftArrow: UInt16 = 123
     public static let rightArrow: UInt16 = 124

@@ -69,6 +69,8 @@ final class ClientSession {
     /// The lock was asked for from this device: unlocking it unasked would undo that. Outlives a reconnect.
     private(set) var lockedFromHere = false
     private(set) var hostKeepAwake = false
+    /// Nil when the host doesn't support Curtain Mode or has no physical display.
+    private(set) var hostCurtainMode: Bool?
     private(set) var hostMacAddress: String?
     #if os(iOS)
     /// Nil when the host can't take a microphone, false until its audio driver is installed. Outlives a reconnect:
@@ -226,6 +228,12 @@ final class ClientSession {
         guard helloSent else { return }
         if [.lock, .displaySleep, .sleep].contains(action) { lockedFromHere = true }
         control?.send(.powerAction(action))
+    }
+
+    func setCurtainMode(_ enabled: Bool) {
+        guard helloSent, hostCurtainMode != nil else { return }
+        hostCurtainMode = enabled
+        control?.send(.setCurtainMode(enabled))
     }
 
     func sendUnlock(password: String) {
@@ -581,7 +589,7 @@ final class ClientSession {
             learn(macAddress: macAddress)
             syncLocalClipboardToHost()
             startClipboardMonitoring()
-        case let .hostState(isLocked, keepAwake, macAddress, microphoneReady, voiceKey):
+        case let .hostState(isLocked, keepAwake, macAddress, microphoneReady, voiceKey, curtainMode):
             #if os(iOS)
             if hostMicrophoneReady == false, microphoneReady == true { microphoneJustInstalled = true }
             hostMicrophoneReady = microphoneReady
@@ -590,6 +598,7 @@ final class ClientSession {
             if hostIsLocked, !isLocked { lockedFromHere = false }
             hostIsLocked = isLocked
             hostKeepAwake = keepAwake
+            hostCurtainMode = curtainMode
             learn(macAddress: macAddress)
         case let .displayResize(display):
             activeDisplay = display
@@ -611,7 +620,7 @@ final class ClientSession {
             connectionState = .sessionBusy(hostName: hostName, activeClientName: activeClientName)
         case let .ping(nonce, sentAtUs):
             control?.send(.pong(nonce: nonce, clientSentAtUs: sentAtUs, serverReceivedAtUs: Self.nowUs))
-        case .hello, .input, .requestIDR, .requestPreview, .previewFrame, .setCursorVisible, .authChallenge, .authResponse, .authResult, .powerAction, .unlockSession, .microphone, .installMicrophone, .setVoiceKey:
+        case .hello, .input, .requestIDR, .requestPreview, .previewFrame, .setCursorVisible, .authChallenge, .authResponse, .authResult, .powerAction, .unlockSession, .microphone, .installMicrophone, .setVoiceKey, .setCurtainMode:
             break
         }
     }
@@ -695,6 +704,7 @@ final class ClientSession {
         #endif
         hostIsLocked = false
         hostKeepAwake = false
+        hostCurtainMode = nil
         if !latchedModifiers.isEmpty { latchedModifiers = [] }
         resizeTask?.cancel()
         // A resize still waiting out its debounce must not be lost: the next hello carries it.

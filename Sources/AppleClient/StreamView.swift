@@ -1001,12 +1001,23 @@ private struct UnlockPill: View {
 /// Power actions, shared by each platform's controls.
 struct PowerMenuItems: View {
     let session: ClientSession
+    var includesCurtain = true
 
     var body: some View {
         Button("Lock Screen", systemImage: "lock") { session.sendPowerAction(.lock) }
         Button("Display Sleep", systemImage: "moon.stars") { session.sendPowerAction(.displaySleep) }
         Button("Sleep Mac", systemImage: "moon") { session.sendPowerAction(.sleep) }
         Divider()
+        if includesCurtain, let curtain = session.hostCurtainMode {
+            Toggle(
+                "Curtain Mode",
+                systemImage: curtain ? "eye.slash.fill" : "eye.slash",
+                isOn: Binding(
+                    get: { curtain },
+                    set: { session.setCurtainMode($0) }
+                )
+            )
+        }
         Toggle(
             "Keep Awake",
             systemImage: session.hostKeepAwake ? "bolt.fill" : "bolt",
