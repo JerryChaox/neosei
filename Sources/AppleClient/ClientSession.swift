@@ -62,6 +62,18 @@ final class ClientSession {
     /// Remote resolution relative to the viewport: below 1 enlarges macOS UI, above 1 fits more on screen.
     private(set) var displayScaleFactor = 1.0
     private(set) var displayScaleOptions: [DisplayScaleOption] = []
+    /// User-selected encoding quality tier, remembered per screen class.
+    private(set) var streamQuality: StreamQuality = .standard
+    /// User-selected refresh rate cap (Auto vs 60 Hz power saver), remembered per screen class.
+    private(set) var frameRatePreference: FrameRatePreference = .auto
+    /// True when the local display supports 120 Hz (ProMotion), so a 60 Hz cap is meaningful.
+    private(set) var supportsHighRefreshRate = false
+    /// Set if either peer fell back from 4:4:4 during this session, so the UI shows the active fallback.
+    private(set) var chroma444Unavailable = false
+    /// Active quality after applying any session-level 4:4:4 hardware fallback.
+    var effectiveStreamQuality: StreamQuality {
+        chroma444Unavailable ? streamQuality.fallbackWithoutChroma444 : streamQuality
+    }
     var isMuted = false {
         didSet { audioPlayer.isMuted = isMuted }
     }
@@ -119,6 +131,7 @@ final class ClientSession {
     @ObservationIgnored private var reconnectAttempt = 0
     @ObservationIgnored private var reconnectTask: Task<Void, Never>?
     @ObservationIgnored private var requestedSpec: DisplaySpec?
+    @ObservationIgnored private var lastSentSpec: DisplaySpec?
     @ObservationIgnored private var viewportMetrics: ViewportMetrics?
     @ObservationIgnored private var resizeTask: Task<Void, Never>?
     @ObservationIgnored private var telemetryTask: Task<Void, Never>?
@@ -144,6 +157,9 @@ final class ClientSession {
         decoder.onRequestIDR = { [weak self] in
             Task { @MainActor in self?.requestIDR() }
         }
+        decoder.onDecodeFailure = { [weak self] in
+            Task { @MainActor in self?.handleDecodeFailure() }
+        }
     }
 
     // MARK: Lifecycle
@@ -166,6 +182,7 @@ final class ClientSession {
         }
         connectionState = .connecting
         helloSent = true
+        lastSentSpec = spec
         control?.send(.hello(
             protocolVersion: NeoseiProtocol.version,
             clientName: Self.clientName,
@@ -285,11 +302,17 @@ final class ClientSession {
     /// The first metrics are applied immediately; later changes are debounced (rotation, window resize).
     func updateViewport(_ metrics: ViewportMetrics) {
         viewportMetrics = metrics
+        let highRefresh = metrics.maximumFramesPerSecond >= 120
+        if highRefresh != supportsHighRefreshRate { supportsHighRefreshRate = highRefresh }
         let options = DisplayScaleOption.options(for: metrics)
         if options != displayScaleOptions { displayScaleOptions = options }
         let factor = Self.displayScale(for: metrics, among: options)
         if factor != displayScaleFactor { displayScaleFactor = factor }
-        let spec = Self.displaySpec(for: metrics, factor: factor)
+        let quality = Self.streamQuality(for: metrics)
+        if quality != streamQuality { streamQuality = quality }
+        let frameRate = Self.frameRatePreference(for: metrics)
+        if frameRate != frameRatePreference { frameRatePreference = frameRate }
+        let spec = Self.displaySpec(for: metrics, factor: factor, quality: effectiveStreamQuality, frameRate: frameRate)
         resizeTask?.cancel()
         guard requestedSpec != nil else {
             requestedSpec = spec
@@ -300,7 +323,10 @@ final class ClientSession {
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled, let self, spec != self.requestedSpec else { return }
             self.requestedSpec = spec
-            if self.helloSent { self.control?.send(.displayResize(spec)) }
+            if self.helloSent {
+                self.lastSentSpec = spec
+                self.control?.send(.displayResize(spec))
+            }
         }
     }
 
@@ -311,8 +337,62 @@ final class ClientSession {
         updateViewport(viewportMetrics)
     }
 
+    /// Switches encoding quality immediately and remembers it per screen class.
+    func setStreamQuality(_ quality: StreamQuality) {
+        guard let viewportMetrics else { return }
+        guard quality != effectiveStreamQuality || quality != streamQuality else { return }
+        chroma444Unavailable = false
+        streamQuality = quality
+        UserDefaults.standard.set(quality.rawValue, forKey: Self.streamQualityKey(for: viewportMetrics))
+        applySpecImmediately(for: viewportMetrics)
+    }
+
+    /// Switches between native refresh rate (Auto) and 60 Hz power saver immediately, remembered per screen class.
+    func setFrameRatePreference(_ preference: FrameRatePreference) {
+        guard let viewportMetrics, preference != frameRatePreference else { return }
+        frameRatePreference = preference
+        UserDefaults.standard.set(preference.rawValue, forKey: Self.frameRateKey(for: viewportMetrics))
+        applySpecImmediately(for: viewportMetrics)
+    }
+
+    private func applySpecImmediately(for metrics: ViewportMetrics) {
+        resizeTask?.cancel()
+        let spec = Self.displaySpec(
+            for: metrics,
+            factor: displayScaleFactor,
+            quality: effectiveStreamQuality,
+            frameRate: frameRatePreference
+        )
+        guard spec != requestedSpec else { return }
+        requestedSpec = spec
+        if helloSent {
+            lastSentSpec = spec
+            control?.send(.displayResize(spec))
+        } else {
+            sendHelloIfReady()
+        }
+    }
+
+    private func handleDecodeFailure() {
+        guard effectiveStreamQuality == .sharpText, let viewportMetrics else { return }
+        chroma444Unavailable = true
+        applySpecImmediately(for: viewportMetrics)
+    }
+
+    private static func screenClassSuffix(for metrics: ViewportMetrics) -> String {
+        metrics.isRoomy ? "roomy" : "compact"
+    }
+
     private static func displayScaleKey(for metrics: ViewportMetrics) -> String {
-        "neosei.displayScale." + (metrics.isRoomy ? "roomy" : "compact")
+        "neosei.displayScale." + screenClassSuffix(for: metrics)
+    }
+
+    private static func streamQualityKey(for metrics: ViewportMetrics) -> String {
+        "neosei.streamQuality." + screenClassSuffix(for: metrics)
+    }
+
+    private static func frameRateKey(for metrics: ViewportMetrics) -> String {
+        "neosei.frameRate." + screenClassSuffix(for: metrics)
     }
 
     private static func displayScale(for metrics: ViewportMetrics, among options: [DisplayScaleOption]) -> Double {
@@ -320,14 +400,41 @@ final class ClientSession {
         return options.contains { $0.factor == saved } ? saved : DisplayScaleOption.standardFactor(for: metrics)
     }
 
-    static func displaySpec(for metrics: ViewportMetrics, factor: Double) -> DisplaySpec {
+    private static func streamQuality(for metrics: ViewportMetrics) -> StreamQuality {
+        guard let raw = UserDefaults.standard.string(forKey: streamQualityKey(for: metrics)),
+              let saved = StreamQuality(rawValue: raw) else {
+            return .standard
+        }
+        return saved
+    }
+
+    private static func frameRatePreference(for metrics: ViewportMetrics) -> FrameRatePreference {
+        guard let raw = UserDefaults.standard.string(forKey: frameRateKey(for: metrics)),
+              let saved = FrameRatePreference(rawValue: raw) else {
+            return .auto
+        }
+        return saved
+    }
+
+    static func displaySpec(
+        for metrics: ViewportMetrics,
+        factor: Double,
+        quality: StreamQuality = .standard,
+        frameRate: FrameRatePreference = .auto
+    ) -> DisplaySpec {
         func even(_ value: CGFloat) -> Int { max(2, Int((value / 2).rounded()) * 2) }
         let pixelsPerPoint = metrics.scale * factor
+        let targetRefreshRate: Int = switch frameRate {
+        case .auto: metrics.maximumFramesPerSecond >= 120 ? 120 : 60
+        case .cap60: 60
+        }
         return DisplaySpec(
             pixelWidth: even(metrics.pointSize.width * pixelsPerPoint),
             pixelHeight: even(metrics.pointSize.height * pixelsPerPoint),
             scale: Double(metrics.scale),
-            refreshRate: metrics.maximumFramesPerSecond >= 120 ? 120 : 60
+            refreshRate: targetRefreshRate,
+            codec: .hevc,
+            quality: quality == .standard ? nil : quality
         )
     }
 
@@ -515,6 +622,7 @@ final class ClientSession {
     private func sendHelloIfReady() {
         guard mediaCipher != nil, !helloSent, let control, let spec = requestedSpec else { return }
         helloSent = true
+        lastSentSpec = spec
         control.send(.hello(
             protocolVersion: NeoseiProtocol.version,
             clientName: Self.clientName,
@@ -569,13 +677,17 @@ final class ClientSession {
                 onUpdatedTailscaleHosts?(hostID, hostName, tailscaleHosts)
             }
             activeDisplay = display
+            if display.quality == .high, effectiveStreamQuality == .sharpText {
+                chroma444Unavailable = true
+            }
             connectionState = .streaming(hostName: hostName)
             autoReconnect = true
             reconnectAttempt = 0
             reconnectTask?.cancel()
             audioPlayer.start()
             openMediaChannel(port: hostMediaPort)
-            if let requestedSpec, requestedSpec != display {
+            if let requestedSpec, requestedSpec != lastSentSpec {
+                lastSentSpec = requestedSpec
                 control?.send(.displayResize(requestedSpec))
             }
             learn(macAddress: macAddress)
@@ -593,6 +705,9 @@ final class ClientSession {
             learn(macAddress: macAddress)
         case let .displayResize(display):
             activeDisplay = display
+            if display.quality == .high, effectiveStreamQuality == .sharpText {
+                chroma444Unavailable = true
+            }
         case let .pong(_, clientSentAtUs, _):
             rttMs = Int((Self.nowUs &- clientSentAtUs) / 1000)
         case let .clipboard(text):
@@ -697,9 +812,15 @@ final class ClientSession {
         hostKeepAwake = false
         if !latchedModifiers.isEmpty { latchedModifiers = [] }
         resizeTask?.cancel()
+        lastSentSpec = nil
         // A resize still waiting out its debounce must not be lost: the next hello carries it.
         if requestedSpec != nil, let viewportMetrics {
-            requestedSpec = Self.displaySpec(for: viewportMetrics, factor: displayScaleFactor)
+            requestedSpec = Self.displaySpec(
+                for: viewportMetrics,
+                factor: displayScaleFactor,
+                quality: effectiveStreamQuality,
+                frameRate: frameRatePreference
+            )
         }
         telemetryTask?.cancel()
         probeTask?.cancel()
@@ -826,6 +947,12 @@ final class ClientSession {
         NSPasteboard.general.changeCount
         #endif
     }
+}
+
+/// User-selected frame rate cap on ProMotion displays.
+enum FrameRatePreference: String, CaseIterable, Equatable {
+    case auto
+    case cap60
 }
 
 /// One choice in the display scale menu, named the way macOS names its own.

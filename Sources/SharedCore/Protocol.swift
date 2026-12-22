@@ -14,6 +14,96 @@ public enum NeoseiProtocol {
 
 // MARK: - Display & Session Negotiation
 
+/// Video encoding quality preset requested by the client.
+/// Unknown future values decode as `nil` in `DisplaySpec` so older peers never fail the control channel.
+public enum StreamQuality: String, Codable, Sendable, CaseIterable, Equatable {
+    /// 8-bit 4:2:0, balanced bitrate ceiling (12 Mbps @ 60 Hz / 18 Mbps @ 120 Hz). Matches legacy hosts.
+    case standard
+    /// 8-bit 4:2:0, elevated bitrate ceiling (35 Mbps @ 60 Hz / 45 Mbps @ 120 Hz) for LAN & fast links.
+    case high
+    /// 4:4:4 chroma (no chroma subsampling) + elevated bitrate ceiling (40 Mbps @ 60 Hz / 50 Mbps @ 120 Hz)
+    /// for crisp code and small UI text; falls back cleanly to 4:2:0 when hardware 4:4:4 is unavailable.
+    case sharpText
+
+    /// Quality to fall back to when 4:4:4 hardware encode or decode is unavailable.
+    public var fallbackWithoutChroma444: StreamQuality {
+        self == .sharpText ? .high : self
+    }
+}
+
+/// Resolved bitrate ceiling, ABR backoff ladder, and chroma preference for a `(StreamQuality, refreshRate)` pair.
+public struct StreamEncodingProfile: Sendable, Equatable {
+    public let quality: StreamQuality
+    public let refreshRate: Int
+    public let prefersChroma444: Bool
+    /// Target ceiling in bits per second.
+    public let maxBitrate: Int
+    /// Strictly descending ABR step-down ladder in bits per second, ending at a safe low-bandwidth floor.
+    public let bitrateLadder: [Int]
+    /// Step size in bits per second when ABR climbs back up after congestion clears.
+    public let recoveryStepBitrate: Int
+
+    public init(
+        quality: StreamQuality,
+        refreshRate: Int,
+        prefersChroma444: Bool,
+        maxBitrate: Int,
+        bitrateLadder: [Int],
+        recoveryStepBitrate: Int
+    ) {
+        self.quality = quality
+        self.refreshRate = refreshRate
+        self.prefersChroma444 = prefersChroma444
+        self.maxBitrate = maxBitrate
+        self.bitrateLadder = bitrateLadder
+        self.recoveryStepBitrate = recoveryStepBitrate
+    }
+
+    public static func resolve(quality: StreamQuality, refreshRate: Int) -> StreamEncodingProfile {
+        let clampedHz = min(max(refreshRate, DisplaySpec.refreshRateRange.lowerBound), DisplaySpec.refreshRateRange.upperBound)
+        let highRefresh = clampedHz >= 120
+        switch quality {
+        case .standard:
+            return StreamEncodingProfile(
+                quality: .standard,
+                refreshRate: clampedHz,
+                prefersChroma444: false,
+                maxBitrate: highRefresh ? 18_000_000 : 12_000_000,
+                bitrateLadder: [8_000_000, 5_000_000, 3_000_000],
+                recoveryStepBitrate: 2_000_000
+            )
+        case .high:
+            return StreamEncodingProfile(
+                quality: .high,
+                refreshRate: clampedHz,
+                prefersChroma444: false,
+                maxBitrate: highRefresh ? 45_000_000 : 35_000_000,
+                bitrateLadder: [25_000_000, 16_000_000, 10_000_000, 6_000_000, 3_000_000],
+                recoveryStepBitrate: 4_000_000
+            )
+        case .sharpText:
+            return StreamEncodingProfile(
+                quality: .sharpText,
+                refreshRate: clampedHz,
+                prefersChroma444: true,
+                maxBitrate: highRefresh ? 50_000_000 : 40_000_000,
+                bitrateLadder: [28_000_000, 18_000_000, 12_000_000, 6_000_000, 3_000_000],
+                recoveryStepBitrate: 4_000_000
+            )
+        }
+    }
+
+    /// Next lower bitrate on the ABR ladder, or nil if already at or below the floor.
+    public func nextLowerBitrate(from current: Int) -> Int? {
+        bitrateLadder.first(where: { $0 < current })
+    }
+
+    /// Next recovered bitrate when congestion has cleared, capped at `maxBitrate`.
+    public func nextRecoveredBitrate(from current: Int) -> Int {
+        min(maxBitrate, current + recoveryStepBitrate)
+    }
+}
+
 public struct DisplaySpec: Codable, Sendable, Equatable {
     /// Physical backing pixel width requested for the virtual display.
     public let pixelWidth: Int
@@ -25,19 +115,36 @@ public struct DisplaySpec: Codable, Sendable, Equatable {
     public let refreshRate: Int
     /// Preferred video codec.
     public let codec: VideoCodec
+    /// Optional encoding quality tier. Absent on legacy peers (treated as `.standard`).
+    public let quality: StreamQuality?
+
+    public var effectiveQuality: StreamQuality { quality ?? .standard }
 
     public init(
         pixelWidth: Int,
         pixelHeight: Int,
         scale: Double = 2.0,
         refreshRate: Int = 60,
-        codec: VideoCodec = .hevc
+        codec: VideoCodec = .hevc,
+        quality: StreamQuality? = nil
     ) {
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
         self.scale = scale
         self.refreshRate = refreshRate
         self.codec = codec
+        self.quality = quality
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        pixelWidth = try container.decode(Int.self, forKey: .pixelWidth)
+        pixelHeight = try container.decode(Int.self, forKey: .pixelHeight)
+        scale = try container.decode(Double.self, forKey: .scale)
+        refreshRate = try container.decode(Int.self, forKey: .refreshRate)
+        codec = try container.decode(VideoCodec.self, forKey: .codec)
+        // A quality tier from a newer peer reads as nil (.standard), not as a failed message.
+        quality = (try? container.decodeIfPresent(StreamQuality.self, forKey: .quality)) ?? nil
     }
 
     public static let pixelRange = 64...8192
@@ -50,7 +157,8 @@ public struct DisplaySpec: Codable, Sendable, Equatable {
             pixelHeight: min(max(pixelHeight, Self.pixelRange.lowerBound), Self.pixelRange.upperBound),
             scale: scale,
             refreshRate: min(max(refreshRate, Self.refreshRateRange.lowerBound), Self.refreshRateRange.upperBound),
-            codec: codec
+            codec: codec,
+            quality: quality
         )
     }
 }
