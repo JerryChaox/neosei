@@ -318,20 +318,17 @@ private struct HardwareShortcutsMenu: View {
 
     var body: some View {
         Menu {
-            Picker("Mac Shortcuts", selection: $selection) {
-                ForEach(HardwareShortcutMap.allCases, id: \.self) { mode in
+            ForEach(HardwareShortcutMap.allCases, id: \.self) { mode in
+                Toggle(isOn: Binding(
+                    get: { selection == mode },
+                    set: { if $0 { selection = mode } }
+                )) {
+                    Text(mode.title)
                     if let subtitle = mode.subtitle {
-                        VStack {
-                            Text(mode.title)
-                            Text(subtitle)
-                        }
-                        .tag(mode)
-                    } else {
-                        Text(mode.title).tag(mode)
+                        Text(subtitle)
                     }
                 }
             }
-            .pickerStyle(.inline)
         } label: {
             Label("Mac Shortcuts", systemImage: "command")
             Text(selection.title)
