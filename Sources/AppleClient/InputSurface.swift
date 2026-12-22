@@ -1471,6 +1471,10 @@ struct InputSurface: NSViewRepresentable {
         view.capturesKeyboard = capturesKeyboard
         view.onToggleChrome = onToggleChrome
     }
+
+    static func dismantleNSView(_ nsView: PointerSurfaceView, coordinator: ()) {
+        nsView.tearDown()
+    }
 }
 
 final class PointerSurfaceView: NSView {
@@ -1482,8 +1486,12 @@ final class PointerSurfaceView: NSView {
             guard capturesKeyboard != oldValue else { return }
             if capturesKeyboard {
                 window?.makeFirstResponder(self)
-            } else if window?.firstResponder === self {
-                window?.makeFirstResponder(nil)
+                installEventTapIfNeeded()
+            } else {
+                releaseHeldKeyboardInputs()
+                if window?.firstResponder === self {
+                    window?.makeFirstResponder(nil)
+                }
             }
         }
     }
@@ -1497,8 +1505,14 @@ final class PointerSurfaceView: NSView {
     private var mouseInsideView = false
     private var inLocalEdgeZone = false
     private var lastSentRemoteCursorVisible: Bool?
-    /// Modifier keys the remote Mac currently holds down on our behalf.
+    /// Modifier and regular keys the remote Mac currently holds down on our behalf.
     private var heldModifierKeys: Set<UInt16> = []
+    private var heldRegularKeys: Set<UInt16> = []
+    /// Intercepts system-level shortcuts (`⌘Tab`, `⌘Space`, `⌃←/→`, etc.) before local macOS steals them
+    /// whenever this stream window is focused, with zero UI switches required.
+    private var eventTap: CFMachPort?
+    private var tapSource: CFRunLoopSource?
+    private var tapRetained: Unmanaged<PointerSurfaceView>?
     private static let lineScrollPoints = 10.0
     private static let edgeInset: CGFloat = 6.0
     /// Transparent 1x1 cursor hides the local pointer inside the stream canvas so only the remote Mac's
@@ -1553,19 +1567,36 @@ final class PointerSurfaceView: NSView {
         }
     }
 
+    func tearDown() {
+        windowDidResignKey()
+        removeEventTap()
+    }
+
+    isolated deinit {
+        removeEventTap()
+    }
+
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
         NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
         NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: window)
+        NotificationCenter.default.removeObserver(self, name: NSApplication.didResignActiveNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: NSApplication.didBecomeActiveNotification, object: nil)
         // Leaving with the pointer hidden would strand an invisible cursor over the next screen.
-        if newWindow == nil { windowDidResignKey() }
+        if newWindow == nil {
+            windowDidResignKey()
+            removeEventTap()
+        }
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard let window else { return }
         window.acceptsMouseMovedEvents = true
-        if capturesKeyboard { window.makeFirstResponder(self) }
+        if capturesKeyboard {
+            window.makeFirstResponder(self)
+            installEventTapIfNeeded()
+        }
         window.invalidateCursorRects(for: self)
         NotificationCenter.default.addObserver(
             self, selector: #selector(windowDidResignKey), name: NSWindow.didResignKeyNotification, object: window
@@ -1573,15 +1604,29 @@ final class PointerSurfaceView: NSView {
         NotificationCenter.default.addObserver(
             self, selector: #selector(windowDidBecomeKey), name: NSWindow.didBecomeKeyNotification, object: window
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(windowDidResignKey), name: NSApplication.didResignActiveNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(windowDidBecomeKey), name: NSApplication.didBecomeActiveNotification, object: nil
+        )
     }
 
-    /// A window that is not key hears no mouse moves and no modifier releases: bring the local
-    /// cursor back, and let go of modifiers whose release will never arrive (⌘-Tab away).
-    @objc private func windowDidResignKey() {
+    private func releaseHeldKeyboardInputs() {
+        for keyCode in heldRegularKeys {
+            session?.sendInput(.key(keyCode: keyCode, isDown: false, modifiers: []))
+        }
+        heldRegularKeys = []
         for keyCode in heldModifierKeys {
             session?.sendInput(.key(keyCode: keyCode, isDown: false, modifiers: []))
         }
         heldModifierKeys = []
+    }
+
+    /// A window that is not key hears no mouse moves and no modifier releases: bring the local
+    /// cursor back, and let go of any keys/modifiers whose release will never arrive.
+    @objc private func windowDidResignKey() {
+        releaseHeldKeyboardInputs()
         if mouseInsideView {
             mouseInsideView = false
             syncCursorState()
@@ -1590,10 +1635,125 @@ final class PointerSurfaceView: NSView {
 
     @objc private func windowDidBecomeKey() {
         guard let window else { return }
+        if capturesKeyboard {
+            installEventTapIfNeeded()
+        }
         let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
         mouseInsideView = bounds.contains(point)
         inLocalEdgeZone = isLocalExclusionZone(point)
         syncCursorState()
+    }
+
+    // MARK: - System Shortcut Passthrough (CGEventTap)
+
+    private var isTapIntercepting: Bool {
+        guard capturesKeyboard,
+              NSApp.isActive,
+              let window,
+              window.isKeyWindow,
+              window.attachedSheet == nil,
+              !(window.firstResponder is NSText)
+        else { return false }
+        return true
+    }
+
+    private func installEventTapIfNeeded() {
+        guard eventTap == nil else { return }
+        let mask: CGEventMask =
+            (1 << CGEventType.keyDown.rawValue)
+            | (1 << CGEventType.keyUp.rawValue)
+            | (1 << CGEventType.flagsChanged.rawValue)
+        let retained = Unmanaged.passRetained(self)
+        let callback: CGEventTapCallBack = { _, type, event, info in
+            guard let info else { return Unmanaged.passUnretained(event) }
+            let view = Unmanaged<PointerSurfaceView>.fromOpaque(info).takeUnretainedValue()
+            let swallow = MainActor.assumeIsolated { view.handleTapEvent(type, event) }
+            return swallow ? nil : Unmanaged.passUnretained(event)
+        }
+        let tap = CGEvent.tapCreate(
+            tap: .cghidEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: callback,
+            userInfo: retained.toOpaque()
+        ) ?? CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: callback,
+            userInfo: retained.toOpaque()
+        )
+        guard let tap else {
+            retained.release()
+            return
+        }
+        eventTap = tap
+        tapRetained = retained
+        tapSource = CFMachPortCreateRunLoopSource(nil, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), tapSource, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+    }
+
+    private func removeEventTap() {
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+            eventTap = nil
+        }
+        if let source = tapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            tapSource = nil
+        }
+        if let retained = tapRetained {
+            retained.release()
+            tapRetained = nil
+        }
+    }
+
+    /// Returns `true` to swallow the event locally, `false` to pass it through to macOS.
+    private func handleTapEvent(_ type: CGEventType, _ event: CGEvent) -> Bool {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return false
+        }
+        let kind: MacKeyPassthrough.KeyKind
+        switch type {
+        case .keyDown: kind = .keyDown
+        case .keyUp: kind = .keyUp
+        case .flagsChanged: kind = .flagsChanged
+        default: return false
+        }
+        let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+        let isAutorepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        let userData = event.getIntegerValueField(.eventSourceUserData)
+
+        let decision = MacKeyPassthrough.classify(
+            kind: kind,
+            keyCode: keyCode,
+            rawFlags: event.flags.rawValue,
+            isAutorepeat: isAutorepeat,
+            isIntercepting: isTapIntercepting,
+            eventSourceUserData: userData
+        )
+        switch decision {
+        case .passThrough:
+            return false
+        case let .toggleChrome(fireAction):
+            if fireAction { onToggleChrome?() }
+            return true
+        case let .forward(code, isDown, modifiers):
+            if kind == .flagsChanged {
+                if code != 57 {
+                    if isDown { heldModifierKeys.insert(code) } else { heldModifierKeys.remove(code) }
+                }
+            } else {
+                if isDown { heldRegularKeys.insert(code) } else { heldRegularKeys.remove(code) }
+            }
+            session?.sendInput(.key(keyCode: code, isDown: isDown, modifiers: modifiers))
+            return true
+        }
     }
 
     override func updateTrackingAreas() {
