@@ -29,7 +29,7 @@ struct ControlBar: View {
     private static let groupSpacing: CGFloat = 8
 
     var body: some View {
-        let sessionCount = onRotate == nil ? 3 : 4
+        let sessionCount = (onRotate == nil ? 3 : 4) + (session.hostCurtainMode == nil ? 0 : 1)
         let inputCount = 3 + (session.hostMicrophoneReady == nil ? 0 : 1) + (onHide == nil ? 0 : 1)
         let count = CGFloat(sessionCount + AccessoryKeys.count + inputCount)
         let spread = (width - Self.groupInset * 6 - Self.groupSpacing * 2) / count
@@ -49,7 +49,8 @@ struct ControlBar: View {
             group {
                 disconnectButton
                 rotateButton
-                menu("Power", systemImage: "power", size: size) { PowerMenuItems(session: session) }
+                curtainButton
+                menu("Power", systemImage: "power", size: size) { PowerMenuItems(session: session, includesCurtain: false) }
                 moreMenu(size, includesAll: false)
             }
             group { AccessoryKeys(session: session) }
@@ -77,7 +78,7 @@ struct ControlBar: View {
     }
 
     private func compact(_ size: CGSize) -> some View {
-        let pinned = CGFloat(4 + (onRotate == nil ? 0 : 1) + (session.hostMicrophoneReady == nil ? 0 : 1))
+        let pinned = CGFloat(4 + (onRotate == nil ? 0 : 1) + (session.hostCurtainMode == nil ? 0 : 1) + (session.hostMicrophoneReady == nil ? 0 : 1))
         let keyRoom = width - pinned * (size.width + 2) - 12 - 2 * 3 - ScrollingAccessoryKeys.inset * 2
         // All of them where they fit. Otherwise the last one in view is cut in half, which says the row scrolls.
         let visible = keyRoom / size.width
@@ -87,6 +88,7 @@ struct ControlBar: View {
         return HStack(spacing: 2) {
             disconnectButton
             rotateButton
+            curtainButton
             divider
             ScrollingAccessoryKeys(session: session)
                 .buttonStyle(ControlBarButtonStyle(size: CGSize(width: keyWidth, height: size.height)))
@@ -117,6 +119,17 @@ struct ControlBar: View {
         if let onRotate { Button("Rotate", systemImage: "rectangle.portrait.rotate", action: onRotate) }
     }
 
+    @ViewBuilder
+    private var curtainButton: some View {
+        if let curtain = session.hostCurtainMode {
+            Button("Curtain Mode", systemImage: curtain ? "eye.slash.fill" : "eye.slash") {
+                session.setCurtainMode(!curtain)
+            }
+            .foregroundStyle(curtain ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+            .contentTransition(.symbolEffect(.replace))
+        }
+    }
+
     private var keyboardButton: some View {
         Button("Keyboard", systemImage: keyboardActive ? "keyboard.chevron.compact.down" : "keyboard") {
             withAnimation(.spring(duration: 0.3)) { keyboardActive.toggle() }
@@ -131,16 +144,6 @@ struct ControlBar: View {
                 systemImage: session.isMuted ? "speaker.wave.2" : "speaker.slash"
             ) {
                 session.isMuted.toggle()
-            }
-            if includesAll, let curtain = session.hostCurtainMode {
-                Toggle(
-                    "Curtain Mode",
-                    systemImage: curtain ? "eye.slash.fill" : "eye.slash",
-                    isOn: Binding(
-                        get: { curtain },
-                        set: { session.setCurtainMode($0) }
-                    )
-                )
             }
             VoiceKeyMenu(session: session)
             HardwareShortcutsMenu(selection: $shortcutMap)

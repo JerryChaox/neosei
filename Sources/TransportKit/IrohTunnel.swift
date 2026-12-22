@@ -171,6 +171,21 @@ public final class IrohTunnel: @unchecked Sendable {
     public static let defaultRelayURL = hkRelayURL
     private static let relayQUICPort: UInt16 = 7842
     private static let relayURLKey = "neosei.iroh.relayURL"
+    private static let enabledKey = "neosei.iroh.enabled"
+
+    /// Posted whenever `isEnabled` changes so host, directory, and settings views stay synchronized.
+    public static let enabledDidChangeNotification = Notification.Name("com.jerrychaox.neosei.iroh.enabledDidChange")
+
+    public enum TunnelError: Error {
+        case disabled
+    }
+
+    /// Whether iroh relay/P2P traversal is enabled (defaults to `true`). When `false`, no iroh endpoint or relay
+    /// connection is opened and only LAN / USB / Tailscale / direct IP routes are used.
+    public static var isEnabled: Bool {
+        if UserDefaults.standard.object(forKey: enabledKey) == nil { return true }
+        return UserDefaults.standard.bool(forKey: enabledKey)
+    }
 
     /// A relay the user runs themselves, in place of automatic global routing; nil for automatic.
     public static var customRelayURL: URL? { UserDefaults.standard.url(forKey: relayURLKey) }
@@ -237,6 +252,7 @@ public final class IrohTunnel: @unchecked Sendable {
     /// iPhone or iPad only dials out and takes a fresh one each launch.
     @discardableResult
     public func start() async throws -> String {
+        guard Self.isEnabled else { throw TunnelError.disabled }
         let task = lock.withLock {
             if let endpointTask { return endpointTask }
             let task = Task { try await self.bindEndpoint() }
@@ -249,6 +265,40 @@ public final class IrohTunnel: @unchecked Sendable {
             lock.withLock { if endpointTask == task { endpointTask = nil } }
             throw error
         }
+    }
+
+    /// Enables or disables iroh relay/P2P connections. Disabling immediately tears down the active endpoint and
+    /// stops all relay traffic.
+    public func setEnabled(_ enabled: Bool) {
+        guard enabled != Self.isEnabled else { return }
+        UserDefaults.standard.set(enabled, forKey: Self.enabledKey)
+        if !enabled {
+            let (oldTask, oldWatches, oldProxies) = lock.withLock { () -> (Task<Endpoint, Error>?, [WatchHandle], [DispatchSourceRead]) in
+                reevaluateTask?.cancel()
+                reevaluateTask = nil
+                let t = endpointTask
+                endpointTask = nil
+                let w = endpointWatches
+                endpointWatches = []
+                let p = Array(proxies.values)
+                proxies = [:]
+                currentHomeRelayURL = nil
+                incomingByLoopback = [:]
+                return (t, w, p)
+            }
+            oldProxies.forEach { $0.cancel() }
+            let handler = lock.withLock { homeRelayChangedHandler }
+            handler?(nil)
+            Task.detached { [peers] in
+                await peers.reset()
+                for watch in oldWatches { await watch.stop() }
+                try? await oldTask?.value.close()
+            }
+            irohLog.info("iroh relay disabled")
+        } else {
+            irohLog.info("iroh relay enabled")
+        }
+        NotificationCenter.default.post(name: Self.enabledDidChangeNotification, object: nil)
     }
 
     private func bindEndpoint() async throws -> Endpoint {
@@ -449,6 +499,7 @@ public final class IrohTunnel: @unchecked Sendable {
     /// Opens a `127.0.0.1` forwarder to `port` on the Mac at `endpointID`, the way `EmbeddedTailscale.openProxy`
     /// does over Tailscale. The QUIC connection is made on the first loopback connection and shared after that.
     public func openProxy(endpointID: String, port: UInt16, relayHint: String? = nil) -> UInt16? {
+        guard Self.isEnabled else { return nil }
         if let relayHint { rememberRelayHint(relayHint, for: endpointID) }
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }

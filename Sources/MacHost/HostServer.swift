@@ -57,11 +57,12 @@ final class HostServer {
     @ObservationIgnored private var allowChroma444 = true
     @ObservationIgnored private var selfCheck: Task<Void, Never>?
     @ObservationIgnored private var captureRestarts: [ContinuousClock.Instant] = []
-    @ObservationIgnored private var irohEndpointID: String? = IrohTunnel.localEndpointID
-    @ObservationIgnored private var irohRelayURL: String? = IrohTunnel.shared.homeRelayURL
+    @ObservationIgnored private var irohEndpointID: String? = IrohTunnel.isEnabled ? IrohTunnel.localEndpointID : nil
+    @ObservationIgnored private var irohRelayURL: String? = IrohTunnel.isEnabled ? IrohTunnel.shared.homeRelayURL : nil
     @ObservationIgnored private var isRelayedSession = false
     @ObservationIgnored private var irohPathWatch: IrohPathWatch?
     @ObservationIgnored private var watchedIrohEndpoint: String?
+    @ObservationIgnored private var irohEnabledObserver: NSObjectProtocol?
 
     init() {
         deviceNotifier.onRemove = { [weak self] clientID in self?.revoke(clientID: clientID) }
@@ -86,6 +87,13 @@ final class HostServer {
         }
         curtain.onExcludeWindowIDs = { [weak self] ids in
             await self?.pipeline?.setExcludedWindowIDs(ids) ?? true
+        }
+        irohEnabledObserver = NotificationCenter.default.addObserver(
+            forName: IrohTunnel.enabledDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleIrohEnabledChanged() }
         }
         // The mirror is configured for the login session, so it outlives the app: quitting mid-stream has to
         // undo it here or the Mac's own display keeps the client's resolution.
@@ -157,7 +165,7 @@ final class HostServer {
             self.server = server
             startBonjourTXTMonitor()
             startSelfCheck()
-            startIroh()
+            if IrohTunnel.isEnabled { startIroh() }
         } else {
             stopBonjourTXTMonitor()
             IrohTunnel.shared.onHomeRelayChanged = nil
@@ -176,11 +184,12 @@ final class HostServer {
 
     /// Lets devices on this Apple ID (and cross-Apple-ID devices that learned our endpoint) dial this Mac over iroh.
     private func startIroh() {
+        guard IrohTunnel.isEnabled else { return }
         IrohTunnel.shared.serve(ports: [NeoseiProtocol.defaultControlPort, NeoseiProtocol.defaultMediaPort])
         IrohTunnel.shared.onHomeRelayChanged = { [weak self] relayURL in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self, self.isHosting else { return }
+                    guard let self, self.isHosting, IrohTunnel.isEnabled else { return }
                     self.irohRelayURL = relayURL
                     self.publishCurrentIrohMac()
                     self.refreshBonjourTXTIfChanged()
@@ -192,7 +201,7 @@ final class HostServer {
                 let endpointID = try await IrohTunnel.shared.start()
                 let relayURL = IrohTunnel.shared.homeRelayURL
                 await MainActor.run {
-                    guard let self, self.isHosting else { return }
+                    guard let self, self.isHosting, IrohTunnel.isEnabled else { return }
                     self.irohEndpointID = endpointID
                     self.irohRelayURL = relayURL
                     self.publishCurrentIrohMac()
@@ -201,6 +210,23 @@ final class HostServer {
             } catch {
                 hostLog.error("iroh failed to start: \(error.localizedDescription, privacy: .public)")
             }
+        }
+    }
+
+    private func handleIrohEnabledChanged() {
+        if IrohTunnel.isEnabled {
+            irohEndpointID = IrohTunnel.localEndpointID
+            irohRelayURL = IrohTunnel.shared.homeRelayURL
+            if isHosting {
+                startIroh()
+                refreshBonjourTXTIfChanged()
+            }
+        } else {
+            IrohTunnel.shared.onHomeRelayChanged = nil
+            IrohTunnel.shared.serve(ports: [])
+            irohEndpointID = nil
+            irohRelayURL = nil
+            refreshBonjourTXTIfChanged()
         }
     }
 

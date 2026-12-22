@@ -36,6 +36,7 @@ struct HostSettings: View {
     let host: HostServer
     let permissions: Permissions
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @State private var relayEnabled = IrohTunnel.isEnabled
     @State private var address = HostAddress.preferred()
     @State private var codeCopied = false
     @State private var tailnetIPCopied = false
@@ -124,6 +125,18 @@ struct HostSettings: View {
                     set: { host.trust.trustSameTailscaleAccount = $0 }
                 )) { Text("Auto-Detect") }
             }
+            switchRow(Binding(
+                get: { relayEnabled },
+                set: { enabled in
+                    relayEnabled = enabled
+                    IrohTunnel.shared.setEnabled(enabled)
+                }
+            )) {
+                HStack(spacing: 4) {
+                    Text("Relay")
+                    InfoButton("About Relay", "Lets your devices reach this Mac from any network, moving to a direct path when they can. Turn it off to allow only LAN or Tailscale.")
+                }
+            }
 
             Divider()
 
@@ -145,6 +158,9 @@ struct HostSettings: View {
             switchRow(Binding(get: { launchAtLogin }, set: setLaunchAtLogin)) { Text("Open at Login") }
         }
         .onAppear { host.updates.checkIfDue() }
+        .onReceive(NotificationCenter.default.publisher(for: IrohTunnel.enabledDidChangeNotification)) { _ in
+            relayEnabled = IrohTunnel.isEnabled
+        }
         .task {
             // The main window's panel stays open for as long as the user likes: what changes outside
             // Neosei (System Settings, the network) shows up here without reopening it.
@@ -265,6 +281,7 @@ struct HostSettings: View {
         permissions.refresh()
         host.refreshMicrophone()
         host.curtain.refreshPhysicalDisplays()
+        relayEnabled = IrohTunnel.isEnabled
         launchAtLogin = SMAppService.mainApp.status == .enabled
         address = HostAddress.preferred()
     }

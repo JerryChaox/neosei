@@ -1382,6 +1382,14 @@ private struct StreamChrome: View {
                 session.isMuted.toggle()
             }
             .contentTransition(.symbolEffect(.replace))
+            if let curtain = session.hostCurtainMode {
+                Button("Curtain Mode", systemImage: curtain ? "eye.slash.fill" : "eye.slash") {
+                    session.setCurtainMode(!curtain)
+                }
+                .foregroundStyle(curtain ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+                .contentTransition(.symbolEffect(.replace))
+                .help("Curtain Mode")
+            }
             qualityMenu
             Button("Refresh", systemImage: "arrow.triangle.2.circlepath") { session.requestIDR() }
             powerMenu
@@ -1431,7 +1439,7 @@ private struct StreamChrome: View {
 
     private var powerMenu: some View {
         Menu {
-            PowerMenuItems(session: session)
+            PowerMenuItems(session: session, includesCurtain: false)
         } label: {
             Image(systemName: "power")
                 .frame(width: 30, height: 30)

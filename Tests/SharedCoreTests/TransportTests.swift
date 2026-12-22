@@ -531,3 +531,22 @@ private final class LockedBox<T: Sendable>: @unchecked Sendable {
     #expect(tunnel.incomingPath(forLocalEndpoint: "192.168.1.50:54321") == nil)
     #expect(tunnel.incomingPath(forLocalEndpoint: nil) == nil)
 }
+
+@Test func irohTunnelDisableStopsProxyingAndStart() async {
+    let tunnel = IrohTunnel.shared
+    let original = IrohTunnel.isEnabled
+    defer { tunnel.setEnabled(original) }
+
+    tunnel.setEnabled(false)
+    #expect(!IrohTunnel.isEnabled)
+    #expect(tunnel.openProxy(endpointID: "test-peer-id", port: 47910) == nil)
+    do {
+        _ = try await tunnel.start()
+        Issue.record("Expected IrohTunnel.start() to throw when disabled")
+    } catch {
+        // Expected disabled error.
+    }
+
+    tunnel.setEnabled(true)
+    #expect(IrohTunnel.isEnabled)
+}

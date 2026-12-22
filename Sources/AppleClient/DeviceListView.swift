@@ -60,10 +60,13 @@ final class MacDirectory {
     private var irohMacs: [DeviceIdentity.IrohMac] = []
     /// iroh endpoint ID + home relay hint learned from `.welcome` or trusted LAN sessions (enables cross-Apple-ID roaming).
     private var learnedIrohByHostID: [String: DeviceIdentity.LearnedIrohEndpoint]
+    /// Mirrors `IrohTunnel.isEnabled` so toggling Relay off immediately drops `.iroh` candidates from the gallery.
+    private var irohEnabled = IrohTunnel.isEnabled
 
     @ObservationIgnored private let browser = BonjourHostBrowser()
     @ObservationIgnored private let pathWatcher = NetworkPathWatcher()
     @ObservationIgnored private var pathDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var irohEnabledObserver: NSObjectProtocol?
     @ObservationIgnored private var isBrowsing = false
     @ObservationIgnored private static let defaultsKey = "savedMacs"
     @ObservationIgnored private static let hostIDMapKey = "neosei.hostIDByAddress"
@@ -85,6 +88,18 @@ final class MacDirectory {
             .flatMap { try? JSONDecoder().decode([SavedMac].self, from: $0) } ?? []
         for entry in learnedIrohByHostID.values {
             IrohTunnel.shared.rememberRelayHint(entry.relayURL, for: entry.endpointID)
+        }
+        irohEnabledObserver = NotificationCenter.default.addObserver(
+            forName: IrohTunnel.enabledDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.irohEnabled = IrohTunnel.isEnabled
+                if self.irohEnabled { self.refreshIrohMacs() }
+                self.networkGeneration &+= 1
+            }
         }
     }
 
@@ -162,6 +177,7 @@ final class MacDirectory {
     }
 
     private func refreshIrohMacs() {
+        guard IrohTunnel.isEnabled else { return }
         Task.detached {
             let macs = DeviceIdentity.irohMacs()
             for mac in macs {
@@ -425,25 +441,27 @@ final class MacDirectory {
 
         // 1c. Macs reachable over iroh from any network: same Apple ID (iCloud Keychain) plus
         // cross-Apple-ID Macs whose endpoint ID was learned after pairing on LAN.
-        for mac in irohMacs {
-            merge(
-                hostID: mac.hostID,
-                name: mac.name,
-                candidate: MacRouteCandidate(
-                    route: .iroh,
-                    target: .address(host: IrohTunnel.host(for: mac.endpointID), port: NeoseiProtocol.defaultControlPort)
+        if irohEnabled {
+            for mac in irohMacs {
+                merge(
+                    hostID: mac.hostID,
+                    name: mac.name,
+                    candidate: MacRouteCandidate(
+                        route: .iroh,
+                        target: .address(host: IrohTunnel.host(for: mac.endpointID), port: NeoseiProtocol.defaultControlPort)
+                    )
                 )
-            )
-        }
-        for (hostID, learned) in learnedIrohByHostID {
-            merge(
-                hostID: hostID,
-                name: hostNameByID[hostID] ?? IrohTunnel.host(for: learned.endpointID),
-                candidate: MacRouteCandidate(
-                    route: .iroh,
-                    target: .address(host: IrohTunnel.host(for: learned.endpointID), port: NeoseiProtocol.defaultControlPort)
+            }
+            for (hostID, learned) in learnedIrohByHostID {
+                merge(
+                    hostID: hostID,
+                    name: hostNameByID[hostID] ?? IrohTunnel.host(for: learned.endpointID),
+                    candidate: MacRouteCandidate(
+                        route: .iroh,
+                        target: .address(host: IrohTunnel.host(for: learned.endpointID), port: NeoseiProtocol.defaultControlPort)
+                    )
                 )
-            )
+            }
         }
 
         // 2. Built-in Tailscale: include any online peer that has been cryptographically verified to speak
@@ -480,6 +498,7 @@ final class MacDirectory {
             let knownID = hostIDByAddress[item.host.lowercased()]
             let route: ConnectionRoute
             if IrohTunnel.endpointID(fromHost: item.host) != nil {
+                guard irohEnabled else { continue }
                 route = .iroh
             } else if EmbeddedTailscale.isTailscaleAddress(item.host) {
                 route = .tailscale
@@ -1721,6 +1740,7 @@ private struct NetworkSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var copied = false
+    @State private var relayEnabled = IrohTunnel.isEnabled
     @State private var relayURL = IrohTunnel.customRelayURL
 
     private var tailscale: EmbeddedTailscale { .shared }
@@ -1781,22 +1801,32 @@ private struct NetworkSheet: View {
                     LabeledContent("Server", value: tailscale.controlURL?.host() ?? "Tailscale")
                 }
                 Section {
-                    NavigationLink {
-                        ServerURLForm(title: "Relay", url: relayURL) { url in
-                            relayURL = url
-                            IrohTunnel.shared.setRelay(url)
+                    Toggle(isOn: Binding(
+                        get: { relayEnabled },
+                        set: { enabled in
+                            relayEnabled = enabled
+                            IrohTunnel.shared.setEnabled(enabled)
                         }
-                    } label: {
-                        LabeledContent {
-                            Text(relayURL?.host() ?? "Automatic")
-                        } label: {
-                            HStack(spacing: 6) {
-                                Text("Relay")
-                                InfoButton("About Relay", "Connections start through a relay and move to a direct path when they can. Everything is **encrypted end to end**, so the relay **can't read anything you send**. To use a relay of your own, set it on every device.")
+                    )) {
+                        HStack(spacing: 6) {
+                            Label("Relay", systemImage: "point.3.connected.trianglepath.dotted")
+                            InfoButton("About Relay", "Connections start through a relay and move to a direct path when they can. Everything is **encrypted end to end**, so the relay **can't read anything you send**. Turn it off to connect only over LAN or Tailscale.")
+                        }
+                    }
+                    if relayEnabled {
+                        NavigationLink {
+                            ServerURLForm(title: "Relay", url: relayURL) { url in
+                                relayURL = url
+                                IrohTunnel.shared.setRelay(url)
                             }
+                        } label: {
+                            LabeledContent("Server", value: relayURL?.host() ?? "Automatic")
                         }
                     }
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: IrohTunnel.enabledDidChangeNotification)) { _ in
+                relayEnabled = IrohTunnel.isEnabled
             }
             .formStyle(.grouped)
             .navigationTitle("Network")
