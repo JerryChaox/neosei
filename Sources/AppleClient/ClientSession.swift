@@ -57,8 +57,10 @@ final class ClientSession {
     private(set) var activeDisplay: DisplaySpec?
     /// Sticky modifiers from the on-screen modifier row, applied to the next key or character.
     var latchedModifiers: KeyModifiers = []
-    /// Hardware modifier keys the Mac currently holds down on our behalf.
-    @ObservationIgnored var heldModifierKeys: Set<UInt16> = []
+    #if os(iOS)
+    /// Hardware keyboard remap & held-key state for iPad/iPhone external keyboards.
+    @ObservationIgnored var hardwareKeyboard = HardwareKeyboardState()
+    #endif
     /// Remote resolution relative to the viewport: below 1 enlarges macOS UI, above 1 fits more on screen.
     private(set) var displayScaleFactor = 1.0
     private(set) var displayScaleOptions: [DisplayScaleOption] = []
@@ -352,8 +354,30 @@ final class ClientSession {
     func sendKey(_ keyCode: UInt16, modifiers: KeyModifiers = []) {
         let mods = modifiers.union(latchedModifiers)
         latchedModifiers = []
+        if mods.contains(.command), keyCode == MacKeyCode.tab || keyCode == MacKeyCode.space {
+            sendShortcut(keyCode, modifiers: mods)
+            return
+        }
         sendInput(.key(keyCode: keyCode, isDown: true, modifiers: mods))
         sendInput(.key(keyCode: keyCode, isDown: false, modifiers: mods))
+    }
+
+    /// Sends a complete modifier-wrapped shortcut (e.g. ⌘Tab or ⌘Space) so macOS Dock /
+    /// WindowServer / Spotlight see real modifier-down and modifier-up transitions.
+    func sendShortcut(_ keyCode: UInt16, modifiers: KeyModifiers) {
+        latchedModifiers = []
+        let pairs = MacKeyCode.modifierKeyCodes(for: modifiers)
+        var active: KeyModifiers = []
+        for (flag, code) in pairs {
+            active.insert(flag)
+            sendInput(.key(keyCode: code, isDown: true, modifiers: active))
+        }
+        sendInput(.key(keyCode: keyCode, isDown: true, modifiers: active))
+        sendInput(.key(keyCode: keyCode, isDown: false, modifiers: active))
+        for (flag, code) in pairs.reversed() {
+            active.remove(flag)
+            sendInput(.key(keyCode: code, isDown: false, modifiers: active))
+        }
     }
 
     func sendSystemGesture(_ action: SystemGestureAction) {
@@ -701,6 +725,7 @@ final class ClientSession {
         stopClipboardMonitoring()
         #if os(iOS)
         stopTalking()
+        _ = hardwareKeyboard.releaseAll()
         #endif
         hostIsLocked = false
         hostKeepAwake = false

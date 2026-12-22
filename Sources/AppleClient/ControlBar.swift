@@ -9,6 +9,7 @@ struct ControlBar: View {
     let session: ClientSession
     let width: CGFloat
     @Binding var mode: PointerMode
+    @Binding var shortcutMap: HardwareShortcutMap
     @Binding var keyboardActive: Bool
     let isZoomed: Bool
     /// Over the Mac rather than beside it, where a busy Dock would show through the glass.
@@ -142,6 +143,7 @@ struct ControlBar: View {
                 )
             }
             VoiceKeyMenu(session: session)
+            HardwareShortcutsMenu(selection: $shortcutMap)
             DisplayScalePicker(session: session)
             if includesAll {
                 Picker("Pointer", selection: $mode) {
@@ -232,7 +234,7 @@ private struct ScreenshotButton: View {
 /// Sticky modifiers and the keys a phone keyboard lacks. The arrows take the modifiers' place on demand,
 /// where a latched modifier still applies to them.
 private struct AccessoryKeys: View {
-    static let count = 8
+    static let count = 10
 
     let session: ClientSession
 
@@ -258,6 +260,12 @@ private struct AccessoryKeys: View {
             key("Escape", "escape", MacKeyCode.escape)
             key("Tab", "arrow.right.to.line", MacKeyCode.tab)
             key("Return", "return", MacKeyCode.returnKey)
+            Button("Switch App", systemImage: "square.on.square") {
+                session.sendShortcut(MacKeyCode.tab, modifiers: [.command])
+            }
+            Button("Spotlight", systemImage: "magnifyingglass") {
+                session.sendShortcut(MacKeyCode.space, modifiers: [.command])
+            }
         }
     }
 
@@ -301,6 +309,32 @@ private struct ScrollingAccessoryKeys: View {
                     endPoint: .trailing
                 )
             }
+    }
+}
+
+private struct HardwareShortcutsMenu: View {
+    @Binding var selection: HardwareShortcutMap
+
+    var body: some View {
+        Menu {
+            Picker("Mac Shortcuts", selection: $selection) {
+                ForEach(HardwareShortcutMap.allCases, id: \.self) { mode in
+                    if let subtitle = mode.subtitle {
+                        VStack {
+                            Text(mode.title)
+                            Text(subtitle)
+                        }
+                        .tag(mode)
+                    } else {
+                        Text(mode.title).tag(mode)
+                    }
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Label("Mac Shortcuts", systemImage: "command")
+            Text(selection.title)
+        }
     }
 }
 

@@ -13,6 +13,7 @@ struct StreamView: View {
     @AppStorage("splitPointerMode") private var splitMode = PointerMode.touch
     @State private var keyboardActive = false
     #if os(iOS)
+    @AppStorage("hardwareShortcutMap") private var shortcutMap = HardwareShortcutMap.option
     @State private var choosesVoiceKey = false
     @State private var editsVoiceKey = false
     #endif
@@ -170,6 +171,7 @@ struct StreamView: View {
                 IOSStreamCanvas(
                     session: session,
                     mode: mode.wrappedValue,
+                    shortcutMap: shortcutMap,
                     softKeyboard: keyboardActive,
                     capturesKeyboard: !isPairing && !enteringPassword,
                     hidesPointer: isStreaming,
@@ -191,6 +193,7 @@ struct StreamView: View {
                         session: session,
                         width: bar.width,
                         mode: mode,
+                        shortcutMap: $shortcutMap,
                         keyboardActive: $keyboardActive,
                         isZoomed: isZoomed,
                         floats: layout.canvas.maxY > layout.bar.minY && !keyboardActive,
