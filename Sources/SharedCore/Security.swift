@@ -100,11 +100,36 @@ public struct DeviceIdentity: Sendable {
         public let hostID: String
         public let endpointID: String
         public let name: String
+        /// Home relay URL hint where this Mac is reachable without requiring n0 DNS discovery.
+        public let relayURL: String?
 
-        public init(hostID: String, endpointID: String, name: String) {
+        public init(hostID: String, endpointID: String, name: String, relayURL: String? = nil) {
             self.hostID = hostID
             self.endpointID = endpointID
             self.name = name
+            self.relayURL = relayURL
+        }
+    }
+
+    /// Client-persisted iroh endpoint learned from `.welcome` or a trusted LAN session (enables cross-Apple-ID roaming).
+    public struct LearnedIrohEndpoint: Codable, Hashable, Sendable {
+        public let endpointID: String
+        public let relayURL: String?
+
+        public init(endpointID: String, relayURL: String? = nil) {
+            self.endpointID = endpointID
+            let trimmed = relayURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.relayURL = (trimmed?.isEmpty == false) ? trimmed : nil
+        }
+
+        /// Merges an updated observation, keeping an existing relay hint if the same endpoint is reported before its
+        /// home relay is known.
+        public func merged(endpointID: String, relayURL: String?) -> LearnedIrohEndpoint {
+            let clean = LearnedIrohEndpoint(endpointID: endpointID, relayURL: relayURL)
+            if clean.endpointID == self.endpointID {
+                return LearnedIrohEndpoint(endpointID: clean.endpointID, relayURL: clean.relayURL ?? self.relayURL)
+            }
+            return clean
         }
     }
 

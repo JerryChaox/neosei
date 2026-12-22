@@ -6,6 +6,150 @@ import SharedCore
 
 private let irohLog = Logger(subsystem: "com.jerrychaox.neosei.iroh", category: "tunnel")
 
+/// Which relay set an iroh endpoint binds to.
+public enum IrohRelaySelection: Equatable, Sendable {
+    /// User configured a self-hosted relay: strictly use only that relay.
+    case customOnly(URL)
+    /// Use iroh's official n0 global production relay map only (zero traffic to Neosei's HK relay).
+    case n0Only
+    /// All n0 relays are unreachable while HK is reachable (e.g. mainland China): bind HK directly for fast online.
+    case hkOnly(URL)
+    /// n0 relays are reachable but slow while HK is markedly faster (or offline fallback): combine n0 + HK so iroh picks lowest RTT with failover.
+    case n0WithHK(URL)
+}
+
+/// Pure, privacy-free relay selection and cross-relay dialling policy based solely on measured reachability and RTT.
+public enum IrohRelayPolicy {
+    /// Neosei's Hong Kong relay, reserved for networks where n0's global relays are unreachable or much slower.
+    public static let hkRelayURL = URL(string: "https://relay-hk.neosei.app")!
+    /// If any n0 relay responds within this RTT, stay purely on n0 and never touch HK.
+    public static let n0FastThresholdMs: Double = 90
+    /// Minimum absolute RTT advantage (ms) HK must have over the fastest n0 relay to justify using HK.
+    public static let hkAbsoluteAdvantageMs: Double = 45
+    /// Maximum relative RTT ratio (`hk / bestN0`) required for HK to be preferred when n0 is reachable.
+    public static let hkRelativeRatio: Double = 0.65
+
+    /// Chooses the endpoint's relay set from measured HTTP `/ping` RTTs (in ms).
+    public static func select(
+        customRelayURL: URL?,
+        n0RTTsMs: [Double],
+        hkRTTMs: Double?,
+        hkRelayURL: URL = Self.hkRelayURL
+    ) -> IrohRelaySelection {
+        if let customRelayURL { return .customOnly(customRelayURL) }
+
+        let bestN0 = n0RTTsMs.filter { $0.isFinite && $0 >= 0 }.min()
+        let hk = hkRTTMs.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+
+        switch (bestN0, hk) {
+        case (nil, .some):
+            return .hkOnly(hkRelayURL)
+        case (nil, nil):
+            // Offline at startup: include both so iroh's net_report recovers whichever becomes reachable first.
+            return .n0WithHK(hkRelayURL)
+        case (.some, nil):
+            return .n0Only
+        case let (.some(n0), .some(h)):
+            if n0 <= n0FastThresholdMs {
+                return .n0Only
+            }
+            if n0 - h >= hkAbsoluteAdvantageMs && h <= n0 * hkRelativeRatio {
+                return .n0WithHK(hkRelayURL)
+            }
+            return .n0Only
+        }
+    }
+
+    /// Initial `EndpointAddr.relayUrl` hint to use when dialling a peer.
+    public static func dialRelayHint(
+        customRelayURL: URL?,
+        peerRelayHint: String?,
+        localSelection: IrohRelaySelection
+    ) -> String? {
+        if let customRelayURL { return customRelayURL.absoluteString }
+        if let hint = normalizedRelayURL(peerRelayHint) { return hint }
+        // In mainland China (n0 unreachable), default-hint HK when no peer hint is known (e.g. legacy v1.5 Macs).
+        if case let .hkOnly(hk) = localSelection { return hk.absoluteString }
+        return nil
+    }
+
+    /// Whether a failed dial that used `initialRelayHint` should fall back once to pure n0 discovery (`relayUrl: nil`).
+    public static func shouldFallbackToDiscovery(customRelayURL: URL?, initialRelayHint: String?) -> Bool {
+        customRelayURL == nil && initialRelayHint != nil
+    }
+
+    /// Normalizes a relay URL string for storage/comparison, rejecting empty or non-HTTP(S) values.
+    public static func normalizedRelayURL(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              url.host()?.isEmpty == false else { return nil }
+        return url.absoluteString
+    }
+
+    /// Builds the `GET /ping` probe URL for a relay, stripping any trailing FQDN dot from the host for Apple TLS SNI.
+    public static func probeURL(for relayURL: String) -> URL? {
+        guard var components = URLComponents(string: relayURL),
+              let host = components.host, !host.isEmpty else { return nil }
+        if host.hasSuffix(".") {
+            components.host = String(host.dropLast())
+        }
+        components.path = "/ping"
+        components.query = nil
+        components.fragment = nil
+        return components.url
+    }
+
+    /// Authoritative n0 production relay configs read dynamically from the compiled `iroh-ffi` runtime.
+    public static func n0ProductionRelayConfigs() -> [RelayConfig] {
+        let map = RelayMode.defaultMode().relayMap()
+        return map.urls().compactMap { try? map.get(url: $0) }
+    }
+}
+
+/// Snapshot of the selected QUIC path for an iroh connection.
+public struct IrohPathInfo: Sendable, Equatable {
+    public let isRelayed: Bool
+    public let rttMs: UInt64?
+
+    public init(isRelayed: Bool, rttMs: UInt64?) {
+        self.isRelayed = isRelayed
+        self.rttMs = rttMs
+    }
+
+    /// Direct only when a non-relay selected path is actually active; unknown/unselected defaults to relayed.
+    static func classify(paths: [PathSnapshot]) -> IrohPathInfo {
+        guard let selected = paths.first(where: \.isSelected) else {
+            return IrohPathInfo(isRelayed: true, rttMs: nil)
+        }
+        return IrohPathInfo(isRelayed: selected.isRelay, rttMs: selected.rttMs)
+    }
+}
+
+/// Handle to an active incoming-path observer; cancelling or dropping it stops the underlying iroh watcher.
+public final class IrohPathWatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handle: WatchHandle?
+
+    init(handle: WatchHandle) {
+        self.handle = handle
+    }
+
+    public func cancel() {
+        let old = lock.withLock { () -> WatchHandle? in
+            defer { handle = nil }
+            return handle
+        }
+        if let old {
+            Task.detached { await old.stop() }
+        }
+    }
+
+    deinit {
+        cancel()
+    }
+}
+
 /// Carries the existing TCP control and media connections over iroh: QUIC dialled by public key, hole-punched to a
 /// direct path where it can be, through a relay where it can't. Each loopback connection becomes one QUIC stream
 /// that opens with the 2-byte big-endian port it is for, so the protocol above is the same as on a LAN.
@@ -22,25 +166,72 @@ public final class IrohTunnel: @unchecked Sendable {
 
     private static let hostSuffix = ".iroh"
     private static let alpn = Data("neosei/tunnel/1".utf8)
-    /// Our relay, the one every endpoint uses unless its user names their own, so it is each Mac's home relay
-    /// and a dial can name it without first looking the Mac up through n0's DNS, which is slow or unreachable
-    /// from mainland China. n0's discovery still finds a Mac whose home relay is another.
-    public static let defaultRelayURL = URL(string: "https://relay-hk.neosei.app")!
+    /// Neosei's Hong Kong relay (used only when n0's global relays are unreachable or much slower).
+    public static let hkRelayURL = IrohRelayPolicy.hkRelayURL
+    public static let defaultRelayURL = hkRelayURL
     private static let relayQUICPort: UInt16 = 7842
     private static let relayURLKey = "neosei.iroh.relayURL"
 
-    /// A relay the user runs themselves, in place of ours; nil for ours.
+    /// A relay the user runs themselves, in place of automatic global routing; nil for automatic.
     public static var customRelayURL: URL? { UserDefaults.standard.url(forKey: relayURLKey) }
-    static var relayURL: String { (customRelayURL ?? defaultRelayURL).absoluteString }
+
+    /// This Mac's persistent iroh endpoint ID, derived synchronously from its Keychain secret key.
+    public static var localEndpointID: String? {
+        #if os(macOS)
+        guard let secret = try? SecretKey.fromBytes(bytes: DeviceIdentity.irohSecretKey()) else { return nil }
+        return "\(secret.public())"
+        #else
+        return nil
+        #endif
+    }
+
+    private struct IncomingPeerEntry {
+        let token: UUID
+        let connection: Connection
+    }
 
     private let lock = NSLock()
     // Guarded by `lock`.
     private var endpointTask: Task<Endpoint, Error>?
+    private var endpointWatches: [WatchHandle] = []
+    private var reevaluateTask: Task<Void, Never>?
+    private var activeSelection: IrohRelaySelection = .n0Only
+    private var currentHomeRelayURL: String?
+    private var homeRelayChangedHandler: (@Sendable (String?) -> Void)?
+    private var relayHintsByEndpointID: [String: String] = [:]
+    private var incomingByLoopback: [String: IncomingPeerEntry] = [:]
     private var servedPorts: Set<UInt16> = []
     private var proxies: [UInt16: DispatchSourceRead] = [:]
     private var streams = 0
 
     private let peers = Peers()
+
+    /// Live home relay URL this endpoint is currently connected to (nil until online).
+    public var homeRelayURL: String? {
+        lock.withLock { currentHomeRelayURL }
+    }
+
+    /// The relay routing selection currently active on this endpoint.
+    public var relaySelection: IrohRelaySelection {
+        lock.withLock { activeSelection }
+    }
+
+    /// Invoked whenever this endpoint's home relay URL changes (e.g. coming online or migrating relays).
+    public var onHomeRelayChanged: (@Sendable (String?) -> Void)? {
+        get { lock.withLock { homeRelayChangedHandler } }
+        set { lock.withLock { homeRelayChangedHandler = newValue } }
+    }
+
+    /// Remembers the last known home relay URL for a remote Mac's `endpointID` so dialling can reach it directly
+    /// even across different relays or when n0 DNS is unreachable.
+    public func rememberRelayHint(_ relayURL: String?, for endpointID: String) {
+        guard !endpointID.isEmpty, let normalized = IrohRelayPolicy.normalizedRelayURL(relayURL) else { return }
+        lock.withLock { relayHintsByEndpointID[endpointID] = normalized }
+    }
+
+    public func relayHint(for endpointID: String) -> String? {
+        lock.withLock { relayHintsByEndpointID[endpointID] }
+    }
 
     /// Binds the endpoint once and returns its id. A Mac keeps one key so it is always dialled at the same id; an
     /// iPhone or iPad only dials out and takes a fresh one each launch.
@@ -66,31 +257,132 @@ public final class IrohTunnel: @unchecked Sendable {
         #else
         let secretKey: Data? = nil
         #endif
-        let relays = RelayMap.empty()
-        // Port 7842 is iroh-relay's default for address discovery: a relay without it only loses that.
-        try relays.insert(config: RelayConfig(url: Self.relayURL, quicPort: Self.relayQUICPort))
+        let custom = Self.customRelayURL
+        let selection: IrohRelaySelection
+        if let custom {
+            selection = .customOnly(custom)
+        } else {
+            selection = await RelayProbe.selectRelays(hkRelayURL: Self.hkRelayURL)
+        }
+        let relayMode = try Self.makeRelayMode(for: selection)
         let endpoint = try await Endpoint.bind(options: EndpointOptions(
             preset: presetN0(),
             secretKey: secretKey,
             alpns: [Self.alpn],
-            relayMode: RelayMode.custom(map: relays)
+            relayMode: relayMode
         ))
+        let oldWatches = lock.withLock { () -> [WatchHandle] in
+            activeSelection = selection
+            currentHomeRelayURL = nil
+            defer { endpointWatches = [] }
+            return endpointWatches
+        }
+        for watch in oldWatches { await watch.stop() }
+        attachEndpointWatchers(to: endpoint)
+
         Task { await self.acceptLoop(endpoint) }
-        irohLog.info("iroh endpoint \(endpoint.id(), privacy: .public) bound")
+        irohLog.info("iroh endpoint \(endpoint.id(), privacy: .public) bound (relays: \(String(describing: selection), privacy: .public))")
         Task {
             await endpoint.online()
-            irohLog.info("iroh home relay \(endpoint.addr().relayUrl() ?? "none", privacy: .public)")
+            self.updateHomeRelay(endpoint.addr().relayUrl())
         }
         return endpoint
     }
 
-    /// Moves to another relay (nil: ours). Connections on the old endpoint end and are dialled again; a Mac
+    private static func makeRelayMode(for selection: IrohRelaySelection) throws -> RelayMode {
+        switch selection {
+        case let .customOnly(url):
+            let relays = RelayMap.empty()
+            // Port 7842 is iroh-relay's default for address discovery: a relay without it only loses that.
+            try relays.insert(config: RelayConfig(url: url.absoluteString, quicPort: Self.relayQUICPort))
+            return RelayMode.custom(map: relays)
+        case .n0Only:
+            return RelayMode.defaultMode()
+        case let .hkOnly(url):
+            let relays = RelayMap.empty()
+            try relays.insert(config: RelayConfig(url: url.absoluteString, quicPort: Self.relayQUICPort))
+            return RelayMode.custom(map: relays)
+        case let .n0WithHK(url):
+            let relays = RelayMode.defaultMode().relayMap()
+            try relays.insert(config: RelayConfig(url: url.absoluteString, quicPort: Self.relayQUICPort))
+            return RelayMode.custom(map: relays)
+        }
+    }
+
+    private func attachEndpointWatchers(to endpoint: Endpoint) {
+        let addrWatch = endpoint.watchAddr(callback: AddrWatcherBridge { [weak self] addr in
+            self?.updateHomeRelay(addr.relayUrl())
+        })
+        let netWatch = endpoint.watchNetworkChange(callback: NetworkWatcherBridge { [weak self, weak endpoint] in
+            guard let self, let endpoint else { return }
+            self.scheduleRelayReevaluation(for: endpoint)
+        })
+        lock.withLock {
+            endpointWatches = [addrWatch, netWatch]
+        }
+    }
+
+    private func updateHomeRelay(_ relayURL: String?) {
+        let normalized = IrohRelayPolicy.normalizedRelayURL(relayURL)
+        let handler: (@Sendable (String?) -> Void)? = lock.withLock {
+            guard normalized != currentHomeRelayURL else { return nil }
+            currentHomeRelayURL = normalized
+            return homeRelayChangedHandler
+        }
+        if let normalized {
+            irohLog.info("iroh home relay \(normalized, privacy: .public)")
+        }
+        handler?(normalized)
+    }
+
+    /// Re-probes n0 vs HK after a network/VPN transition and updates the live endpoint's RelayMap without dropping connections.
+    private func scheduleRelayReevaluation(for endpoint: Endpoint) {
+        guard Self.customRelayURL == nil else { return }
+        lock.withLock {
+            reevaluateTask?.cancel()
+            reevaluateTask = Task { [weak self, weak endpoint] in
+                try? await Task.sleep(for: .seconds(1.5))
+                guard !Task.isCancelled, let self, let endpoint, Self.customRelayURL == nil, !endpoint.isClosed() else { return }
+                let next = await RelayProbe.selectRelays(hkRelayURL: Self.hkRelayURL)
+                guard !Task.isCancelled, Self.customRelayURL == nil, !endpoint.isClosed() else { return }
+                let previous = self.lock.withLock { self.activeSelection }
+                guard next != previous else { return }
+                await self.applyLiveRelaySelection(next, previous: previous, on: endpoint)
+            }
+        }
+    }
+
+    private func applyLiveRelaySelection(_ next: IrohRelaySelection, previous: IrohRelaySelection, on endpoint: Endpoint) async {
+        let n0Configs = IrohRelayPolicy.n0ProductionRelayConfigs()
+        let hkConfig = RelayConfig(url: Self.hkRelayURL.absoluteString, quicPort: Self.relayQUICPort)
+
+        // Always insert new relays before removing old ones so the map is never temporarily empty.
+        switch next {
+        case .n0Only:
+            for config in n0Configs { try? await endpoint.insertRelay(config: config) }
+            _ = try? await endpoint.removeRelay(url: Self.hkRelayURL.absoluteString)
+        case .hkOnly:
+            try? await endpoint.insertRelay(config: hkConfig)
+            for config in n0Configs { _ = try? await endpoint.removeRelay(url: config.url) }
+        case .n0WithHK:
+            for config in n0Configs { try? await endpoint.insertRelay(config: config) }
+            try? await endpoint.insertRelay(config: hkConfig)
+        case .customOnly:
+            return
+        }
+        lock.withLock { activeSelection = next }
+        irohLog.info("iroh relays updated \(String(describing: previous), privacy: .public) -> \(String(describing: next), privacy: .public)")
+    }
+
+    /// Moves to another relay (nil: automatic). Connections on the old endpoint end and are dialled again; a Mac
     /// keeps its id, being bound to the same key.
     public func setRelay(_ url: URL?) {
         guard url != Self.customRelayURL else { return }
         UserDefaults.standard.set(url, forKey: Self.relayURLKey)
         // The new endpoint takes the old one's place at once, so quitting mid-way still closes the old one first.
         let rebound = lock.withLock { () -> Bool in
+            reevaluateTask?.cancel()
+            reevaluateTask = nil
             guard let old = endpointTask else { return false }
             endpointTask = Task {
                 await peers.reset()
@@ -105,9 +397,16 @@ public final class IrohTunnel: @unchecked Sendable {
     /// Tells connected peers this end is gone, so they redial at once rather than after the idle timeout (~30 s).
     /// Waits up to a second, for the app quitting.
     public func closeBlocking() {
-        guard let task = lock.withLock({ endpointTask }) else { return }
+        let (task, watches) = lock.withLock { () -> (Task<Endpoint, Error>?, [WatchHandle]) in
+            reevaluateTask?.cancel()
+            reevaluateTask = nil
+            defer { endpointWatches = [] }
+            return (endpointTask, endpointWatches)
+        }
+        guard let task else { return }
         let done = DispatchSemaphore(value: 0)
         Task.detached {
+            for watch in watches { await watch.stop() }
             try? await task.value.close()
             done.signal()
         }
@@ -119,11 +418,38 @@ public final class IrohTunnel: @unchecked Sendable {
         lock.withLock { servedPorts = ports }
     }
 
+    // MARK: Host-side path inspection
+
+    /// Current path info for an incoming client connection arriving via `IrohTunnel`'s loopback forwarder.
+    /// Returns `nil` when `localEndpoint` does not belong to an iroh tunnel (e.g. LAN, USB, Tailscale).
+    public func incomingPath(forLocalEndpoint localEndpoint: String?) -> IrohPathInfo? {
+        guard let localEndpoint,
+              let entry = lock.withLock({ incomingByLoopback[localEndpoint] }) else { return nil }
+        return IrohPathInfo.classify(paths: entry.connection.paths())
+    }
+
+    /// Observes live path transitions (Relay <-> Direct) for an incoming iroh client connection.
+    /// Returns `nil` when `localEndpoint` does not belong to an iroh tunnel.
+    public func watchIncomingPath(
+        forLocalEndpoint localEndpoint: String?,
+        onChange: @escaping @Sendable (IrohPathInfo) -> Void
+    ) -> IrohPathWatch? {
+        guard let localEndpoint,
+              let entry = lock.withLock({ incomingByLoopback[localEndpoint] }) else { return nil }
+        let initial = IrohPathInfo.classify(paths: entry.connection.paths())
+        onChange(initial)
+        let handle = entry.connection.watchPaths(callback: PathWatcherBridge { paths in
+            onChange(IrohPathInfo.classify(paths: paths))
+        })
+        return IrohPathWatch(handle: handle)
+    }
+
     // MARK: Dialling
 
     /// Opens a `127.0.0.1` forwarder to `port` on the Mac at `endpointID`, the way `EmbeddedTailscale.openProxy`
     /// does over Tailscale. The QUIC connection is made on the first loopback connection and shared after that.
-    public func openProxy(endpointID: String, port: UInt16) -> UInt16? {
+    public func openProxy(endpointID: String, port: UInt16, relayHint: String? = nil) -> UInt16? {
+        if let relayHint { rememberRelayHint(relayHint, for: endpointID) }
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
         var addr = sockaddr_in.loopback(port: 0)
@@ -168,8 +494,19 @@ public final class IrohTunnel: @unchecked Sendable {
         for attempt in 0..<2 {
             var connection: Connection?
             do {
-                let dialled = try await peers.connection(to: endpointID, via: endpoint())
+                let ep = try await endpoint()
+                let (hint, selection) = lock.withLock { (relayHintsByEndpointID[endpointID], activeSelection) }
+                let dialled = try await peers.connection(
+                    to: endpointID,
+                    via: ep,
+                    customRelayURL: Self.customRelayURL,
+                    peerRelayHint: hint,
+                    localSelection: selection
+                )
                 connection = dialled
+                if let discoveredRelay = await ep.remoteAddr(id: dialled.remoteId())?.relayUrl() {
+                    rememberRelayHint(discoveredRelay, for: endpointID)
+                }
                 let (stream, answer) = try await Self.within(seconds: 3, abandon: { await Self.abandon($0.0) }) {
                     let stream = try await dialled.openBi()
                     do {
@@ -182,6 +519,7 @@ public final class IrohTunnel: @unchecked Sendable {
                 }
                 guard answer == Self.reached else { break }
                 await Splice.run(fd: client, stream: stream)
+                close(client)
                 return
             } catch {
                 irohLog.error("iroh dial \(endpointID.prefix(10), privacy: .public):\(port) failed: \(error.localizedDescription, privacy: .public)")
@@ -244,7 +582,7 @@ public final class IrohTunnel: @unchecked Sendable {
                     irohLog.info("iroh peer \(connection.remoteId().fmtShort(), privacy: .public) connected")
                     while true {
                         let stream = try await connection.acceptBi()
-                        Task { await self.serve(stream) }
+                        Task { await self.serve(stream, on: connection) }
                     }
                 } catch {
                     irohLog.info("iroh peer gone: \(error.localizedDescription, privacy: .public)")
@@ -253,7 +591,7 @@ public final class IrohTunnel: @unchecked Sendable {
         }
     }
 
-    private func serve(_ stream: BiStream) async {
+    private func serve(_ stream: BiStream, on connection: Connection) async {
         guard let header = try? await stream.recv().readExact(size: 2), header.count == 2 else { return }
         let port = UInt16(header[header.startIndex]) << 8 | UInt16(header[header.startIndex + 1])
         let admitted = lock.withLock {
@@ -267,17 +605,166 @@ public final class IrohTunnel: @unchecked Sendable {
             return
         }
         defer { lock.withLock { streams -= 1 } }
-        guard let fd = Socket.connectLoopback(port: port) else {
+        guard let (fd, localEndpoint) = Socket.connectLoopback(port: port) else {
             try? await stream.send().writeAll(buf: Data([Self.refused]))
             try? await stream.send().finish()
             return
         }
-        guard (try? await stream.send().writeAll(buf: Data([Self.reached]))) != nil else {
+        let token = UUID()
+        lock.withLock {
+            incomingByLoopback[localEndpoint] = IncomingPeerEntry(token: token, connection: connection)
+        }
+        defer {
+            // Unregister before closing `fd` so a reused ephemeral port can never inherit this entry.
+            lock.withLock {
+                if incomingByLoopback[localEndpoint]?.token == token {
+                    incomingByLoopback.removeValue(forKey: localEndpoint)
+                }
+            }
             close(fd)
+        }
+        guard (try? await stream.send().writeAll(buf: Data([Self.reached]))) != nil else {
             return
         }
         await Splice.run(fd: fd, stream: stream)
     }
+}
+
+// MARK: - Relay Probe
+
+private enum RelayProbe {
+    private static let totalBudgetSeconds: Double = 1.6
+    private static let hkGraceAfterResponseSeconds: Double = 0.55
+
+    private struct Sample: Sendable {
+        let isHK: Bool
+        let rttMs: Double?
+    }
+
+    /// Probes n0's runtime production relays and HK in parallel (`GET /ping`), exiting early as soon as a fast n0
+    /// relay answers so US/EU/fast-APAC startup adds only ~25–80 ms.
+    static func selectRelays(hkRelayURL: URL) async -> IrohRelaySelection {
+        let n0URLs = IrohRelayPolicy.n0ProductionRelayConfigs().map(\.url)
+        let targets: [(url: URL, isHK: Bool)] = n0URLs.compactMap { raw in
+            IrohRelayPolicy.probeURL(for: raw).map { ($0, false) }
+        } + (IrohRelayPolicy.probeURL(for: hkRelayURL.absoluteString).map { [($0, true)] } ?? [])
+
+        guard !targets.isEmpty else { return .n0WithHK(hkRelayURL) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        config.timeoutIntervalForRequest = 1.5
+        config.timeoutIntervalForResource = totalBudgetSeconds
+        config.waitsForConnectivity = false
+        config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+
+        let collector = ProbeMetricsDelegate()
+        let session = URLSession(configuration: config, delegate: collector, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+
+        return await withTaskGroup(of: Sample.self) { group in
+            for target in targets {
+                group.addTask {
+                    let rtt = await probe(url: target.url, session: session, collector: collector)
+                    return Sample(isHK: target.isHK, rttMs: rtt)
+                }
+            }
+
+            var n0RTTs: [Double] = []
+            var hkRTT: Double?
+            var graceTask: Task<Void, Never>?
+
+            for await sample in group {
+                if sample.isHK {
+                    hkRTT = sample.rttMs
+                    // If HK answered fast while n0 probes may be blackholed, cap how long we wait for n0.
+                    if let rtt = sample.rttMs, rtt <= IrohRelayPolicy.n0FastThresholdMs, n0RTTs.isEmpty {
+                        graceTask = Task {
+                            try? await Task.sleep(for: .seconds(hkGraceAfterResponseSeconds))
+                            if !Task.isCancelled { session.invalidateAndCancel() }
+                        }
+                    }
+                } else if let rtt = sample.rttMs {
+                    n0RTTs.append(rtt)
+                    if rtt <= IrohRelayPolicy.n0FastThresholdMs {
+                        graceTask?.cancel()
+                        group.cancelAll()
+                        return .n0Only
+                    }
+                }
+            }
+            graceTask?.cancel()
+            return IrohRelayPolicy.select(
+                customRelayURL: nil,
+                n0RTTsMs: n0RTTs,
+                hkRTTMs: hkRTT,
+                hkRelayURL: hkRelayURL
+            )
+        }
+    }
+
+    private static func probe(url: URL, session: URLSession, collector: ProbeMetricsDelegate) async -> Double? {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 1.5
+        let startedAt = ContinuousClock.now
+        do {
+            let (_, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+            if let measured = collector.takeRTTMs(for: url) {
+                return measured
+            }
+            let elapsed = ContinuousClock.now - startedAt
+            let totalMs = Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
+            return totalMs / 3.0
+        } catch {
+            return nil
+        }
+    }
+}
+
+private final class ProbeMetricsDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var rttByURL: [URL: Double] = [:]
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        guard let url = task.originalRequest?.url, let tx = metrics.transactionMetrics.last else { return }
+        let rttSeconds: TimeInterval?
+        if let reqEnd = tx.requestEndDate ?? tx.requestStartDate, let respStart = tx.responseStartDate, respStart >= reqEnd {
+            rttSeconds = respStart.timeIntervalSince(reqEnd)
+        } else if let connStart = tx.connectStartDate, let connEnd = tx.connectEndDate, connEnd >= connStart {
+            rttSeconds = connEnd.timeIntervalSince(connStart)
+        } else {
+            rttSeconds = nil
+        }
+        guard let rttSeconds, rttSeconds.isFinite, rttSeconds >= 0 else { return }
+        lock.withLock { rttByURL[url] = rttSeconds * 1000 }
+    }
+
+    func takeRTTMs(for url: URL) -> Double? {
+        lock.withLock { rttByURL.removeValue(forKey: url) }
+    }
+}
+
+// MARK: - Watcher Bridges
+
+private final class PathWatcherBridge: PathChangeCallback, @unchecked Sendable {
+    private let handler: @Sendable ([PathSnapshot]) -> Void
+    init(_ handler: @escaping @Sendable ([PathSnapshot]) -> Void) { self.handler = handler }
+    func onChange(paths: [PathSnapshot]) async throws { handler(paths) }
+}
+
+private final class AddrWatcherBridge: AddrChangeCallback, @unchecked Sendable {
+    private let handler: @Sendable (EndpointAddr) -> Void
+    init(_ handler: @escaping @Sendable (EndpointAddr) -> Void) { self.handler = handler }
+    func onChange(addr: EndpointAddr) async throws { handler(addr) }
+}
+
+private final class NetworkWatcherBridge: NetworkChangeCallback, @unchecked Sendable {
+    private let handler: @Sendable () -> Void
+    init(_ handler: @escaping @Sendable () -> Void) { self.handler = handler }
+    func onChange() async throws { handler() }
 }
 
 /// One QUIC connection per Mac, shared by every stream to it and redialled once it has closed.
@@ -289,15 +776,42 @@ private actor Peers {
     /// backs up instead, and it sheds frames as it does on a slow LAN.
     private static let receiveWindow: UInt64 = 512 * 1024
 
-    func connection(to endpointID: String, via endpoint: Endpoint) async throws -> Connection {
+    func connection(
+        to endpointID: String,
+        via endpoint: Endpoint,
+        customRelayURL: URL?,
+        peerRelayHint: String?,
+        localSelection: IrohRelaySelection
+    ) async throws -> Connection {
         if let connection = established(endpointID) { return connection }
         if let dial = dials[endpointID] { return try await dial.value }
         let dial = Task {
             let id = try EndpointId.fromString(s: endpointID)
-            let connection = try await endpoint.connect(
-                addr: EndpointAddr(id: id, relayUrl: IrohTunnel.relayURL, addresses: []),
-                alpn: Data("neosei/tunnel/1".utf8)
+            let initialHint = IrohRelayPolicy.dialRelayHint(
+                customRelayURL: customRelayURL,
+                peerRelayHint: peerRelayHint,
+                localSelection: localSelection
             )
+            let alpn = Data("neosei/tunnel/1".utf8)
+            let connection: Connection
+            do {
+                connection = try await endpoint.connect(
+                    addr: EndpointAddr(id: id, relayUrl: initialHint, addresses: []),
+                    alpn: alpn
+                )
+            } catch {
+                guard IrohRelayPolicy.shouldFallbackToDiscovery(
+                    customRelayURL: customRelayURL,
+                    initialRelayHint: initialHint
+                ) else {
+                    throw error
+                }
+                irohLog.info("iroh dial via hint \(initialHint ?? "-", privacy: .public) failed; falling back to n0 discovery")
+                connection = try await endpoint.connect(
+                    addr: EndpointAddr(id: id, relayUrl: nil, addresses: []),
+                    alpn: alpn
+                )
+            }
             try? connection.setReceiveWindow(count: Self.receiveWindow)
             return connection
         }
@@ -379,7 +893,6 @@ private enum Splice {
                 }
             }
         }
-        close(fd)
     }
 }
 
@@ -393,7 +906,7 @@ private enum Socket {
         _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK)
     }
 
-    static func connectLoopback(port: UInt16) -> Int32? {
+    static func connectLoopback(port: UInt16) -> (fd: Int32, localEndpoint: String)? {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
         prepare(fd)
@@ -406,8 +919,23 @@ private enum Socket {
                 Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
             }
         }
-        if !ok { close(fd) }
-        return ok ? fd : nil
+        guard ok else {
+            close(fd)
+            return nil
+        }
+        var local = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let gotLocal = withUnsafeMutablePointer(to: &local) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len) == 0
+            }
+        }
+        guard gotLocal else {
+            close(fd)
+            return nil
+        }
+        let localPort = UInt16(bigEndian: local.sin_port)
+        return (fd, "127.0.0.1:\(localPort)")
     }
 
     /// Nil on error, empty at end of stream.

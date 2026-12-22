@@ -284,3 +284,76 @@ import VideoToolbox
     #expect(assembled.flags.contains(.keyframe))
     #expect(assembled.payload == payload)
 }
+
+@Test func irohMacAndLearnedEndpointBackwardCompatibility() throws {
+    // Legacy iCloud Keychain entry without `relayURL` decodes cleanly.
+    let legacyJSON = Data(#"{"hostID":"abc123","endpointID":"ep01","name":"Mac mini"}"#.utf8)
+    let legacy = try JSONDecoder().decode(DeviceIdentity.IrohMac.self, from: legacyJSON)
+    #expect(legacy == DeviceIdentity.IrohMac(hostID: "abc123", endpointID: "ep01", name: "Mac mini", relayURL: nil))
+
+    // Modern entry with `relayURL` round-trips cleanly.
+    let modern = DeviceIdentity.IrohMac(hostID: "abc123", endpointID: "ep01", name: "Mac mini", relayURL: "https://use1-1.relay.n0.iroh.link/")
+    let roundTripped = try JSONDecoder().decode(DeviceIdentity.IrohMac.self, from: JSONEncoder().encode(modern))
+    #expect(roundTripped == modern)
+
+    // LearnedIrohEndpoint preserves existing relay hint when same endpoint is reported without relay yet,
+    // updates when a new relay arrives, and clears stale relay when endpointID rotates.
+    let initial = DeviceIdentity.LearnedIrohEndpoint(endpointID: "ep01", relayURL: "https://relay-hk.neosei.app/")
+    let preserved = initial.merged(endpointID: "ep01", relayURL: nil)
+    #expect(preserved.relayURL == "https://relay-hk.neosei.app/")
+    let updated = preserved.merged(endpointID: "ep01", relayURL: "https://aps1-1.relay.n0.iroh.link/")
+    #expect(updated.relayURL == "https://aps1-1.relay.n0.iroh.link/")
+    let rotated = updated.merged(endpointID: "ep02", relayURL: nil)
+    #expect(rotated.endpointID == "ep02")
+    #expect(rotated.relayURL == nil)
+}
+
+@Test func streamBitrateControllerGatesHighBitrateOnDirect() {
+    let sec: UInt64 = 1_000_000_000
+
+    // Direct 60Hz = 12 Mbps, 120Hz = 18 Mbps; Relay = 4 Mbps regardless of refresh rate.
+    var abr60 = StreamBitrateController(refreshRate: 60, isRelayed: false)
+    #expect(abr60.maxBitrate == 12_000_000)
+    #expect(abr60.targetBitrate == 12_000_000)
+
+    var abr120Relayed = StreamBitrateController(refreshRate: 120, isRelayed: true)
+    #expect(abr120Relayed.maxBitrate == 4_000_000)
+    #expect(abr120Relayed.targetBitrate == 4_000_000)
+
+    // Hole-punch upgrade Relay -> Direct restores full 120Hz ceiling immediately when drop-free.
+    #expect(abr120Relayed.setRelayed(false, at: 2 * sec) == 18_000_000)
+    #expect(abr120Relayed.maxBitrate == 18_000_000)
+    #expect(abr120Relayed.targetBitrate == 18_000_000)
+
+    // Downgrade Direct -> Relay tightens immediately to 4 Mbps.
+    #expect(abr120Relayed.setRelayed(true, at: 3 * sec) == 4_000_000)
+    #expect(abr120Relayed.maxBitrate == 4_000_000)
+    #expect(abr120Relayed.targetBitrate == 4_000_000)
+
+    // Congestion while on Relay steps down 4 -> 3 -> 2 Mbps and never recovers above 4 Mbps.
+    #expect(abr120Relayed.noteCongestion(at: 4 * sec) == 3_000_000)
+    #expect(abr120Relayed.noteCongestion(at: 5 * sec) == nil) // cooldown (< 1.5s)
+    #expect(abr120Relayed.noteCongestion(at: 6 * sec) == 2_000_000)
+    #expect(abr120Relayed.recoverIfIdle(at: 10 * sec) == nil) // < 5s since drop
+    #expect(abr120Relayed.recoverIfIdle(at: 11 * sec) == 3_000_000)
+    #expect(abr120Relayed.recoverIfIdle(at: 16 * sec) == 4_000_000)
+    #expect(abr120Relayed.recoverIfIdle(at: 25 * sec) == nil) // capped at relay ceiling
+
+    // Recent congestion before Relay -> Direct unlocks cap without spiking immediately; idle recovery ramps up.
+    #expect(abr60.setRelayed(true, at: 1 * sec) == 4_000_000)
+    #expect(abr60.noteCongestion(at: 2 * sec) == 3_000_000)
+    #expect(abr60.setRelayed(false, at: 3 * sec) == nil) // recent drop within 1.5s
+    #expect(abr60.maxBitrate == 12_000_000)
+    #expect(abr60.targetBitrate == 3_000_000)
+    #expect(abr60.recoverIfIdle(at: 8 * sec) == 5_000_000)
+
+    // High & SharpText profiles still obey the 4 Mbps Relay cap and unlock full 45/50 Mbps on Direct.
+    let sharp120 = StreamEncodingProfile.resolve(quality: .sharpText, refreshRate: 120)
+    var abrSharp = StreamBitrateController(profile: sharp120, isRelayed: true)
+    #expect(abrSharp.maxBitrate == 4_000_000)
+    #expect(abrSharp.targetBitrate == 4_000_000)
+    #expect(abrSharp.setRelayed(false, at: 2 * sec) == 50_000_000)
+    #expect(abrSharp.noteCongestion(at: 4 * sec) == 28_000_000)
+    #expect(abrSharp.recoverIfIdle(at: 10 * sec) == 32_000_000)
+    #expect(abrSharp.setRelayed(true, at: 12 * sec) == 4_000_000)
+}

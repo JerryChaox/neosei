@@ -78,11 +78,7 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var chromaFallbackTriggered = false
 
     // ABR state, confined to `captureQueue` (the same queue that submits frames to the encoder).
-    private let maxBitrate: Int
-    private var targetBitrate: Int
-    private var lastDropAt: UInt64 = 0
-    private var lastStepDownAt: UInt64 = 0
-    private var lastBitrateChangeAt: UInt64 = 0
+    private var abr: StreamBitrateController
     private var lastRecoveryKeyframeAt: UInt64 = 0
     private var recoveryPending = false
 
@@ -98,27 +94,32 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     init(displayID: CGDirectDisplayID, width: Int, height: Int, refreshRate: Int,
          quality: StreamQuality = .standard, showsCursor: Bool = true,
-         excludedWindowIDs: Set<CGWindowID> = [], sender: any MediaFrameSink) throws {
+         isRelayed: Bool = false, excludedWindowIDs: Set<CGWindowID> = [],
+         sender: any MediaFrameSink) throws {
         self.displayID = displayID
         self.width = width
         self.height = height
         self.refreshRate = refreshRate
-        self.encodingProfile = StreamEncodingProfile.resolve(quality: quality, refreshRate: refreshRate)
+        let profile = StreamEncodingProfile.resolve(quality: quality, refreshRate: refreshRate)
+        self.encodingProfile = profile
         self.showsCursor = showsCursor
         self.excludedWindowIDs = excludedWindowIDs
         self.sender = sender
-        self.maxBitrate = encodingProfile.maxBitrate
-        self.targetBitrate = maxBitrate
+        let abr = StreamBitrateController(profile: profile, isRelayed: isRelayed)
+        self.abr = abr
         let (session, mode) = try Self.makeBestEncoder(
             width: width,
             height: height,
             refreshRate: refreshRate,
-            bitrate: maxBitrate,
-            prefersChroma444: encodingProfile.prefersChroma444
+            bitrate: abr.targetBitrate,
+            prefersChroma444: profile.prefersChroma444
         )
         self.encoder = session
         self.encoderMode = mode
         super.init()
+        if isRelayed {
+            hostLog.info("ABR starting at \(abr.targetBitrate / 1_000_000, privacy: .public) Mbps (relay cap)")
+        }
     }
 
     deinit {
@@ -146,11 +147,12 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 hostLog.warning("SCStream 4:4:4 capture failed (\(error.localizedDescription, privacy: .public)); falling back to 4:2:0")
             }
             if !started {
+                let fallbackBitrate = captureQueue.sync { abr.targetBitrate }
                 let fallback = try Self.makeEncoder(
                     width: width,
                     height: height,
                     refreshRate: refreshRate,
-                    bitrate: maxBitrate,
+                    bitrate: fallbackBitrate,
                     mode: .hevc420_8bit
                 )
                 let oldEncoder = lock.withLock { () -> VTCompressionSession in
@@ -313,33 +315,39 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
     }
 
+    /// Tightens the bitrate ceiling on iroh Relay paths and restores the full ceiling on Direct paths.
+    func setRelayed(_ relayed: Bool) {
+        captureQueue.async { [weak self] in
+            guard let self else { return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            if let next = self.abr.setRelayed(relayed, at: now) {
+                self.applyBitrate(next, reason: relayed ? "relay cap" : "direct")
+            }
+        }
+    }
+
     /// The transport dropped a stale frame: step the bitrate down the ladder, at most once per 1.5s.
     func notifyCongestion() {
         captureQueue.async { [weak self] in
             guard let self else { return }
             let now = DispatchTime.now().uptimeNanoseconds
-            self.lastDropAt = now
-            guard now - self.lastStepDownAt >= 1_500_000_000,
-                  let lower = self.encodingProfile.nextLowerBitrate(from: self.targetBitrate)
-            else { return }
-            self.lastStepDownAt = now
-            self.applyBitrate(lower, at: now)
+            if let lower = self.abr.noteCongestion(at: now) {
+                self.applyBitrate(lower, reason: "congestion")
+            }
         }
     }
 
-    /// Called per encoded frame on `captureQueue`: step back up after every 5s without drops, up to `maxBitrate`.
+    /// Called per encoded frame on `captureQueue`: recovers after 5s without drops, up to the active path ceiling.
     private func recoverBitrateIfIdle() {
-        guard targetBitrate < maxBitrate else { return }
         let now = DispatchTime.now().uptimeNanoseconds
-        guard now - lastDropAt >= 5_000_000_000, now - lastBitrateChangeAt >= 5_000_000_000 else { return }
-        applyBitrate(encodingProfile.nextRecoveredBitrate(from: targetBitrate), at: now)
+        if let next = abr.recoverIfIdle(at: now) {
+            applyBitrate(next, reason: "recovery")
+        }
     }
 
-    private func applyBitrate(_ bitrate: Int, at now: UInt64) {
-        targetBitrate = bitrate
-        lastBitrateChangeAt = now
+    private func applyBitrate(_ bitrate: Int, reason: String) {
         VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
-        hostLog.info("ABR target \(bitrate / 1_000_000, privacy: .public) Mbps")
+        hostLog.info("ABR target \(Double(bitrate) / 1_000_000, format: .fixed(precision: 1), privacy: .public) Mbps (\(reason, privacy: .public))")
     }
 
     var latestPixelBuffer: CVPixelBuffer? {

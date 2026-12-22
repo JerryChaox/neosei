@@ -65,6 +65,9 @@ struct StreamView: View {
             onUpdatedTailscaleHosts: { hostID, hostName, hosts in
                 directory.recordTailscaleHosts(hosts, forHostID: hostID, hostName: hostName)
             },
+            onUpdatedIroh: { hostID, hostName, endpointID, relayURL in
+                directory.recordIroh(endpointID: endpointID, relayURL: relayURL, forHostID: hostID, hostName: hostName)
+            },
             onLearnedMacAddress: learnedMacAddress,
             pairingCode: pairingCode
         ))

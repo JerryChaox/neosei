@@ -117,6 +117,7 @@ final class ClientSession {
     @ObservationIgnored private let candidatesProvider: @MainActor () -> [MacRouteCandidate]
     @ObservationIgnored private let onResolvedIdentity: (@MainActor (String, String, MacTarget) -> Void)?
     @ObservationIgnored private let onUpdatedTailscaleHosts: (@MainActor (String, String, [String]) -> Void)?
+    @ObservationIgnored private let onUpdatedIroh: (@MainActor (String, String, String, String?) -> Void)?
     @ObservationIgnored private var mediaClient: MediaStreamClient?
     @ObservationIgnored private let proxies = TailnetProxies()
     @ObservationIgnored private var control: ControlSession?
@@ -147,6 +148,7 @@ final class ClientSession {
         candidatesProvider: (@MainActor () -> [MacRouteCandidate])? = nil,
         onResolvedIdentity: (@MainActor (String, String, MacTarget) -> Void)? = nil,
         onUpdatedTailscaleHosts: (@MainActor (String, String, [String]) -> Void)? = nil,
+        onUpdatedIroh: (@MainActor (String, String, String, String?) -> Void)? = nil,
         onLearnedMacAddress: (@MainActor (String, String) -> Void)? = nil,
         pairingCode: String? = nil
     ) {
@@ -157,6 +159,7 @@ final class ClientSession {
         self.candidatesProvider = candidatesProvider ?? { [MacRouteCandidate(route: initialRoute, target: target)] }
         self.onResolvedIdentity = onResolvedIdentity
         self.onUpdatedTailscaleHosts = onUpdatedTailscaleHosts
+        self.onUpdatedIroh = onUpdatedIroh
         self.onLearnedMacAddress = onLearnedMacAddress
         decoder.onRequestIDR = { [weak self] in
             Task { @MainActor in self?.requestIDR() }
@@ -700,13 +703,16 @@ final class ClientSession {
 
     private func handle(_ message: ControlMessage) {
         switch message {
-        case let .welcome(version, hostName, display, hostMediaPort, tailscaleHosts, macAddress):
+        case let .welcome(version, hostName, display, hostMediaPort, tailscaleHosts, macAddress, irohEndpointID, irohRelayURL):
             guard version == NeoseiProtocol.version else {
                 fail("Protocol v\(version)")
                 return
             }
             if let hostID = resolvedHostID, let tailscaleHosts, !tailscaleHosts.isEmpty {
                 onUpdatedTailscaleHosts?(hostID, hostName, tailscaleHosts)
+            }
+            if let hostID = resolvedHostID, let irohEndpointID, !irohEndpointID.isEmpty {
+                onUpdatedIroh?(hostID, hostName, irohEndpointID, irohRelayURL)
             }
             activeDisplay = display
             if display.quality == .high, effectiveStreamQuality == .sharpText {

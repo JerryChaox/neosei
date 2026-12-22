@@ -26,6 +26,8 @@ private struct BonjourMac: Hashable {
     let lanIPv4: String?
     let tailscaleHosts: [String]
     let macAddress: String?
+    let irohEndpointID: String?
+    let irohRelayURL: String?
     let endpoint: NWEndpoint
 }
 
@@ -56,6 +58,8 @@ final class MacDirectory {
     private var lanHostByHostID: [String: String]
     /// Macs on this Apple ID, from iCloud Keychain: reachable over iroh from any network.
     private var irohMacs: [DeviceIdentity.IrohMac] = []
+    /// iroh endpoint ID + home relay hint learned from `.welcome` or trusted LAN sessions (enables cross-Apple-ID roaming).
+    private var learnedIrohByHostID: [String: DeviceIdentity.LearnedIrohEndpoint]
 
     @ObservationIgnored private let browser = BonjourHostBrowser()
     @ObservationIgnored private let pathWatcher = NetworkPathWatcher()
@@ -65,6 +69,7 @@ final class MacDirectory {
     @ObservationIgnored private static let hostIDMapKey = "neosei.hostIDByAddress"
     @ObservationIgnored private static let hostNameMapKey = "neosei.hostNameByID"
     @ObservationIgnored private static let learnedTSMapKey = "neosei.tailscaleByHostID"
+    @ObservationIgnored private static let learnedIrohMapKey = "neosei.irohByHostID"
     @ObservationIgnored private static let macAddressMapKey = "neosei.macAddressByHostID"
     @ObservationIgnored private static let lanHostMapKey = "neosei.lanHostByHostID"
 
@@ -72,10 +77,15 @@ final class MacDirectory {
         hostIDByAddress = (UserDefaults.standard.dictionary(forKey: Self.hostIDMapKey) as? [String: String]) ?? [:]
         hostNameByID = (UserDefaults.standard.dictionary(forKey: Self.hostNameMapKey) as? [String: String]) ?? [:]
         learnedTailscaleByHostID = (UserDefaults.standard.dictionary(forKey: Self.learnedTSMapKey) as? [String: [String]]) ?? [:]
+        learnedIrohByHostID = UserDefaults.standard.data(forKey: Self.learnedIrohMapKey)
+            .flatMap { try? JSONDecoder().decode([String: DeviceIdentity.LearnedIrohEndpoint].self, from: $0) } ?? [:]
         macAddressByHostID = (UserDefaults.standard.dictionary(forKey: Self.macAddressMapKey) as? [String: String]) ?? [:]
         lanHostByHostID = (UserDefaults.standard.dictionary(forKey: Self.lanHostMapKey) as? [String: String]) ?? [:]
         saved = UserDefaults.standard.data(forKey: Self.defaultsKey)
             .flatMap { try? JSONDecoder().decode([SavedMac].self, from: $0) } ?? []
+        for entry in learnedIrohByHostID.values {
+            IrohTunnel.shared.rememberRelayHint(entry.relayURL, for: entry.endpointID)
+        }
     }
 
     /// Idempotent: `BonjourHostBrowser.start` doesn't cancel a browser that is already running, so a second
@@ -112,6 +122,8 @@ final class MacDirectory {
                 var lanIPv4: String?
                 var tailscaleHosts: [String] = []
                 var macAddress: String?
+                var irohEndpointID: String?
+                var irohRelayURL: String?
                 if case let .bonjour(txt) = result.metadata {
                     if let id = txt["id"], !id.isEmpty { hostID = id }
                     if let ip4 = txt["ip4"], !ip4.isEmpty { lanIPv4 = ip4 }
@@ -119,8 +131,19 @@ final class MacDirectory {
                         tailscaleHosts = ts.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
                     }
                     macAddress = txt["mac"].flatMap(MacPowerController.normalizedMACAddress)
+                    if let iroh = txt["iroh"], !iroh.isEmpty { irohEndpointID = iroh }
+                    if let relay = txt["irohRelay"], !relay.isEmpty { irohRelayURL = relay }
                 }
-                return BonjourMac(name: name, hostID: hostID, lanIPv4: lanIPv4, tailscaleHosts: tailscaleHosts, macAddress: macAddress, endpoint: result.endpoint)
+                return BonjourMac(
+                    name: name,
+                    hostID: hostID,
+                    lanIPv4: lanIPv4,
+                    tailscaleHosts: tailscaleHosts,
+                    macAddress: macAddress,
+                    irohEndpointID: irohEndpointID,
+                    irohRelayURL: irohRelayURL,
+                    endpoint: result.endpoint
+                )
             }
             Task { @MainActor in self?.updateDiscovered(parsed) }
         }
@@ -141,6 +164,9 @@ final class MacDirectory {
     private func refreshIrohMacs() {
         Task.detached {
             let macs = DeviceIdentity.irohMacs()
+            for mac in macs {
+                IrohTunnel.shared.rememberRelayHint(mac.relayURL, for: mac.endpointID)
+            }
             await MainActor.run { if self.irohMacs != macs { self.irohMacs = macs } }
         }
         Task { try? await IrohTunnel.shared.start() }
@@ -216,6 +242,45 @@ final class MacDirectory {
         }
     }
 
+    /// Persists a Mac's iroh endpoint ID (and home relay hint) learned from `.welcome` or a trusted LAN session,
+    /// so cross-Apple-ID paired devices roam seamlessly onto iroh once they leave the LAN.
+    func recordIroh(endpointID: String, relayURL: String?, forHostID hostID: String, hostName: String? = nil) {
+        guard !hostID.isEmpty else { return }
+        if let local = ClientAuth.localHostID, hostID == local { return }
+        let cleanEndpointID = endpointID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanEndpointID.isEmpty else { return }
+
+        if let hostName, !hostName.isEmpty, hostNameByID[hostID] != hostName {
+            hostNameByID[hostID] = hostName
+            UserDefaults.standard.set(hostNameByID, forKey: Self.hostNameMapKey)
+        }
+        let previous = learnedIrohByHostID[hostID]
+        let updated = previous?.merged(endpointID: cleanEndpointID, relayURL: relayURL)
+            ?? DeviceIdentity.LearnedIrohEndpoint(endpointID: cleanEndpointID, relayURL: relayURL)
+        IrohTunnel.shared.rememberRelayHint(updated.relayURL, for: updated.endpointID)
+
+        guard previous != updated else { return }
+        learnedIrohByHostID[hostID] = updated
+        persistLearnedIroh()
+
+        var mapChanged = false
+        if let old = previous, old.endpointID != updated.endpointID {
+            let oldKey = IrohTunnel.host(for: old.endpointID).lowercased()
+            if hostIDByAddress[oldKey] == hostID {
+                hostIDByAddress.removeValue(forKey: oldKey)
+                mapChanged = true
+            }
+        }
+        let freshKey = IrohTunnel.host(for: updated.endpointID).lowercased()
+        if hostIDByAddress[freshKey] != hostID {
+            hostIDByAddress[freshKey] = hostID
+            mapChanged = true
+        }
+        if mapChanged {
+            UserDefaults.standard.set(hostIDByAddress, forKey: Self.hostIDMapKey)
+        }
+    }
+
     func recordMacAddress(_ macAddress: String, for hostID: String) {
         guard !hostID.isEmpty, let normalized = MacPowerController.normalizedMACAddress(macAddress),
               macAddressByHostID[hostID] != normalized else { return }
@@ -226,11 +291,16 @@ final class MacDirectory {
     /// Remembers where a Mac that trusts this device lives on the LAN.
     func recordTrustedLANHost(_ host: String, for hostID: String) {
         if let local = ClientAuth.localHostID, hostID == local { return }
-        guard lanHostByHostID[hostID] != host else { return }
-        // A reassigned IP belongs to whichever Mac answers from it now.
-        lanHostByHostID = lanHostByHostID.filter { $0.value != host }
-        lanHostByHostID[hostID] = host
-        UserDefaults.standard.set(lanHostByHostID, forKey: Self.lanHostMapKey)
+        if lanHostByHostID[hostID] != host {
+            // A reassigned IP belongs to whichever Mac answers from it now.
+            lanHostByHostID = lanHostByHostID.filter { $0.value != host }
+            lanHostByHostID[hostID] = host
+            UserDefaults.standard.set(lanHostByHostID, forKey: Self.lanHostMapKey)
+        }
+        if let live = bonjourMacs.first(where: { $0.hostID == hostID }),
+           let endpointID = live.irohEndpointID {
+            recordIroh(endpointID: endpointID, relayURL: live.irohRelayURL, forHostID: hostID, hostName: live.name)
+        }
     }
 
     /// Learned MAC for `mac`, or the one a matching live Bonjour advert carries while its `hostID` is still unknown.
@@ -353,7 +423,8 @@ final class MacDirectory {
             )
         }
 
-        // 1c. Macs on this Apple ID, dialled by key over iroh from wherever either side is.
+        // 1c. Macs reachable over iroh from any network: same Apple ID (iCloud Keychain) plus
+        // cross-Apple-ID Macs whose endpoint ID was learned after pairing on LAN.
         for mac in irohMacs {
             merge(
                 hostID: mac.hostID,
@@ -361,6 +432,16 @@ final class MacDirectory {
                 candidate: MacRouteCandidate(
                     route: .iroh,
                     target: .address(host: IrohTunnel.host(for: mac.endpointID), port: NeoseiProtocol.defaultControlPort)
+                )
+            )
+        }
+        for (hostID, learned) in learnedIrohByHostID {
+            merge(
+                hostID: hostID,
+                name: hostNameByID[hostID] ?? IrohTunnel.host(for: learned.endpointID),
+                candidate: MacRouteCandidate(
+                    route: .iroh,
+                    target: .address(host: IrohTunnel.host(for: learned.endpointID), port: NeoseiProtocol.defaultControlPort)
                 )
             )
         }
@@ -468,7 +549,8 @@ final class MacDirectory {
     }
 
     func isSaved(_ mac: MacEntry) -> Bool {
-        if let hostID = mac.hostID, learnedTailscaleByHostID[hostID] != nil || lanHostByHostID[hostID] != nil {
+        if let hostID = mac.hostID,
+           learnedTailscaleByHostID[hostID] != nil || learnedIrohByHostID[hostID] != nil || lanHostByHostID[hostID] != nil {
             return true
         }
         return saved.contains { item in
@@ -484,6 +566,9 @@ final class MacDirectory {
     func remove(_ mac: MacEntry) {
         if let hostID = mac.hostID, learnedTailscaleByHostID.removeValue(forKey: hostID) != nil {
             UserDefaults.standard.set(learnedTailscaleByHostID, forKey: Self.learnedTSMapKey)
+        }
+        if let hostID = mac.hostID, learnedIrohByHostID.removeValue(forKey: hostID) != nil {
+            persistLearnedIroh()
         }
         if let hostID = mac.hostID, macAddressByHostID.removeValue(forKey: hostID) != nil {
             UserDefaults.standard.set(macAddressByHostID, forKey: Self.macAddressMapKey)
@@ -519,6 +604,16 @@ final class MacDirectory {
             }
             if let hostID = mac.hostID, let macAddress = mac.macAddress {
                 recordMacAddress(macAddress, for: hostID)
+            }
+            if let hostID = mac.hostID, let endpointID = mac.irohEndpointID {
+                if irohMacs.contains(where: { $0.hostID == hostID }) {
+                    IrohTunnel.shared.rememberRelayHint(mac.irohRelayURL, for: endpointID)
+                }
+                // Refresh iroh endpoint / relay hint only for Macs already trusted by this device, so transient
+                // strangers seen on public Wi-Fi are never persisted into the home stage.
+                if learnedIrohByHostID[hostID] != nil || lanHostByHostID[hostID] != nil {
+                    recordIroh(endpointID: endpointID, relayURL: mac.irohRelayURL, forHostID: hostID, hostName: mac.name)
+                }
             }
         }
         refreshDiscoveredProjection()
@@ -567,6 +662,12 @@ final class MacDirectory {
     private func persist() {
         if let data = try? JSONEncoder().encode(saved) {
             UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+        }
+    }
+
+    private func persistLearnedIroh() {
+        if let data = try? JSONEncoder().encode(learnedIrohByHostID) {
+            UserDefaults.standard.set(data, forKey: Self.learnedIrohMapKey)
         }
     }
 }
@@ -1687,7 +1788,7 @@ private struct NetworkSheet: View {
                         }
                     } label: {
                         LabeledContent {
-                            Text(relayURL?.host() ?? "Neosei")
+                            Text(relayURL?.host() ?? "Automatic")
                         } label: {
                             HStack(spacing: 6) {
                                 Text("Relay")

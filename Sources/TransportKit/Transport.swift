@@ -178,8 +178,12 @@ public final class ControlSession: @unchecked Sendable {
         return nil
     }
 
-    /// Exact "ip:port" of the peer (used to match embedded tsnet WhoIs verified local proxy connections).
+    /// Exact "ip:port" of the peer (used to match embedded tsnet WhoIs and iroh loopback proxy connections).
     public var remoteEndpointString: String? {
+        Self.remoteEndpointString(of: connection)
+    }
+
+    static func remoteEndpointString(of connection: NWConnection) -> String? {
         if case let .hostPort(host, port) = connection.currentPath?.remoteEndpoint ?? connection.endpoint {
             let ip: String? = switch host {
             case .ipv4(let addr): "\(addr)"
@@ -341,11 +345,21 @@ public final class ControlServer: @unchecked Sendable {
         lanIPv4: String? = nil,
         tailscaleHosts: [String] = [],
         macAddress: String? = nil,
+        irohEndpointID: String? = nil,
+        irohRelayURL: String? = nil,
         onReady: (@Sendable (UInt16) -> Void)? = nil,
         onAccept: @escaping @Sendable (ControlSession) -> Void
     ) throws {
         let service = serviceName.map {
-            Self.makeService(serviceName: $0, hostID: hostID, lanIPv4: lanIPv4, tailscaleHosts: tailscaleHosts, macAddress: macAddress)
+            Self.makeService(
+                serviceName: $0,
+                hostID: hostID,
+                lanIPv4: lanIPv4,
+                tailscaleHosts: tailscaleHosts,
+                macAddress: macAddress,
+                irohEndpointID: irohEndpointID,
+                irohRelayURL: irohRelayURL
+            )
         }
         lock.withLock {
             self.service = service
@@ -408,14 +422,18 @@ public final class ControlServer: @unchecked Sendable {
         hostID: String?,
         lanIPv4: String?,
         tailscaleHosts: [String],
-        macAddress: String? = nil
+        macAddress: String? = nil,
+        irohEndpointID: String? = nil,
+        irohRelayURL: String? = nil
     ) {
         let service = Self.makeService(
             serviceName: serviceName,
             hostID: hostID,
             lanIPv4: lanIPv4,
             tailscaleHosts: tailscaleHosts,
-            macAddress: macAddress
+            macAddress: macAddress,
+            irohEndpointID: irohEndpointID,
+            irohRelayURL: irohRelayURL
         )
         let listener = lock.withLock {
             self.service = service
@@ -431,7 +449,9 @@ public final class ControlServer: @unchecked Sendable {
         hostID: String?,
         lanIPv4: String?,
         tailscaleHosts: [String],
-        macAddress: String? = nil
+        macAddress: String? = nil,
+        irohEndpointID: String? = nil,
+        irohRelayURL: String? = nil
     ) -> NWListener.Service {
         var txt = NWTXTRecord()
         if let hostID, !hostID.isEmpty {
@@ -446,6 +466,12 @@ public final class ControlServer: @unchecked Sendable {
         }
         if let macAddress, !macAddress.isEmpty {
             txt["mac"] = macAddress
+        }
+        if let irohEndpointID, !irohEndpointID.isEmpty {
+            txt["iroh"] = irohEndpointID
+        }
+        if let irohRelayURL, !irohRelayURL.isEmpty {
+            txt["irohRelay"] = irohRelayURL
         }
         return NWListener.Service(name: serviceName, type: NeoseiProtocol.bonjourServiceType, txtRecord: txt)
     }
@@ -563,6 +589,11 @@ public final class MediaStreamServer: MediaFrameSink, @unchecked Sendable {
     /// Nil until the listener is ready.
     var boundPort: UInt16? {
         queue.sync { listener?.port?.rawValue }.flatMap { $0 == 0 ? nil : $0 }
+    }
+
+    /// Exact "ip:port" of the currently connected media client, if any.
+    public var activeRemoteEndpointString: String? {
+        queue.sync { activeConnection.flatMap(ControlSession.remoteEndpointString(of:)) }
     }
 
     public func setCipher(_ cipher: SessionCipher?) {

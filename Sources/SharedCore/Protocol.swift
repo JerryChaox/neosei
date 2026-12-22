@@ -277,7 +277,7 @@ public enum ControlMessage: Codable, Sendable, Equatable {
     case authResponse(clientID: String, clientName: String, publicKey: Data, ephemeralPublicKey: Data, signature: Data, autoTrustProof: Data?, pairingCode: String?, requestApproval: Bool? = nil, platform: String? = nil)
     case authResult(accepted: Bool, reason: String?)
     case hello(protocolVersion: UInt16, clientName: String, display: DisplaySpec, mediaUDPPort: UInt16, forceTakeOver: Bool? = nil)
-    case welcome(protocolVersion: UInt16, hostName: String, activeDisplay: DisplaySpec, mediaUDPPort: UInt16, tailscaleHosts: [String]? = nil, macAddress: String? = nil)
+    case welcome(protocolVersion: UInt16, hostName: String, activeDisplay: DisplaySpec, mediaUDPPort: UInt16, tailscaleHosts: [String]? = nil, macAddress: String? = nil, irohEndpointID: String? = nil, irohRelayURL: String? = nil)
     case sessionBusy(hostName: String, activeClientName: String)
     case requestPreview(maxWidth: Int)
     case previewFrame(hostName: String, width: Int, height: Int, jpegData: Data, activeClientName: String? = nil)
@@ -565,6 +565,103 @@ public enum HEVCParameterSetCodec {
             offset += len
         }
         return sets
+    }
+}
+
+/// Adaptive bitrate controller that gates high bitrates behind direct paths (LAN, USB, Tailscale Direct,
+/// iroh Direct P2P) and caps relayed iroh paths to a conservative relay-friendly ceiling.
+public struct StreamBitrateController: Sendable, Equatable {
+    public static let defaultRelayMaxBitrate = 4_000_000
+    public static let bitrateLadder = [8_000_000, 5_000_000, 4_000_000, 3_000_000, 2_000_000, 1_500_000]
+    public static let relayBitrateFloorLadder = [4_000_000, 3_000_000, 2_000_000, 1_500_000]
+    public static let stepDownCooldownNs: UInt64 = 1_500_000_000
+    public static let recoveryIdleNs: UInt64 = 5_000_000_000
+
+    public static func directMaxBitrate(forRefreshRate refreshRate: Int) -> Int {
+        refreshRate >= 120 ? 18_000_000 : 12_000_000
+    }
+
+    public let profile: StreamEncodingProfile
+    public let directMaxBitrate: Int
+    public let relayMaxBitrate: Int
+    public private(set) var isRelayed: Bool
+    public private(set) var targetBitrate: Int
+    private var lastDropAt: UInt64 = 0
+    private var lastStepDownAt: UInt64 = 0
+    private var lastBitrateChangeAt: UInt64 = 0
+
+    /// Active bitrate ceiling for the current transport path.
+    public var maxBitrate: Int {
+        isRelayed ? min(directMaxBitrate, relayMaxBitrate) : directMaxBitrate
+    }
+
+    public init(refreshRate: Int, isRelayed: Bool = false, relayMaxBitrate: Int = defaultRelayMaxBitrate) {
+        self.init(
+            profile: StreamEncodingProfile.resolve(quality: .standard, refreshRate: refreshRate),
+            isRelayed: isRelayed,
+            relayMaxBitrate: relayMaxBitrate
+        )
+    }
+
+    public init(profile: StreamEncodingProfile, isRelayed: Bool = false, relayMaxBitrate: Int = defaultRelayMaxBitrate) {
+        self.profile = profile
+        self.directMaxBitrate = profile.maxBitrate
+        self.relayMaxBitrate = relayMaxBitrate
+        self.isRelayed = isRelayed
+        self.targetBitrate = isRelayed ? min(profile.maxBitrate, relayMaxBitrate) : profile.maxBitrate
+    }
+
+    /// Switches between Direct and Relay ceilings. Returns the new target bitrate if the encoder should be updated.
+    @discardableResult
+    public mutating func setRelayed(_ relayed: Bool, at nowNs: UInt64) -> Int? {
+        guard relayed != isRelayed else { return nil }
+        isRelayed = relayed
+        let cap = maxBitrate
+        if relayed {
+            guard targetBitrate > cap else { return nil }
+            targetBitrate = cap
+            lastBitrateChangeAt = nowNs
+            return targetBitrate
+        }
+        // Upgrading Relay -> Direct: snap back immediately unless congestion just occurred.
+        let recentDrop = lastDropAt != 0 && nowNs >= lastDropAt && nowNs - lastDropAt < Self.stepDownCooldownNs
+        guard !recentDrop, targetBitrate < cap else { return nil }
+        targetBitrate = cap
+        lastBitrateChangeAt = nowNs
+        return targetBitrate
+    }
+
+    /// Steps down the ladder after a transport congestion drop, at most once per cooldown interval.
+    @discardableResult
+    public mutating func noteCongestion(at nowNs: UInt64) -> Int? {
+        lastDropAt = nowNs
+        let cooledDown = lastStepDownAt == 0 || (nowNs >= lastStepDownAt && nowNs - lastStepDownAt >= Self.stepDownCooldownNs)
+        let ladder = isRelayed
+            ? Self.relayBitrateFloorLadder
+            : (profile.bitrateLadder + Self.relayBitrateFloorLadder)
+        guard cooledDown,
+              let lower = ladder.first(where: { $0 < targetBitrate })
+        else { return nil }
+        lastStepDownAt = nowNs
+        lastBitrateChangeAt = nowNs
+        targetBitrate = lower
+        return targetBitrate
+    }
+
+    /// Gently recovers bitrate after sustained drop-free operation, never exceeding the active path's `maxBitrate`.
+    @discardableResult
+    public mutating func recoverIfIdle(at nowNs: UInt64) -> Int? {
+        let cap = maxBitrate
+        guard targetBitrate < cap else { return nil }
+        let dropIdle = lastDropAt == 0 || (nowNs >= lastDropAt && nowNs - lastDropAt >= Self.recoveryIdleNs)
+        let changeIdle = lastBitrateChangeAt == 0 || (nowNs >= lastBitrateChangeAt && nowNs - lastBitrateChangeAt >= Self.recoveryIdleNs)
+        guard dropIdle, changeIdle else { return nil }
+        let step = isRelayed ? 1_000_000 : profile.recoveryStepBitrate
+        let next = min(cap, targetBitrate + step)
+        guard next != targetBitrate else { return nil }
+        targetBitrate = next
+        lastBitrateChangeAt = nowNs
+        return targetBitrate
     }
 }
 

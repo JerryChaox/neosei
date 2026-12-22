@@ -38,7 +38,7 @@ import SharedCore
         }, onClose: { _ in })
     }
 
-    if case let .welcome(ver, hostName, activeDisplay, _, tsHosts, _) = welcome {
+    if case let .welcome(ver, hostName, activeDisplay, _, tsHosts, _, _, _) = welcome {
         #expect(ver == 1)
         #expect(hostName == "Echo-iPhone")
         #expect(activeDisplay == spec)
@@ -103,12 +103,26 @@ import SharedCore
     }
 }
 
-/// A v1.0 host's `.welcome` has no `macAddress` key; a v1.1 client must still decode it.
+/// A v1.0 host's `.welcome` has no `macAddress` or iroh keys; a newer client must still decode it.
 @Test func welcomeFromV10HostDecodesWithoutMacAddress() throws {
     let spec = DisplaySpec(pixelWidth: 1180, pixelHeight: 2556, scale: 3.0, refreshRate: 60)
-    let v11 = ControlMessage.welcome(protocolVersion: 1, hostName: "Mac mini", activeDisplay: spec, mediaUDPPort: 47911, tailscaleHosts: ["100.64.0.1"], macAddress: "aa:bb:cc:dd:ee:ff")
-    var json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(v11)) as? [String: [String: Any]])
+    let v16 = ControlMessage.welcome(
+        protocolVersion: 1,
+        hostName: "Mac mini",
+        activeDisplay: spec,
+        mediaUDPPort: 47911,
+        tailscaleHosts: ["100.64.0.1"],
+        macAddress: "aa:bb:cc:dd:ee:ff",
+        irohEndpointID: "endpoint123",
+        irohRelayURL: "https://relay-hk.neosei.app/"
+    )
+    let roundTrip = try ControlFraming.decodePayload(try JSONEncoder().encode(v16))
+    #expect(roundTrip == v16)
+
+    var json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(v16)) as? [String: [String: Any]])
     #expect(json["welcome"]?.removeValue(forKey: "macAddress") != nil)
+    #expect(json["welcome"]?.removeValue(forKey: "irohEndpointID") != nil)
+    #expect(json["welcome"]?.removeValue(forKey: "irohRelayURL") != nil)
 
     let decoded = try ControlFraming.decodePayload(JSONSerialization.data(withJSONObject: json))
     #expect(decoded == .welcome(protocolVersion: 1, hostName: "Mac mini", activeDisplay: spec, mediaUDPPort: 47911, tailscaleHosts: ["100.64.0.1"]))
@@ -151,16 +165,26 @@ import SharedCore
     #expect(try #require(reassembler.ingest(packets[1])).payload == payload)
 }
 
-@Test func bonjourTXTCarriesMacAddress() {
+@Test func bonjourTXTCarriesMacAddressAndIrohHints() {
     let service = ControlServer.makeService(
-        serviceName: "Mac mini", hostID: "abcd", lanIPv4: "192.168.1.9", tailscaleHosts: ["100.64.0.1", ""], macAddress: "aa:bb:cc:dd:ee:ff"
+        serviceName: "Mac mini",
+        hostID: "abcd",
+        lanIPv4: "192.168.1.9",
+        tailscaleHosts: ["100.64.0.1", ""],
+        macAddress: "aa:bb:cc:dd:ee:ff",
+        irohEndpointID: "ep999",
+        irohRelayURL: "https://aps1-1.relay.n0.iroh.link/"
     )
     #expect(service.txtRecordObject?["mac"] == "aa:bb:cc:dd:ee:ff")
     #expect(service.txtRecordObject?["ip4"] == "192.168.1.9")
     #expect(service.txtRecordObject?["ts"] == "100.64.0.1")
+    #expect(service.txtRecordObject?["iroh"] == "ep999")
+    #expect(service.txtRecordObject?["irohRelay"] == "https://aps1-1.relay.n0.iroh.link/")
 
-    let withoutMac = ControlServer.makeService(serviceName: "Mac mini", hostID: "abcd", lanIPv4: nil, tailscaleHosts: [], macAddress: nil)
-    #expect(withoutMac.txtRecordObject?["mac"] == nil)
+    let withoutOptional = ControlServer.makeService(serviceName: "Mac mini", hostID: "abcd", lanIPv4: nil, tailscaleHosts: [], macAddress: nil)
+    #expect(withoutOptional.txtRecordObject?["mac"] == nil)
+    #expect(withoutOptional.txtRecordObject?["iroh"] == nil)
+    #expect(withoutOptional.txtRecordObject?["irohRelay"] == nil)
 }
 
 // MARK: - Backpressure
@@ -419,4 +443,91 @@ private final class LockedBox<T: Sendable>: @unchecked Sendable {
     now -= 0.12 // steady again; the late one ages out of the window
     for i in 51..<1000 { jitter.record(timestamp: Double(i) * packet, arrival: now + Double(i) * packet) }
     #expect(jitter.target == AudioJitterEstimator.floor)
+}
+
+// MARK: - iroh Multi-Relay Routing & Hints
+
+@Test func irohRuntimeProvidesLiveN0ProductionRelays() {
+    let configs = IrohRelayPolicy.n0ProductionRelayConfigs()
+    #expect(!configs.isEmpty)
+    for config in configs {
+        let probe = IrohRelayPolicy.probeURL(for: config.url)
+        #expect(probe != nil)
+        #expect(probe?.path == "/ping")
+        #expect(probe?.host()?.hasSuffix(".") == false)
+    }
+}
+
+@Test func irohRelayPolicySelectsOptimalRelaysWithoutLeakingGlobalTrafficToHK() {
+    let hk = IrohRelayPolicy.hkRelayURL
+    let custom = URL(string: "https://relay.selfhosted.example")!
+
+    // Custom relay overrides everything.
+    #expect(IrohRelayPolicy.select(customRelayURL: custom, n0RTTsMs: [15], hkRTTMs: 10) == .customOnly(custom))
+    #expect(IrohRelayPolicy.select(customRelayURL: custom, n0RTTsMs: [], hkRTTMs: nil) == .customOnly(custom))
+
+    // US / EU / Singapore users stay purely on n0.
+    #expect(IrohRelayPolicy.select(customRelayURL: nil, n0RTTsMs: [22, 95, 160], hkRTTMs: 210) == .n0Only)
+    #expect(IrohRelayPolicy.select(customRelayURL: nil, n0RTTsMs: [12, 170, 220], hkRTTMs: 40) == .n0Only)
+
+    // Fast APAC (e.g. Tokyo / Seoul) stays on n0 when best n0 <= 90ms, protecting HK capacity.
+    #expect(IrohRelayPolicy.select(customRelayURL: nil, n0RTTsMs: [68, 130], hkRTTMs: 45) == .n0Only)
+
+    // Mainland China with n0 blocked/unreachable uses HK directly for instant startup.
+    #expect(IrohRelayPolicy.select(customRelayURL: nil, n0RTTsMs: [], hkRTTMs: 38) == .hkOnly(hk))
+
+    // Mainland China / APAC edge where n0 is slow (>90ms) and HK is dramatically faster uses n0+HK.
+    #expect(IrohRelayPolicy.select(customRelayURL: nil, n0RTTsMs: [180, 250], hkRTTMs: 35) == .n0WithHK(hk))
+
+    // Margin & ratio guards prevent unnecessary HK usage when n0 is only marginally slower.
+    #expect(IrohRelayPolicy.select(customRelayURL: nil, n0RTTsMs: [105], hkRTTMs: 75) == .n0Only)
+    #expect(IrohRelayPolicy.select(customRelayURL: nil, n0RTTsMs: [150], hkRTTMs: 104) == .n0Only)
+
+    // HK down, n0 up -> n0Only. Both offline -> n0WithHK recovery map.
+    #expect(IrohRelayPolicy.select(customRelayURL: nil, n0RTTsMs: [180], hkRTTMs: nil) == .n0Only)
+    #expect(IrohRelayPolicy.select(customRelayURL: nil, n0RTTsMs: [], hkRTTMs: nil) == .n0WithHK(hk))
+}
+
+@Test func irohCrossRelayDialHintAndDiscoveryFallback() {
+    let hk = IrohRelayPolicy.hkRelayURL
+    let custom = URL(string: "https://relay.selfhosted.example")!
+
+    // Custom relay always dials custom relay and disables n0 discovery fallback.
+    let customHint = IrohRelayPolicy.dialRelayHint(
+        customRelayURL: custom,
+        peerRelayHint: "https://use1-1.relay.n0.iroh.link/",
+        localSelection: .customOnly(custom)
+    )
+    #expect(customHint == custom.absoluteString)
+    #expect(!IrohRelayPolicy.shouldFallbackToDiscovery(customRelayURL: custom, initialRelayHint: customHint))
+
+    // Known peer relay hint is respected across different home relays, with n0 discovery fallback if stale.
+    let crossHint = IrohRelayPolicy.dialRelayHint(
+        customRelayURL: nil,
+        peerRelayHint: "https://use1-1.relay.n0.iroh.link/",
+        localSelection: .hkOnly(hk)
+    )
+    #expect(crossHint == "https://use1-1.relay.n0.iroh.link/")
+    #expect(IrohRelayPolicy.shouldFallbackToDiscovery(customRelayURL: nil, initialRelayHint: crossHint))
+
+    // Without peer hint: HK-only (China) hints HK for legacy Macs / DNS-blocked networks; n0 modes use pure discovery.
+    let cnDefault = IrohRelayPolicy.dialRelayHint(customRelayURL: nil, peerRelayHint: nil, localSelection: .hkOnly(hk))
+    #expect(cnDefault == hk.absoluteString)
+    #expect(IrohRelayPolicy.shouldFallbackToDiscovery(customRelayURL: nil, initialRelayHint: cnDefault))
+
+    let globalDefault = IrohRelayPolicy.dialRelayHint(customRelayURL: nil, peerRelayHint: nil, localSelection: .n0Only)
+    #expect(globalDefault == nil)
+    #expect(!IrohRelayPolicy.shouldFallbackToDiscovery(customRelayURL: nil, initialRelayHint: globalDefault))
+}
+
+@Test func irohTunnelHintsAndNonIrohIncomingPath() {
+    let tunnel = IrohTunnel.shared
+    tunnel.rememberRelayHint("https://use1-1.relay.n0.iroh.link/", for: "test-peer-id")
+    #expect(tunnel.relayHint(for: "test-peer-id") == "https://use1-1.relay.n0.iroh.link/")
+    // Invalid or empty relay strings do not overwrite a valid hint.
+    tunnel.rememberRelayHint("not-a-url", for: "test-peer-id")
+    #expect(tunnel.relayHint(for: "test-peer-id") == "https://use1-1.relay.n0.iroh.link/")
+    // Non-iroh endpoints report nil (direct non-iroh transport).
+    #expect(tunnel.incomingPath(forLocalEndpoint: "192.168.1.50:54321") == nil)
+    #expect(tunnel.incomingPath(forLocalEndpoint: nil) == nil)
 }

@@ -57,6 +57,11 @@ final class HostServer {
     @ObservationIgnored private var allowChroma444 = true
     @ObservationIgnored private var selfCheck: Task<Void, Never>?
     @ObservationIgnored private var captureRestarts: [ContinuousClock.Instant] = []
+    @ObservationIgnored private var irohEndpointID: String? = IrohTunnel.localEndpointID
+    @ObservationIgnored private var irohRelayURL: String? = IrohTunnel.shared.homeRelayURL
+    @ObservationIgnored private var isRelayedSession = false
+    @ObservationIgnored private var irohPathWatch: IrohPathWatch?
+    @ObservationIgnored private var watchedIrohEndpoint: String?
 
     init() {
         deviceNotifier.onRemove = { [weak self] clientID in self?.revoke(clientID: clientID) }
@@ -114,6 +119,7 @@ final class HostServer {
                         DispatchQueue.main.async {
                             MainActor.assumeIsolated {
                                 hostLog.info("Media stream client connected; requesting keyframe")
+                                self?.updateSessionPath()
                                 self?.pipeline?.requestKeyframe()
                             }
                         }
@@ -128,14 +134,16 @@ final class HostServer {
                 let lanIPv4 = Self.primaryLANIPv4()
                 let tsHosts = currentTailscaleHosts()
                 let macAddress = power.primaryMACAddress
-                lastPublishedTXTKey = "\(lanIPv4 ?? "")|\(tsHosts.joined(separator: ","))|\(macAddress ?? "")"
+                lastPublishedTXTKey = txtKey(lanIPv4: lanIPv4, tailscaleHosts: tsHosts, macAddress: macAddress)
                 try server.start(
                     port: NeoseiProtocol.defaultControlPort,
                     serviceName: hostName,
                     hostID: trust.identity.deviceID,
                     lanIPv4: lanIPv4,
                     tailscaleHosts: tsHosts,
-                    macAddress: macAddress
+                    macAddress: macAddress,
+                    irohEndpointID: irohEndpointID,
+                    irohRelayURL: irohRelayURL
                 ) { [weak self] session in
                     DispatchQueue.main.async { MainActor.assumeIsolated { self?.accept(session) } }
                 }
@@ -152,6 +160,7 @@ final class HostServer {
             startIroh()
         } else {
             stopBonjourTXTMonitor()
+            IrohTunnel.shared.onHomeRelayChanged = nil
             IrohTunnel.shared.serve(ports: [])
             selfCheck?.cancel()
             endSession()
@@ -165,18 +174,46 @@ final class HostServer {
         isHosting = on
     }
 
-    /// Lets devices on this Apple ID dial this Mac by key from any network.
+    /// Lets devices on this Apple ID (and cross-Apple-ID devices that learned our endpoint) dial this Mac over iroh.
     private func startIroh() {
         IrohTunnel.shared.serve(ports: [NeoseiProtocol.defaultControlPort, NeoseiProtocol.defaultMediaPort])
-        let hostID = trust.identity.deviceID
-        let name = hostName
-        Task.detached {
+        IrohTunnel.shared.onHomeRelayChanged = { [weak self] relayURL in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.isHosting else { return }
+                    self.irohRelayURL = relayURL
+                    self.publishCurrentIrohMac()
+                    self.refreshBonjourTXTIfChanged()
+                }
+            }
+        }
+        Task.detached { [weak self] in
             do {
                 let endpointID = try await IrohTunnel.shared.start()
-                DeviceIdentity.publishIrohMac(.init(hostID: hostID, endpointID: endpointID, name: name))
+                let relayURL = IrohTunnel.shared.homeRelayURL
+                await MainActor.run {
+                    guard let self, self.isHosting else { return }
+                    self.irohEndpointID = endpointID
+                    self.irohRelayURL = relayURL
+                    self.publishCurrentIrohMac()
+                    self.refreshBonjourTXTIfChanged()
+                }
             } catch {
                 hostLog.error("iroh failed to start: \(error.localizedDescription, privacy: .public)")
             }
+        }
+    }
+
+    private func publishCurrentIrohMac() {
+        guard let endpointID = irohEndpointID, !endpointID.isEmpty else { return }
+        let mac = DeviceIdentity.IrohMac(
+            hostID: trust.identity.deviceID,
+            endpointID: endpointID,
+            name: hostName,
+            relayURL: irohRelayURL
+        )
+        Task.detached {
+            DeviceIdentity.publishIrohMac(mac)
         }
     }
 
@@ -244,12 +281,16 @@ final class HostServer {
         EmbeddedTailscale.shared.onSelfIPChanged = nil
     }
 
+    private func txtKey(lanIPv4: String?, tailscaleHosts: [String], macAddress: String?) -> String {
+        "\(lanIPv4 ?? "")|\(tailscaleHosts.joined(separator: ","))|\(macAddress ?? "")|\(irohEndpointID ?? "")|\(irohRelayURL ?? "")"
+    }
+
     private func refreshBonjourTXTIfChanged() {
         guard let server else { return }
         let lanIPv4 = Self.primaryLANIPv4()
         let tsHosts = currentTailscaleHosts()
         let macAddress = power.primaryMACAddress
-        let key = "\(lanIPv4 ?? "")|\(tsHosts.joined(separator: ","))|\(macAddress ?? "")"
+        let key = txtKey(lanIPv4: lanIPv4, tailscaleHosts: tsHosts, macAddress: macAddress)
         guard key != lastPublishedTXTKey else { return }
         lastPublishedTXTKey = key
         server.updateBonjourTXT(
@@ -257,9 +298,11 @@ final class HostServer {
             hostID: trust.identity.deviceID,
             lanIPv4: lanIPv4,
             tailscaleHosts: tsHosts,
-            macAddress: macAddress
+            macAddress: macAddress,
+            irohEndpointID: irohEndpointID,
+            irohRelayURL: irohRelayURL
         )
-        hostLog.info("Updated Bonjour TXT ip4=\(lanIPv4 ?? "-", privacy: .public) ts=\(tsHosts.joined(separator: ","), privacy: .public)")
+        hostLog.info("Updated Bonjour TXT ip4=\(lanIPv4 ?? "-", privacy: .public) ts=\(tsHosts.joined(separator: ","), privacy: .public) irohRelay=\(self.irohRelayURL ?? "-", privacy: .public)")
     }
 
     /// Live Tailscale IPv4 addresses for this Mac (built-in `tsnet` IP first if running, then system Tailscale `utun` IP).
@@ -676,6 +719,10 @@ final class HostServer {
     /// - Parameter reason: told to the client in a `bye` before its connection closes; nil just closes it.
     private func endSession(reason: String? = nil) {
         curtain.setStreaming(false)
+        irohPathWatch?.cancel()
+        irohPathWatch = nil
+        watchedIrohEndpoint = nil
+        isRelayedSession = false
         clipboard.stop()
         microphone.endSession()
         power.setStreamingActive(false)
@@ -799,16 +846,20 @@ final class HostServer {
             quality: requestedQuality == .standard ? nil : requestedQuality
         )
         let tsHosts = currentTailscaleHosts()
+        let currentRelay = irohRelayURL ?? IrohTunnel.shared.homeRelayURL
         source.send(.welcome(
             protocolVersion: NeoseiProtocol.version,
             hostName: hostName,
             activeDisplay: active,
             mediaUDPPort: NeoseiProtocol.defaultMediaPort,
             tailscaleHosts: tsHosts.isEmpty ? nil : tsHosts,
-            macAddress: power.primaryMACAddress
+            macAddress: power.primaryMACAddress,
+            irohEndpointID: irohEndpointID,
+            irohRelayURL: currentRelay
         ))
         refreshMicrophone()
         source.send(hostState)
+        updateSessionPath()
         hostLog.info("Streaming \(active.pixelWidth)x\(active.pixelHeight)@\(active.refreshRate)Hz \(self.requestedQuality.rawValue, privacy: .public) (media port \(NeoseiProtocol.defaultMediaPort))")
         await startPipeline(notifyOnFallbackOnly: true)
     }
@@ -921,6 +972,7 @@ final class HostServer {
                 refreshRate: Int(handle.refreshRate),
                 quality: targetQuality,
                 showsCursor: cursorVisible,
+                isRelayed: isRelayedSession,
                 excludedWindowIDs: curtain.excludedWindowIDs,
                 sender: mediaServer
             )
@@ -971,6 +1023,7 @@ final class HostServer {
                 guard let self, let stats = self.pipeline?.drainStats() else { return }
                 self.currentFPS = stats.frames
                 self.currentMbps = Double(stats.bytes) * 8 / 1_000_000
+                self.updateSessionPath()
             }
         }
     }
@@ -983,6 +1036,42 @@ final class HostServer {
             guard server.display != nil else { return }
             await server.startPipeline(notifyClient: true)
         }
+    }
+
+    /// Checks whether the active session runs through an iroh tunnel (media socket first, then control) and
+    /// synchronizes `StreamPipeline`'s bitrate cap with Relay <-> Direct transitions in real time.
+    private func updateSessionPath() {
+        let endpoints = [mediaServer?.activeRemoteEndpointString, session?.remoteEndpointString].compactMap(\.self)
+        for endpoint in endpoints {
+            if let path = IrohTunnel.shared.incomingPath(forLocalEndpoint: endpoint) {
+                applySessionRelayed(path.isRelayed)
+                if watchedIrohEndpoint != endpoint {
+                    irohPathWatch?.cancel()
+                    watchedIrohEndpoint = endpoint
+                    irohPathWatch = IrohTunnel.shared.watchIncomingPath(forLocalEndpoint: endpoint) { [weak self] updated in
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                guard let self, self.watchedIrohEndpoint == endpoint else { return }
+                                self.applySessionRelayed(updated.isRelayed)
+                            }
+                        }
+                    }
+                }
+                return
+            }
+        }
+        if watchedIrohEndpoint != nil {
+            irohPathWatch?.cancel()
+            irohPathWatch = nil
+            watchedIrohEndpoint = nil
+        }
+        applySessionRelayed(false)
+    }
+
+    private func applySessionRelayed(_ relayed: Bool) {
+        guard relayed != isRelayedSession else { return }
+        isRelayedSession = relayed
+        pipeline?.setRelayed(relayed)
     }
 
     /// Capture stopped underneath the session (a display was plugged in or removed, the lid closed, the mirror set
