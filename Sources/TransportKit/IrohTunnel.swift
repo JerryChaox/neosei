@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import IrohLib
+import Network
 import OSLog
 import SharedCore
 
@@ -209,6 +210,8 @@ public final class IrohTunnel: @unchecked Sendable {
     // Guarded by `lock`.
     private var endpointTask: Task<Endpoint, Error>?
     private var endpointWatches: [WatchHandle] = []
+    private var pathMonitor: NWPathMonitor?
+    private var lastPathSignature: String?
     private var reevaluateTask: Task<Void, Never>?
     private var activeSelection: IrohRelaySelection = .n0Only
     private var currentHomeRelayURL: String?
@@ -273,19 +276,23 @@ public final class IrohTunnel: @unchecked Sendable {
         guard enabled != Self.isEnabled else { return }
         UserDefaults.standard.set(enabled, forKey: Self.enabledKey)
         if !enabled {
-            let (oldTask, oldWatches, oldProxies) = lock.withLock { () -> (Task<Endpoint, Error>?, [WatchHandle], [DispatchSourceRead]) in
+            let (oldTask, oldWatches, oldMonitor, oldProxies) = lock.withLock { () -> (Task<Endpoint, Error>?, [WatchHandle], NWPathMonitor?, [DispatchSourceRead]) in
                 reevaluateTask?.cancel()
                 reevaluateTask = nil
                 let t = endpointTask
                 endpointTask = nil
                 let w = endpointWatches
                 endpointWatches = []
+                let m = pathMonitor
+                pathMonitor = nil
+                lastPathSignature = nil
                 let p = Array(proxies.values)
                 proxies = [:]
                 currentHomeRelayURL = nil
                 incomingByLoopback = [:]
-                return (t, w, p)
+                return (t, w, m, p)
             }
+            oldMonitor?.cancel()
             oldProxies.forEach { $0.cancel() }
             let handler = lock.withLock { homeRelayChangedHandler }
             handler?(nil)
@@ -363,13 +370,31 @@ public final class IrohTunnel: @unchecked Sendable {
         let addrWatch = endpoint.watchAddr(callback: AddrWatcherBridge { [weak self] addr in
             self?.updateHomeRelay(addr.relayUrl())
         })
-        let netWatch = endpoint.watchNetworkChange(callback: NetworkWatcherBridge { [weak self, weak endpoint] in
+        // Use Apple's event-driven NWPathMonitor instead of iroh-ffi's watchNetworkChange
+        // (iroh-ffi 1.2.0's spawn_network_change_watch busy-loops and burns ~50-100% of a core while idle).
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self, weak endpoint] path in
             guard let self, let endpoint else { return }
+            let ifaces = path.availableInterfaces.map(\.name).sorted().joined(separator: ",")
+            let sig = "\(path.status)|\(ifaces)|\(path.isExpensive)|\(path.isConstrained)"
+            let changed: Bool = self.lock.withLock {
+                defer { self.lastPathSignature = sig }
+                // Ignore the initial path delivery right after bindEndpoint() already probed relays.
+                guard let previous = self.lastPathSignature else { return false }
+                return previous != sig
+            }
+            guard changed else { return }
             self.scheduleRelayReevaluation(for: endpoint)
-        })
-        lock.withLock {
-            endpointWatches = [addrWatch, netWatch]
         }
+        let oldMonitor = lock.withLock { () -> NWPathMonitor? in
+            endpointWatches = [addrWatch]
+            let prev = pathMonitor
+            pathMonitor = monitor
+            lastPathSignature = nil
+            return prev
+        }
+        oldMonitor?.cancel()
+        monitor.start(queue: DispatchQueue(label: "com.jerrychaox.neosei.iroh.netpath", qos: .utility))
     }
 
     private func updateHomeRelay(_ relayURL: String?) {
@@ -447,12 +472,16 @@ public final class IrohTunnel: @unchecked Sendable {
     /// Tells connected peers this end is gone, so they redial at once rather than after the idle timeout (~30 s).
     /// Waits up to a second, for the app quitting.
     public func closeBlocking() {
-        let (task, watches) = lock.withLock { () -> (Task<Endpoint, Error>?, [WatchHandle]) in
+        let (task, watches, oldMonitor) = lock.withLock { () -> (Task<Endpoint, Error>?, [WatchHandle], NWPathMonitor?) in
             reevaluateTask?.cancel()
             reevaluateTask = nil
+            let m = pathMonitor
+            pathMonitor = nil
+            lastPathSignature = nil
             defer { endpointWatches = [] }
-            return (endpointTask, endpointWatches)
+            return (endpointTask, endpointWatches, m)
         }
+        oldMonitor?.cancel()
         guard let task else { return }
         let done = DispatchSemaphore(value: 0)
         Task.detached {
@@ -810,12 +839,6 @@ private final class AddrWatcherBridge: AddrChangeCallback, @unchecked Sendable {
     private let handler: @Sendable (EndpointAddr) -> Void
     init(_ handler: @escaping @Sendable (EndpointAddr) -> Void) { self.handler = handler }
     func onChange(addr: EndpointAddr) async throws { handler(addr) }
-}
-
-private final class NetworkWatcherBridge: NetworkChangeCallback, @unchecked Sendable {
-    private let handler: @Sendable () -> Void
-    init(_ handler: @escaping @Sendable () -> Void) { self.handler = handler }
-    func onChange() async throws { handler() }
 }
 
 /// One QUIC connection per Mac, shared by every stream to it and redialled once it has closed.
