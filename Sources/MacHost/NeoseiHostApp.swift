@@ -37,7 +37,7 @@ struct HostSettings: View {
     let permissions: Permissions
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var relayEnabled = IrohTunnel.isEnabled
-    @State private var address = HostAddress.preferred()
+    @State private var address = HostAddress.displayPreferred()
     @State private var codeCopied = false
     @State private var tailnetIPCopied = false
     private let tailscale = EmbeddedTailscale.shared
@@ -247,7 +247,8 @@ struct HostSettings: View {
             }
             Spacer()
             Button(codeCopied ? "Copied" : "Copy", systemImage: codeCopied ? "checkmark" : "doc.on.doc") {
-                PairingInvite.copy(address: address, code: code)
+                let invite = HostAddress.inviteRoutes()
+                PairingInvite.copy(addresses: invite.addresses, irohRelayURL: invite.irohRelayURL, code: code)
                 flash($codeCopied)
             }
             .labelStyle(.iconOnly)
@@ -283,7 +284,7 @@ struct HostSettings: View {
         host.curtain.refreshPhysicalDisplays()
         relayEnabled = IrohTunnel.isEnabled
         launchAtLogin = SMAppService.mainApp.status == .enabled
-        address = HostAddress.preferred()
+        address = HostAddress.displayPreferred()
     }
 
     private func setLaunchAtLogin(_ enabled: Bool) {
@@ -359,25 +360,67 @@ struct UpdateButton: View {
     }
 }
 
-/// The address clients dial: Tailscale (100.64.0.0/10) first, else a LAN IPv4.
+/// Reachable addresses for this Mac: System Tailscale, Embedded Tailscale, physical LAN (`en*`), and iroh.
+/// Filters out VM bridges and Fake-IP TUN interfaces (`198.18.0.0/15`).
 private enum HostAddress {
-    static func preferred() -> String? {
+    @MainActor
+    static func inviteRoutes() -> (addresses: [String], irohRelayURL: String?) {
+        var result: [String] = []
+        func appendUnique(_ raw: String?) {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return }
+            if !result.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                result.append(trimmed)
+            }
+        }
+
+        for ip in EmbeddedTailscale.systemTailscaleIPv4s() {
+            appendUnique(ip)
+        }
+        appendUnique(EmbeddedTailscale.shared.selfIP)
+        appendUnique(primaryLANIPv4())
+
+        let irohRelayURL: String?
+        if IrohTunnel.isEnabled, let endpointID = IrohTunnel.localEndpointID, !endpointID.isEmpty {
+            appendUnique(IrohTunnel.host(for: endpointID))
+            irohRelayURL = IrohTunnel.shared.homeRelayURL
+        } else {
+            irohRelayURL = nil
+        }
+        return (result, irohRelayURL)
+    }
+
+    /// Compact single-line address shown under the pairing code in HostSettings.
+    @MainActor
+    static func displayPreferred() -> String? {
+        guard let first = inviteRoutes().addresses.first else { return nil }
+        if let endpointID = IrohTunnel.endpointID(fromHost: first), endpointID.count > 12 {
+            return "\(endpointID.prefix(10))….iroh"
+        }
+        return first
+    }
+
+    private static func primaryLANIPv4() -> String? {
         var head: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&head) == 0, let head else { return nil }
         defer { freeifaddrs(head) }
 
-        var lan: String?
+        var candidates: [(iface: String, ip: String)] = []
         for entry in sequence(first: head, next: { $0.pointee.ifa_next }) {
             let flags = Int32(entry.pointee.ifa_flags)
             guard let addr = entry.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET),
-                  flags & IFF_UP != 0, flags & IFF_LOOPBACK == 0
+                  flags & IFF_UP != 0, flags & IFF_RUNNING != 0, flags & IFF_LOOPBACK == 0
             else { continue }
+            let name = String(cString: entry.pointee.ifa_name)
+            guard name.hasPrefix("en") else { continue }
             let ip = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
             let text = "\(ip >> 24).\(ip >> 16 & 0xFF).\(ip >> 8 & 0xFF).\(ip & 0xFF)"
-            if ip & 0xFFC0_0000 == 0x6440_0000 { return text }
-            if lan == nil, ip >> 16 != 0xA9FE { lan = text }
+            guard ip >> 16 != 0xA9FE,
+                  !EmbeddedTailscale.isTailscaleAddress(text),
+                  !IrohRelayPolicy.isFakeIP(text)
+            else { continue }
+            candidates.append((name, text))
         }
-        return lan
+        return candidates.min { $0.iface.compare($1.iface, options: .numeric) == .orderedAscending }?.ip
     }
 }
 

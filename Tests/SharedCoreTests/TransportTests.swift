@@ -654,3 +654,60 @@ private final class LockedBox<T: Sendable>: @unchecked Sendable {
     #expect(RouteDialPolicy.shouldYieldIrohToTailscale(hasTailscaleCandidate: true, hasLocalTailscaleStack: true, cachedIrohPath: relayed))
     #expect(RouteDialPolicy.shouldYieldIrohToTailscale(hasTailscaleCandidate: true, hasLocalTailscaleStack: true, cachedIrohPath: nil))
 }
+
+// MARK: - Multi-Address Pairing Invite Codec
+
+@Test func pairingInviteCodecRoundTripsMultiAddressWithRelayHintAndStaysLegacyCompatible() {
+    let irohHost = "81b905c6b7e0fdc611a8560db2b6282305d50f38e8834bd2fdc561836f1f996a.iroh"
+    let encoded = PairingInviteCodec.encode(
+        addresses: ["100.75.204.89", "192.168.1.60", irohHost, "100.75.204.89"],
+        irohRelayURL: "https://relay-hk.neosei.app/",
+        code: "797606"
+    )
+    #expect(encoded == "100.75.204.89 192.168.1.60 \(irohHost) relay=https://relay-hk.neosei.app/ 797606")
+
+    // Older clients split on whitespace and take the first non-code token + 6-digit code.
+    let legacyTokens = encoded.split(whereSeparator: \.isWhitespace).map(String.init)
+    #expect(legacyTokens.first == "100.75.204.89")
+    #expect(legacyTokens.last == "797606")
+
+    let parsed = PairingInviteCodec.parse(encoded)
+    #expect(parsed == PairingInvitePayload(
+        addresses: ["100.75.204.89", "192.168.1.60", irohHost],
+        irohRelayURL: "https://relay-hk.neosei.app/",
+        code: "797606"
+    ))
+    #expect(parsed.primaryAddress == "100.75.204.89")
+}
+
+@Test func pairingInviteCodecOmitsRelayWithoutIrohAndHandlesLegacyAndInlineFormats() {
+    // No iroh address -> relay hint is omitted.
+    let noIroh = PairingInviteCodec.encode(
+        addresses: ["100.75.204.89", "192.168.1.60"],
+        irohRelayURL: "https://relay-hk.neosei.app/",
+        code: "123456"
+    )
+    #expect(noIroh == "100.75.204.89 192.168.1.60 123456")
+
+    // Legacy single-address invite.
+    #expect(PairingInviteCodec.parse("100.75.204.89 123456") == PairingInvitePayload(
+        addresses: ["100.75.204.89"],
+        irohRelayURL: nil,
+        code: "123456"
+    ))
+
+    // Split 6-digit code alone must NOT treat the two halves as addresses.
+    #expect(PairingInviteCodec.parse("797 606") == PairingInvitePayload(
+        addresses: [],
+        irohRelayURL: nil,
+        code: "797606"
+    ))
+
+    // Inline query relay hint (`<id>.iroh?relay=...`).
+    let irohHost = "81b905c6b7e0fdc611a8560db2b6282305d50f38e8834bd2fdc561836f1f996a.iroh"
+    #expect(PairingInviteCodec.parse("\(irohHost)?relay=https://relay-hk.neosei.app/ 654321") == PairingInvitePayload(
+        addresses: [irohHost],
+        irohRelayURL: "https://relay-hk.neosei.app/",
+        code: "654321"
+    ))
+}

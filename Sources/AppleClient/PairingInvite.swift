@@ -1,32 +1,33 @@
+import TransportKit
 #if os(macOS)
 import AppKit
 #else
 import UIKit
 #endif
 
-/// What a Mac's Copy puts on the clipboard: its address and pairing code together, so one copy serves
-/// both places a new device asks: Add Mac takes the address out of the paste, the code card the code.
+/// What a Mac's Copy puts on the clipboard: all reachable addresses (Tailscale, LAN, and iroh + relay hint)
+/// together with its 6-digit pairing code, so one copy works across LAN, Tailscale, and remote iroh on Mac,
+/// iPhone, and iPad — while staying backward-compatible with older single-address clients.
 ///
 /// It also goes on under a type of Neosei's own. Asking whether the clipboard holds a type reads nothing,
 /// so the system asks no permission: a device can offer to add the Mac the moment one is copied.
 enum PairingInvite {
     static let pasteboardType = "app.neosei.pairing-invite"
 
-    static func text(address: String?, code: String) -> String {
-        [address, code].compactMap(\.self).joined(separator: " ")
+    static func text(addresses: [String], irohRelayURL: String? = nil, code: String) -> String {
+        PairingInviteCodec.encode(addresses: addresses, irohRelayURL: irohRelayURL, code: code)
+    }
+
+    static func parse(_ text: String) -> PairingInvitePayload {
+        PairingInviteCodec.parse(text)
     }
 
     static func code(in text: String) -> String? {
-        let tokens = text.split(whereSeparator: \.isWhitespace).map(String.init)
-        return (tokens + [tokens.joined()]).first(where: isCode)
+        PairingInviteCodec.parse(text).code
     }
 
     static func address(in text: String) -> String? {
-        text.split(whereSeparator: \.isWhitespace).map(String.init).first { !isCode($0) }
-    }
-
-    private static func isCode(_ token: String) -> Bool {
-        token.count == 6 && token.allSatisfy { $0.isASCII && $0.isNumber }
+        PairingInviteCodec.parse(text).primaryAddress
     }
 
     /// Changes whenever anything is copied, here or on a nearby device.
@@ -55,12 +56,12 @@ enum PairingInvite {
         set { UserDefaults.standard.set(newValue, forKey: "neosei.inviteCopiedHere") }
     }
 
-    /// Only an invite with an address is one a device can add; without one it is just the code.
-    @MainActor static func copy(address: String?, code: String) {
-        let text = text(address: address, code: code)
+    /// Only an invite with at least one address is one a device can add; without one it is just the code.
+    @MainActor static func copy(addresses: [String], irohRelayURL: String? = nil, code: String) {
+        let text = text(addresses: addresses, irohRelayURL: irohRelayURL, code: code)
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        guard address != nil else {
+        guard !addresses.isEmpty else {
             pasteboard.setString(text, forType: .string)
             return
         }

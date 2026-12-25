@@ -35,7 +35,22 @@ private struct SavedMac: Codable, Identifiable {
     var id = UUID()
     var name: String
     var host: String
+    /// Additional candidate addresses from a multi-route invite (LAN, Tailscale, iroh), stored alongside `host`
+    /// so older versions still decode `host` cleanly and all routes stay merged on one card before first connect.
+    var extraHosts: [String]? = nil
     var port: UInt16 = NeoseiProtocol.defaultControlPort
+
+    var allHosts: [String] {
+        var result: [String] = []
+        for raw in [host] + (extraHosts ?? []) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if !result.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
 }
 
 @MainActor
@@ -189,7 +204,49 @@ final class MacDirectory {
     }
 
     func add(name: String, host: String) {
-        saved.append(SavedMac(name: name.isEmpty ? host : name, host: host))
+        add(name: name, hosts: [host])
+    }
+
+    /// Saves one Mac with one or more candidate routes (e.g. Tailscale + LAN + iroh from a copied invite)
+    /// and caches any accompanying iroh home relay hint so cross-relay dialing works on the very first attempt.
+    func add(name: String, hosts: [String], irohRelayURL: String? = nil) {
+        var cleaned: [String] = []
+        for raw in hosts {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if !cleaned.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                cleaned.append(trimmed)
+            }
+        }
+        guard let primary = cleaned.first else { return }
+
+        if let irohRelayURL {
+            for host in cleaned {
+                if let endpointID = IrohTunnel.endpointID(fromHost: host) {
+                    IrohTunnel.shared.rememberRelayHint(irohRelayURL, for: endpointID)
+                }
+            }
+        }
+
+        let incomingKeys = Set(cleaned.map { $0.lowercased() })
+        if let existingIdx = saved.firstIndex(where: { item in
+            item.allHosts.contains { incomingKeys.contains($0.lowercased()) }
+        }) {
+            var merged = saved[existingIdx].allHosts
+            for host in cleaned where !merged.contains(where: { $0.caseInsensitiveCompare(host) == .orderedSame }) {
+                merged.append(host)
+            }
+            if !name.isEmpty, saved[existingIdx].name == saved[existingIdx].host {
+                saved[existingIdx].name = name
+            }
+            saved[existingIdx].host = merged[0]
+            saved[existingIdx].extraHosts = merged.count > 1 ? Array(merged.dropFirst()) : nil
+            persist()
+            return
+        }
+
+        let extras = cleaned.count > 1 ? Array(cleaned.dropFirst()) : nil
+        saved.append(SavedMac(name: name.isEmpty ? primary : name, host: primary, extraHosts: extras))
         persist()
     }
 
@@ -493,25 +550,29 @@ final class MacDirectory {
             }
         }
 
-        // 3. Manually saved Macs
+        // 3. Manually saved Macs (may carry multiple candidate routes from a multi-address invite)
         for item in saved {
-            let knownID = hostIDByAddress[item.host.lowercased()]
-            let route: ConnectionRoute
-            if IrohTunnel.endpointID(fromHost: item.host) != nil {
-                guard irohEnabled else { continue }
-                route = .iroh
-            } else if EmbeddedTailscale.isTailscaleAddress(item.host) {
-                route = .tailscale
-            } else if EmbeddedTailscale.isPrivateLANAddress(item.host) {
-                route = .lan
-            } else {
-                route = .direct
+            let hosts = item.allHosts
+            let knownID = hosts.compactMap { hostIDByAddress[$0.lowercased()] }.first
+            let cardName = item.name.isEmpty ? (hosts.first ?? "") : item.name
+            for host in hosts {
+                let route: ConnectionRoute
+                if IrohTunnel.endpointID(fromHost: host) != nil {
+                    guard irohEnabled else { continue }
+                    route = .iroh
+                } else if EmbeddedTailscale.isTailscaleAddress(host) {
+                    route = .tailscale
+                } else if EmbeddedTailscale.isPrivateLANAddress(host) {
+                    route = .lan
+                } else {
+                    route = .direct
+                }
+                merge(
+                    hostID: knownID,
+                    name: cardName,
+                    candidate: MacRouteCandidate(route: route, target: .address(host: host, port: item.port))
+                )
             }
-            merge(
-                hostID: knownID,
-                name: item.name,
-                candidate: MacRouteCandidate(route: route, target: .address(host: item.host, port: item.port))
-            )
         }
 
         return buckets.map { bucket in
@@ -573,9 +634,10 @@ final class MacDirectory {
             return true
         }
         return saved.contains { item in
-            mac.candidates.contains { candidate in
+            let itemHosts = Set(item.allHosts.map { $0.lowercased() })
+            return mac.candidates.contains { candidate in
                 if case let .address(host, port) = candidate.target {
-                    return host.lowercased() == item.host.lowercased() && port == item.port
+                    return itemHosts.contains(host.lowercased()) && port == item.port
                 }
                 return false
             }
@@ -599,7 +661,7 @@ final class MacDirectory {
             if case let .address(host, _) = candidate.target { return host.lowercased() }
             return nil
         })
-        saved.removeAll { hosts.contains($0.host.lowercased()) }
+        saved.removeAll { item in item.allHosts.contains { hosts.contains($0.lowercased()) } }
         persist()
     }
 
@@ -655,7 +717,7 @@ final class MacDirectory {
     var unverifiedTailnetPeers: [MacEntry] {
         let tailscale = EmbeddedTailscale.shared
         guard tailscale.isRunning else { return [] }
-        let savedHosts = Set(saved.map { $0.host.lowercased() })
+        let savedHosts = Set(saved.flatMap { $0.allHosts.map { $0.lowercased() } })
         return tailscale.onlineMacPeers.compactMap { peer in
             let ipKey = peer.ip.lowercased()
             guard hostIDByAddress[ipKey] == nil, !savedHosts.contains(ipKey) else { return nil }
@@ -770,9 +832,12 @@ struct DeviceListView: View {
                 }
             }
             .sheet(isPresented: $showAddSheet) {
-                AddMacSheet { name, host in
-                    directory.add(name: name, host: host)
+                AddMacSheet { name, hosts, irohRelayURL, code in
+                    directory.add(name: name, hosts: hosts, irohRelayURL: irohRelayURL)
                     previews.refresh(directory.allEntries)
+                    if let code, let mac = entry(matchingAnyOf: hosts) {
+                        onConnect(mac, code)
+                    }
                 }
             }
             .onAppear {
@@ -1004,24 +1069,25 @@ struct DeviceListView: View {
         withAnimation(.spring(duration: 0.35)) { copiedInvite = false }
     }
 
-    /// Adds the Mac a pasted invite names, unless it is already here, and opens it with the invite's code.
+    /// Adds the Mac a pasted invite names (merging all candidate routes and any iroh relay hint),
+    /// and opens it with the invite's code.
     private func addCopiedMac(_ text: String) {
         handleInvite()
-        guard let address = PairingInvite.address(in: text) else {
+        let invite = PairingInvite.parse(text)
+        guard !invite.addresses.isEmpty else {
             showToast("Copied Mac", succeeded: false)
             return
         }
-        if entry(at: address) == nil {
-            directory.add(name: "", host: address)
-        }
-        guard let mac = entry(at: address) else { return }
-        onConnect(mac, PairingInvite.code(in: text))
+        directory.add(name: "", hosts: invite.addresses, irohRelayURL: invite.irohRelayURL)
+        guard let mac = entry(matchingAnyOf: invite.addresses) else { return }
+        onConnect(mac, invite.code)
     }
 
-    private func entry(at address: String) -> MacEntry? {
-        directory.allEntries.first { mac in
+    private func entry(matchingAnyOf addresses: [String]) -> MacEntry? {
+        let targets = Set(addresses.map { $0.lowercased() })
+        return directory.allEntries.first { mac in
             mac.candidates.contains { candidate in
-                if case let .address(host, _) = candidate.target { return host.caseInsensitiveCompare(address) == .orderedSame }
+                if case let .address(host, _) = candidate.target { return targets.contains(host.lowercased()) }
                 return false
             }
         }
@@ -1037,10 +1103,20 @@ struct DeviceListView: View {
         }
     }
 
-    /// Macs saved without a name carry their host string; prefer the host's own name once known.
+    /// Macs saved without a name carry a host string; prefer the host's own name once known.
     private func displayName(_ mac: MacEntry) -> String {
-        guard case let .address(host, _) = mac.target, mac.name == host else { return mac.name }
-        return previews.hostNames[mac.id] ?? mac.name
+        let isRawHostName = mac.candidates.contains { candidate in
+            if case let .address(host, _) = candidate.target {
+                return mac.name.caseInsensitiveCompare(host) == .orderedSame
+            }
+            return false
+        }
+        guard isRawHostName else { return mac.name }
+        if let resolved = previews.hostNames[mac.id] { return resolved }
+        if let endpointID = IrohTunnel.endpointID(fromHost: mac.name), endpointID.count > 12 {
+            return "\(endpointID.prefix(10))….iroh"
+        }
+        return mac.name
     }
 
     // MARK: Chrome
@@ -1699,28 +1775,43 @@ private struct AmbientBackdrop: View {
 }
 
 private struct AddMacSheet: View {
-    let onAdd: (String, String) -> Void
+    let onAdd: (_ name: String, _ hosts: [String], _ irohRelayURL: String?, _ pairingCode: String?) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var host = ""
+    /// Full multi-route invite captured when pasting a host's Copy (so secondary routes, relay hint, and code survive).
+    @State private var pastedInvite: PairingInvitePayload?
 
     private var trimmedHost: String { host.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var resolvedPayload: PairingInvitePayload {
+        if let pastedInvite, pastedInvite.primaryAddress == trimmedHost {
+            return pastedInvite
+        }
+        return PairingInvite.parse(trimmedHost)
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 TextField("Name", text: $name)
-                TextField("Tailscale IP / Host", text: $host)
+                TextField("Address or Invite", text: $host)
                     .autocorrectionDisabled()
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
                     .keyboardType(.URL)
                     #endif
                     .onChange(of: host) { _, text in
-                        // No address has a space in it: a paste of a Mac's Copy keeps just the address.
-                        if text.contains(where: \.isWhitespace), let address = PairingInvite.address(in: text) {
-                            host = address
+                        // Pasting a host's multi-route Copy keeps every route, relay hint, and code while displaying the primary address cleanly.
+                        if text.contains(where: \.isWhitespace) {
+                            let invite = PairingInvite.parse(text)
+                            if let primary = invite.primaryAddress {
+                                pastedInvite = invite
+                                host = primary
+                            }
+                        } else if pastedInvite?.primaryAddress != text.trimmingCharacters(in: .whitespacesAndNewlines) {
+                            pastedInvite = nil
                         }
                     }
             }
@@ -1732,7 +1823,9 @@ private struct AddMacSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Add") {
-                        onAdd(name.trimmingCharacters(in: .whitespacesAndNewlines), trimmedHost)
+                        let payload = resolvedPayload
+                        let hosts = payload.addresses.isEmpty ? [trimmedHost] : payload.addresses
+                        onAdd(name.trimmingCharacters(in: .whitespacesAndNewlines), hosts, payload.irohRelayURL, payload.code)
                         dismiss()
                     }
                     .disabled(trimmedHost.isEmpty)
