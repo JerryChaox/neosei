@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Parsed contents of a Neosei pairing invite copied from a host Mac.
@@ -108,6 +109,85 @@ public enum PairingInviteCodec {
 
     public static func isCode(_ token: String) -> Bool {
         token.count == 6 && token.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    /// Strict parser for automatic clipboard inspection (e.g. opening `+ Add Mac` or pressing `⌘V` on the stage):
+    /// succeeds only when every token is a valid host address, `relay=<url>`, or 6-digit pairing code, and at least
+    /// one valid address is present. Random prose, web URLs, code snippets, or Fake-IP addresses return `nil`.
+    public static func parseClipboard(_ text: String) -> PairingInvitePayload? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 1024 else { return nil }
+        let tokens = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !tokens.isEmpty else { return nil }
+
+        var addresses: [String] = []
+        var seen: Set<String> = []
+        var relayURL: String?
+        var code: String?
+
+        for token in tokens {
+            if isCode(token) {
+                guard code == nil else { return nil }
+                code = token
+                continue
+            }
+            if token.lowercased().hasPrefix(relayPrefix) {
+                let rawRelay = String(token.dropFirst(relayPrefix.count))
+                guard relayURL == nil, let normalized = IrohRelayPolicy.normalizedRelayURL(rawRelay) else {
+                    return nil
+                }
+                relayURL = normalized
+                continue
+            }
+            let (host, inlineRelay) = splitInlineRelayHint(from: token)
+            guard looksLikeHostAddress(host) else { return nil }
+            if let inlineRelay {
+                guard relayURL == nil else { return nil }
+                relayURL = inlineRelay
+            }
+            let key = host.lowercased()
+            if seen.insert(key).inserted {
+                addresses.append(host)
+            }
+        }
+
+        guard !addresses.isEmpty else { return nil }
+        return PairingInvitePayload(addresses: addresses, irohRelayURL: relayURL, code: code)
+    }
+
+    /// True if `host` is a valid IPv4 (excluding loopback/unspecified/Fake-IP), IPv6 (excluding loopback/unspecified),
+    /// 64-hex `<endpointID>.iroh` address, or `.ts.net` / `.local` hostname.
+    public static func looksLikeHostAddress(_ host: String) -> Bool {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("@") else { return false }
+
+        if let endpointID = IrohTunnel.endpointID(fromHost: trimmed) {
+            return endpointID.count == 64 && endpointID.allSatisfy(\.isHexDigit)
+        }
+
+        var v4 = in_addr()
+        if inet_pton(AF_INET, trimmed, &v4) == 1 {
+            let ip = UInt32(bigEndian: v4.s_addr)
+            if ip == 0 || (ip >> 24) == 127 || IrohRelayPolicy.isFakeIP(trimmed) { return false }
+            return true
+        }
+
+        let unbracketed = (trimmed.hasPrefix("[") && trimmed.hasSuffix("]"))
+            ? String(trimmed.dropFirst().dropLast())
+            : trimmed
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, unbracketed, &v6) == 1 {
+            let lower = unbracketed.lowercased()
+            return lower != "::" && lower != "::1"
+        }
+
+        let lower = trimmed.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard lower.hasSuffix(".ts.net") || lower.hasSuffix(".local") else { return false }
+        let labels = lower.split(separator: ".", omittingEmptySubsequences: false)
+        return labels.count >= 2 && labels.allSatisfy { label in
+            !label.isEmpty && !label.hasPrefix("-") && !label.hasSuffix("-")
+                && label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+        }
     }
 
     /// Supports `<endpointID>.iroh?relay=https://...` pasted directly from a link or manual note.

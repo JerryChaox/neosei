@@ -711,3 +711,27 @@ private final class LockedBox<T: Sendable>: @unchecked Sendable {
         code: "654321"
     ))
 }
+
+@Test func pairingInviteCodecStrictClipboardAcceptsValidHostsAndRejectsProseOrFakeIP() {
+    let irohHost = "81b905c6b7e0fdc611a8560db2b6282305d50f38e8834bd2fdc561836f1f996a.iroh"
+
+    // Multi-route invite, single IP, MagicDNS, .local, and bare .iroh are all accepted.
+    #expect(PairingInviteCodec.parseClipboard("100.75.204.89 192.168.1.60 \(irohHost) relay=https://relay-hk.neosei.app/ 797606") == PairingInvitePayload(
+        addresses: ["100.75.204.89", "192.168.1.60", irohHost],
+        irohRelayURL: "https://relay-hk.neosei.app/",
+        code: "797606"
+    ))
+    #expect(PairingInviteCodec.parseClipboard("100.75.204.89")?.addresses == ["100.75.204.89"])
+    #expect(PairingInviteCodec.parseClipboard("macmini.tail34a5a3.ts.net")?.addresses == ["macmini.tail34a5a3.ts.net"])
+    #expect(PairingInviteCodec.parseClipboard("macmini.local")?.addresses == ["macmini.local"])
+    #expect(PairingInviteCodec.parseClipboard(irohHost)?.addresses == [irohHost])
+
+    // Random text, web URLs, code-only, loopback, and Clash Fake-IP must NOT auto-fill.
+    #expect(PairingInviteCodec.parseClipboard("hello world") == nil)
+    #expect(PairingInviteCodec.parseClipboard("https://github.com/JerryChaox/neosei") == nil)
+    #expect(PairingInviteCodec.parseClipboard("797606") == nil)
+    #expect(PairingInviteCodec.parseClipboard("127.0.0.1") == nil)
+    #expect(PairingInviteCodec.parseClipboard("198.18.0.1") == nil)
+    #expect(PairingInviteCodec.parseClipboard("nothex.iroh") == nil)
+    #expect(PairingInviteCodec.parseClipboard("check 100.75.204.89 later") == nil)
+}

@@ -4,6 +4,7 @@ import Observation
 import SharedCore
 import SwiftUI
 import TransportKit
+import UniformTypeIdentifiers
 
 struct MacRouteCandidate: Hashable, Sendable {
     let route: ConnectionRoute
@@ -840,6 +841,23 @@ struct DeviceListView: View {
                     }
                 }
             }
+            #if os(macOS)
+            .onPasteCommand(of: [.plainText]) { providers in
+                guard let provider = providers.first else { return }
+                _ = provider.loadObject(ofClass: String.self) { text, _ in
+                    guard let text else { return }
+                    Task { @MainActor in
+                        guard let invite = PairingInvite.parseClipboard(text) else { return }
+                        handleInvite()
+                        directory.add(name: "", hosts: invite.addresses, irohRelayURL: invite.irohRelayURL)
+                        previews.refresh(directory.allEntries)
+                        if let mac = entry(matchingAnyOf: invite.addresses) {
+                            onConnect(mac, invite.code)
+                        }
+                    }
+                }
+            }
+            #endif
             .onAppear {
                 previews.onResolvedIdentity = { [directory] hostID, hostName, target in
                     directory.recordIdentity(hostID: hostID, hostName: hostName, for: target)
@@ -1817,6 +1835,12 @@ private struct AddMacSheet: View {
             }
             .formStyle(.grouped)
             .navigationTitle("Add Mac")
+            .onAppear {
+                guard host.isEmpty, let invite = PairingInvite.readValidFromPasteboard(),
+                      let primary = invite.primaryAddress else { return }
+                pastedInvite = invite
+                host = primary
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }

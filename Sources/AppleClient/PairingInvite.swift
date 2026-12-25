@@ -22,6 +22,23 @@ enum PairingInvite {
         PairingInviteCodec.parse(text)
     }
 
+    static func parseClipboard(_ text: String) -> PairingInvitePayload? {
+        PairingInviteCodec.parseClipboard(text)
+    }
+
+    /// Reads the system clipboard and returns a validated host/invite payload if present.
+    @MainActor static func readValidFromPasteboard() -> PairingInvitePayload? {
+        #if os(macOS)
+        guard changeCount != copiedHere,
+              let text = NSPasteboard.general.string(forType: .string) else { return nil }
+        return parseClipboard(text)
+        #else
+        guard UIPasteboard.general.hasStrings,
+              let text = UIPasteboard.general.string else { return nil }
+        return parseClipboard(text)
+        #endif
+    }
+
     static func code(in text: String) -> String? {
         PairingInviteCodec.parse(text).code
     }
