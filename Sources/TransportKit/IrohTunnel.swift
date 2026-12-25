@@ -31,11 +31,15 @@ public enum IrohRelayPolicy {
     public static let hkRelativeRatio: Double = 0.65
 
     /// Chooses the endpoint's relay set from measured HTTP `/ping` RTTs (in ms).
+    /// When `isFakeIPProxied` is true (e.g. Clash/Surge/Shadowrocket Fake-IP TUN on `198.18.0.0/15`), measured RTTs
+    /// reflect the user's proxy node rather than direct geography, so HK is preserved alongside n0 (`.n0WithHK`)
+    /// whenever HK is reachable or both probes fail.
     public static func select(
         customRelayURL: URL?,
         n0RTTsMs: [Double],
         hkRTTMs: Double?,
-        hkRelayURL: URL = Self.hkRelayURL
+        hkRelayURL: URL = Self.hkRelayURL,
+        isFakeIPProxied: Bool = false
     ) -> IrohRelaySelection {
         if let customRelayURL { return .customOnly(customRelayURL) }
 
@@ -51,6 +55,9 @@ public enum IrohRelayPolicy {
         case (.some, nil):
             return .n0Only
         case let (.some(n0), .some(h)):
+            if isFakeIPProxied {
+                return .n0WithHK(hkRelayURL)
+            }
             if n0 <= n0FastThresholdMs {
                 return .n0Only
             }
@@ -59,6 +66,51 @@ public enum IrohRelayPolicy {
             }
             return .n0Only
         }
+    }
+
+    /// Returns true if `address` is in RFC 2544 `198.18.0.0/15` (the Fake-IP range used by Clash/mihomo,
+    /// Surge, Shadowrocket, Sing-box, Stash, and Loon TUN proxies), including IPv4-mapped IPv6 (`::ffff:198.18.x.x`).
+    public static func isFakeIP(_ address: String?) -> Bool {
+        guard var raw = address?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return false }
+        if raw.hasPrefix("["), let close = raw.firstIndex(of: "]") {
+            raw = String(raw[raw.index(after: raw.startIndex)..<close])
+        }
+        if let pct = raw.firstIndex(of: "%") {
+            raw = String(raw[..<pct])
+        }
+        let lower = raw.lowercased()
+        if lower.hasPrefix("::ffff:") {
+            raw = String(raw.dropFirst("::ffff:".count))
+        } else if raw.filter({ $0 == ":" }).count == 1, let colon = raw.lastIndex(of: ":") {
+            // Strip optional IPv4 :port suffix.
+            raw = String(raw[..<colon])
+        }
+        var addr = in_addr()
+        guard inet_pton(AF_INET, raw, &addr) == 1 else { return false }
+        let hostOrder = UInt32(bigEndian: addr.s_addr)
+        return (hostOrder & 0xFFFE_0000) == 0xC612_0000
+    }
+
+    /// True when the OS currently has an active non-loopback interface assigned an RFC 2544 `198.18.0.0/15`
+    /// Fake-IP TUN address (e.g. Clash/mihomo `utun*` `198.18.0.1`).
+    public static func hasFakeIPInterface() -> Bool {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return false }
+        defer { freeifaddrs(ifaddr) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0 && (flags & IFF_LOOPBACK) == 0
+            if isUp, let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(decoding: host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                    if isFakeIP(ip) { return true }
+                }
+            }
+            ptr = current.pointee.ifa_next
+        }
+        return false
     }
 
     /// Initial `EndpointAddr.relayUrl` hint to use when dialling a peer.
@@ -217,6 +269,7 @@ public final class IrohTunnel: @unchecked Sendable {
     private var currentHomeRelayURL: String?
     private var homeRelayChangedHandler: (@Sendable (String?) -> Void)?
     private var relayHintsByEndpointID: [String: String] = [:]
+    private var cachedPathByEndpointID: [String: IrohPathInfo] = [:]
     private var incomingByLoopback: [String: IncomingPeerEntry] = [:]
     private var servedPorts: Set<UInt16> = []
     private var proxies: [UInt16: DispatchSourceRead] = [:]
@@ -289,6 +342,7 @@ public final class IrohTunnel: @unchecked Sendable {
                 let p = Array(proxies.values)
                 proxies = [:]
                 currentHomeRelayURL = nil
+                cachedPathByEndpointID = [:]
                 incomingByLoopback = [:]
                 return (t, w, m, p)
             }
@@ -458,6 +512,7 @@ public final class IrohTunnel: @unchecked Sendable {
         let rebound = lock.withLock { () -> Bool in
             reevaluateTask?.cancel()
             reevaluateTask = nil
+            cachedPathByEndpointID = [:]
             guard let old = endpointTask else { return false }
             endpointTask = Task {
                 await peers.reset()
@@ -561,10 +616,24 @@ public final class IrohTunnel: @unchecked Sendable {
         lock.withLock { proxies.removeValue(forKey: localPort) }?.cancel()
     }
 
+    /// Last known selected path (Direct vs Relay) for a dialled peer, readable synchronously by route racers.
+    public func cachedPath(to endpointID: String) -> IrohPathInfo? {
+        lock.withLock { cachedPathByEndpointID[endpointID] }
+    }
+
+    private func updateCachedPath(_ info: IrohPathInfo?, for endpointID: String) {
+        lock.withLock { cachedPathByEndpointID[endpointID] = info }
+    }
+
     /// How the connection to a Mac runs right now: `direct` or `relay`, with its round trip.
     public func path(to endpointID: String) async -> (relayed: Bool, rttMs: UInt64)? {
-        guard let connection = await peers.established(endpointID),
-              let selected = connection.paths().first(where: \.isSelected) else { return nil }
+        guard let connection = await peers.established(endpointID) else {
+            updateCachedPath(nil, for: endpointID)
+            return nil
+        }
+        let info = IrohPathInfo.classify(paths: connection.paths())
+        updateCachedPath(info, for: endpointID)
+        guard let selected = connection.paths().first(where: \.isSelected) else { return nil }
         return (selected.isRelay, selected.rttMs)
     }
 
@@ -584,6 +653,7 @@ public final class IrohTunnel: @unchecked Sendable {
                     localSelection: selection
                 )
                 connection = dialled
+                updateCachedPath(IrohPathInfo.classify(paths: dialled.paths()), for: endpointID)
                 if let discoveredRelay = await ep.remoteAddr(id: dialled.remoteId())?.relayUrl() {
                     rememberRelayHint(discoveredRelay, for: endpointID)
                 }
@@ -603,7 +673,10 @@ public final class IrohTunnel: @unchecked Sendable {
                 return
             } catch {
                 irohLog.error("iroh dial \(endpointID.prefix(10), privacy: .public):\(port) failed: \(error.localizedDescription, privacy: .public)")
-                if attempt == 0, let connection { await peers.drop(connection, of: endpointID) }
+                if attempt == 0, let connection {
+                    await peers.drop(connection, of: endpointID)
+                    updateCachedPath(nil, for: endpointID)
+                }
             }
         }
         close(client)
@@ -719,10 +792,12 @@ private enum RelayProbe {
     private struct Sample: Sendable {
         let isHK: Bool
         let rttMs: Double?
+        let isFakeIP: Bool
     }
 
     /// Probes n0's runtime production relays and HK in parallel (`GET /ping`), exiting early as soon as a fast n0
-    /// relay answers so US/EU/fast-APAC startup adds only ~25–80 ms.
+    /// relay answers so US/EU/fast-APAC startup adds only ~25–80 ms. When a Fake-IP TUN proxy (`198.18.0.0/15`,
+    /// e.g. Clash/Surge/Shadowrocket) intercepts DNS/routing, proxy-distorted n0 RTTs are never allowed to strip HK.
     static func selectRelays(hkRelayURL: URL) async -> IrohRelaySelection {
         let n0URLs = IrohRelayPolicy.n0ProductionRelayConfigs().map(\.url)
         let targets: [(url: URL, isHK: Bool)] = n0URLs.compactMap { raw in
@@ -730,6 +805,8 @@ private enum RelayProbe {
         } + (IrohRelayPolicy.probeURL(for: hkRelayURL.absoluteString).map { [($0, true)] } ?? [])
 
         guard !targets.isEmpty else { return .n0WithHK(hkRelayURL) }
+
+        let initialFakeIP = IrohRelayPolicy.hasFakeIPInterface()
 
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
@@ -746,18 +823,26 @@ private enum RelayProbe {
         return await withTaskGroup(of: Sample.self) { group in
             for target in targets {
                 group.addTask {
-                    let rtt = await probe(url: target.url, session: session, collector: collector)
-                    return Sample(isHK: target.isHK, rttMs: rtt)
+                    let result = await probe(url: target.url, session: session, collector: collector)
+                    return Sample(isHK: target.isHK, rttMs: result.rttMs, isFakeIP: result.isFakeIP)
                 }
             }
 
             var n0RTTs: [Double] = []
             var hkRTT: Double?
+            var sawFakeIP = initialFakeIP
             var graceTask: Task<Void, Never>?
 
             for await sample in group {
+                if sample.isFakeIP { sawFakeIP = true }
                 if sample.isHK {
                     hkRTT = sample.rttMs
+                    // If Fake-IP TUN is active and we already have both HK and an n0 sample, we can finish early.
+                    if sawFakeIP, hkRTT != nil, !n0RTTs.isEmpty {
+                        graceTask?.cancel()
+                        group.cancelAll()
+                        break
+                    }
                     // If HK answered fast while n0 probes may be blackholed, cap how long we wait for n0.
                     if let rtt = sample.rttMs, rtt <= IrohRelayPolicy.n0FastThresholdMs, n0RTTs.isEmpty {
                         graceTask = Task {
@@ -767,7 +852,14 @@ private enum RelayProbe {
                     }
                 } else if let rtt = sample.rttMs {
                     n0RTTs.append(rtt)
-                    if rtt <= IrohRelayPolicy.n0FastThresholdMs {
+                    if sawFakeIP {
+                        // Under Fake-IP TUN, wait for HK instead of early-exiting on a proxy-accelerated n0 probe.
+                        if hkRTT != nil {
+                            graceTask?.cancel()
+                            group.cancelAll()
+                            break
+                        }
+                    } else if rtt <= IrohRelayPolicy.n0FastThresholdMs {
                         graceTask?.cancel()
                         group.cancelAll()
                         return .n0Only
@@ -775,38 +867,53 @@ private enum RelayProbe {
                 }
             }
             graceTask?.cancel()
-            return IrohRelayPolicy.select(
+            let selection = IrohRelayPolicy.select(
                 customRelayURL: nil,
                 n0RTTsMs: n0RTTs,
                 hkRTTMs: hkRTT,
-                hkRelayURL: hkRelayURL
+                hkRelayURL: hkRelayURL,
+                isFakeIPProxied: sawFakeIP
             )
+            if sawFakeIP {
+                irohLog.info("iroh probe detected Fake-IP TUN (198.18.0.0/15); selected \(String(describing: selection), privacy: .public)")
+            }
+            return selection
         }
     }
 
-    private static func probe(url: URL, session: URLSession, collector: ProbeMetricsDelegate) async -> Double? {
+    private static func probe(url: URL, session: URLSession, collector: ProbeMetricsDelegate) async -> (rttMs: Double?, isFakeIP: Bool) {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 1.5
         let startedAt = ContinuousClock.now
         do {
             let (_, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
-            if let measured = collector.takeRTTMs(for: url) {
-                return measured
+            let metrics = collector.takeMetrics(for: url)
+            let isFakeIP = IrohRelayPolicy.isFakeIP(metrics?.remoteAddress)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                return (nil, isFakeIP)
+            }
+            if let measured = metrics?.rttMs {
+                return (measured, isFakeIP)
             }
             let elapsed = ContinuousClock.now - startedAt
             let totalMs = Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
-            return totalMs / 3.0
+            return (totalMs / 3.0, isFakeIP)
         } catch {
-            return nil
+            let metrics = collector.takeMetrics(for: url)
+            return (nil, IrohRelayPolicy.isFakeIP(metrics?.remoteAddress))
         }
     }
 }
 
 private final class ProbeMetricsDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    struct Metrics: Sendable {
+        let rttMs: Double?
+        let remoteAddress: String?
+    }
+
     private let lock = NSLock()
-    private var rttByURL: [URL: Double] = [:]
+    private var metricsByURL: [URL: Metrics] = [:]
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
         guard let url = task.originalRequest?.url, let tx = metrics.transactionMetrics.last else { return }
@@ -818,12 +925,17 @@ private final class ProbeMetricsDelegate: NSObject, URLSessionTaskDelegate, @unc
         } else {
             rttSeconds = nil
         }
-        guard let rttSeconds, rttSeconds.isFinite, rttSeconds >= 0 else { return }
-        lock.withLock { rttByURL[url] = rttSeconds * 1000 }
+        let validRTTMs: Double? = if let rttSeconds, rttSeconds.isFinite, rttSeconds >= 0 {
+            rttSeconds * 1000
+        } else {
+            nil
+        }
+        let entry = Metrics(rttMs: validRTTMs, remoteAddress: tx.remoteAddress)
+        lock.withLock { metricsByURL[url] = entry }
     }
 
-    func takeRTTMs(for url: URL) -> Double? {
-        lock.withLock { rttByURL.removeValue(forKey: url) }
+    func takeMetrics(for url: URL) -> Metrics? {
+        lock.withLock { metricsByURL.removeValue(forKey: url) }
     }
 }
 

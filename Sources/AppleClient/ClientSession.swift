@@ -107,6 +107,7 @@ final class ClientSession {
     @ObservationIgnored private var lastSyncedClipboard: String?
     @ObservationIgnored private var lastPasteboardChangeCount: Int?
     @ObservationIgnored private var activeTarget: MacTarget
+    @ObservationIgnored private var activeTransport: TailnetRoute.Transport?
     @ObservationIgnored var onLearnedMacAddress: (@MainActor (String, String) -> Void)?
     @ObservationIgnored private var isAppActive = true
     #if os(iOS)
@@ -123,7 +124,7 @@ final class ClientSession {
     @ObservationIgnored private var control: ControlSession?
     @ObservationIgnored private var probeTask: Task<Void, Never>?
     @ObservationIgnored private var activeRace: RouteRace?
-    @ObservationIgnored private var pendingProbes: [ObjectIdentifier: (session: ControlSession, proxy: TailnetRoute?, candidate: MacRouteCandidate)] = [:]
+    @ObservationIgnored private var pendingProbes: [ObjectIdentifier: (session: ControlSession, proxy: TailnetRoute?, candidate: MacRouteCandidate, transport: TailnetRoute.Transport?, tier: TailnetRoute.DialSpec.Tier)] = [:]
     /// Set once the host accepts our identity; the control channel is encrypted from then on.
     @ObservationIgnored private var mediaCipher: SessionCipher?
     @ObservationIgnored private var pairingCode: String?
@@ -517,23 +518,72 @@ final class ClientSession {
     }
 
     private static let lanHeadStart: Duration = .milliseconds(350)
+    private static let systemTailscaleHeadStart: Duration = .milliseconds(250)
+    private static let tailscaleHeadStart: Duration = .milliseconds(550)
 
     private func openControlChannel() {
         let candidates = {
             let live = candidatesProvider()
             return live.isEmpty ? [MacRouteCandidate(route: activeRoute, target: activeTarget)] : live
         }()
-        let race = RouteRace(totalCandidates: candidates.count)
-        activeRace = race
-        let hasLAN = candidates.contains { $0.route == .lan || $0.route == .usb }
+        let specs = TailnetRoute.planDialSpecs(for: candidates)
+        guard !specs.isEmpty else {
+            allProbesFailed(reason: "No route available")
+            return
+        }
+        let allTiers: [TailnetRoute.DialSpec.Tier] = [.lan, .directOverlay, .embeddedOverlay, .relayFallback]
+        let orderedTiers: [(tier: TailnetRoute.DialSpec.Tier, specs: [TailnetRoute.DialSpec])] = allTiers.compactMap { tier in
+            let matching = specs.filter { $0.tier == tier }
+            return matching.isEmpty ? nil : (tier, matching)
+        }
 
-        let launchCandidate: (MacRouteCandidate) -> Void = { [weak self] candidate in
-            guard let self, self.activeRace === race, !race.hasWinner else { return }
+        let race = RouteRace(totalCandidates: specs.count)
+        activeRace = race
+
+        @MainActor
+        final class TierState {
+            var remaining: [TailnetRoute.DialSpec.Tier: Int] = [:]
+            var launched: [TailnetRoute.DialSpec.Tier] = []
+            var nextIndex = 0
+            var launchNext: (@MainActor () -> Void)?
+
+            var hasRemainingLaunched: Bool {
+                launched.contains { (remaining[$0] ?? 0) > 0 }
+            }
+
+            func advanceIfExhausted(totalTiers: Int, race: RouteRace, cancelTimer: () -> Void) {
+                guard !race.hasWinner, nextIndex < totalTiers, !hasRemainingLaunched else { return }
+                cancelTimer()
+                launchNext?()
+            }
+        }
+        let tierState = TierState()
+
+        func headStart(from previous: TailnetRoute.DialSpec.Tier, to next: TailnetRoute.DialSpec.Tier) -> Duration {
+            if previous == .lan { return Self.lanHeadStart }
+            if next == .relayFallback { return Self.tailscaleHeadStart }
+            if previous == .directOverlay && next == .embeddedOverlay { return Self.systemTailscaleHeadStart }
+            return Self.lanHeadStart
+        }
+
+        func launchSpec(_ spec: TailnetRoute.DialSpec) {
+            guard activeRace === race, !race.hasWinner else { return }
             let proxy: TailnetRoute?
             let session: ControlSession
-            switch candidate.target {
+            switch spec.candidate.target {
             case let .address(host, controlPort):
-                let route = TailnetRoute.resolve(host: host, port: controlPort)
+                guard let route = spec.transport.flatMap({ TailnetRoute.open(host: host, port: controlPort, using: $0) }) else {
+                    tierState.remaining[spec.tier, default: 1] -= 1
+                    if race.markClosedWithoutSession() == .allFailed {
+                        allProbesFailed(reason: nil)
+                    } else {
+                        tierState.advanceIfExhausted(totalTiers: orderedTiers.count, race: race) {
+                            probeTask?.cancel()
+                            probeTask = nil
+                        }
+                    }
+                    return
+                }
                 proxy = route
                 session = ControlClient.connect(host: route.host, port: route.port)
             case let .service(endpoint):
@@ -541,12 +591,18 @@ final class ClientSession {
                 session = ControlClient.connect(endpoint: endpoint)
             }
             let sessionID = ObjectIdentifier(session)
-            self.pendingProbes[sessionID] = (session: session, proxy: proxy, candidate: candidate)
+            pendingProbes[sessionID] = (
+                session: session,
+                proxy: proxy,
+                candidate: spec.candidate,
+                transport: proxy?.transport ?? spec.transport,
+                tier: spec.tier
+            )
             let auth = ClientAuth(
                 session: session,
                 clientName: Self.clientName,
-                pairingCode: self.pairingCode,
-                requestApproval: self.pairingCode == nil
+                pairingCode: pairingCode,
+                requestApproval: pairingCode == nil
             )
             session.start(
                 onMessage: { [weak self] message in
@@ -565,7 +621,7 @@ final class ClientSession {
                         }
                         if let hostID, let hostName {
                             if self.resolvedHostID != hostID { self.resolvedHostID = hostID }
-                            self.onResolvedIdentity?(hostID, hostName, candidate.target)
+                            self.onResolvedIdentity?(hostID, hostName, spec.candidate.target)
                         }
                         guard let control = self.control, ObjectIdentifier(control) == sessionID else { return }
                         self.handle(step)
@@ -578,6 +634,7 @@ final class ClientSession {
                         guard let self, self.activeRace === race else { return }
                         if let entry = self.pendingProbes.removeValue(forKey: sessionID) {
                             entry.proxy?.close()
+                            tierState.remaining[entry.tier, default: 1] -= 1
                         }
                         switch outcome {
                         case .winnerClosed:
@@ -585,31 +642,37 @@ final class ClientSession {
                         case .allFailed:
                             self.allProbesFailed(reason: reason)
                         case .loserClosed:
-                            break
+                            tierState.advanceIfExhausted(totalTiers: orderedTiers.count, race: race) {
+                                self.probeTask?.cancel()
+                                self.probeTask = nil
+                            }
                         }
                     }
                 }
             )
         }
 
-        // Start LAN (or immediate single/Tailscale/iroh) candidates at t = 0; delay Tailscale and iroh 350ms when LAN exists.
-        var delayed: [MacRouteCandidate] = []
-        for candidate in candidates {
-            if hasLAN && candidate.route.yieldsToLAN {
-                delayed.append(candidate)
-            } else {
-                launchCandidate(candidate)
+        tierState.launchNext = { [weak self, weak tierState] in
+            guard let self, let tierState, self.activeRace === race, !race.hasWinner, tierState.nextIndex < orderedTiers.count else { return }
+            let group = orderedTiers[tierState.nextIndex]
+            tierState.nextIndex += 1
+            tierState.launched.append(group.tier)
+            tierState.remaining[group.tier] = group.specs.count
+            for spec in group.specs {
+                launchSpec(spec)
             }
-        }
-        if !delayed.isEmpty {
-            probeTask = Task { [weak self] in
-                try? await Task.sleep(for: Self.lanHeadStart)
+            guard self.activeRace === race, !race.hasWinner, tierState.nextIndex < orderedTiers.count else { return }
+            let nextTier = orderedTiers[tierState.nextIndex].tier
+            let delay = headStart(from: group.tier, to: nextTier)
+            self.probeTask?.cancel()
+            self.probeTask = Task { [weak self, weak tierState] in
+                try? await Task.sleep(for: delay)
                 guard let self, !Task.isCancelled, self.activeRace === race, !race.hasWinner else { return }
-                for candidate in delayed {
-                    launchCandidate(candidate)
-                }
+                tierState?.launchNext?()
             }
         }
+
+        tierState.launchNext?()
     }
 
     private func promoteWinningProbe(_ winnerID: ObjectIdentifier) {
@@ -619,6 +682,7 @@ final class ClientSession {
             control = winner.session
             activeTarget = winner.candidate.target
             activeRoute = winner.candidate.route
+            activeTransport = winner.transport
             if let proxy = winner.proxy {
                 proxies.track(proxy)
             }
@@ -824,7 +888,7 @@ final class ClientSession {
         case .service: control?.remoteHostString
         }
         guard let host else { return }
-        let route = TailnetRoute.resolve(host: host, port: port)
+        let route = TailnetRoute.resolve(host: host, port: port, using: activeTransport)
         proxies.track(route)
         let client = MediaStreamClient(host: route.host, port: route.port, cipher: mediaCipher)
         mediaClient = client
@@ -878,6 +942,7 @@ final class ClientSession {
         control?.close()
         mediaClient?.stop()
         mediaClient = nil
+        activeTransport = nil
         proxies.closeAll()
         audioPlayer.stop()
         mediaCipher = nil
@@ -1056,6 +1121,14 @@ private final class RouteRace: @unchecked Sendable {
             if let existing = winnerID {
                 return existing == id ? .winnerClosed : .loserClosed
             }
+            closedBeforeWin += 1
+            return closedBeforeWin >= totalCandidates ? .allFailed : .loserClosed
+        }
+    }
+
+    func markClosedWithoutSession() -> CloseOutcome {
+        lock.withLock {
+            if winnerID != nil { return .loserClosed }
             closedBeforeWin += 1
             return closedBeforeWin >= totalCandidates ? .allFailed : .loserClosed
         }

@@ -556,8 +556,8 @@ final class MacDirectory {
         switch route {
         case .usb: 0
         case .lan: 1
-        case .iroh: 2
-        case .tailscale: 3
+        case .tailscale: 2
+        case .iroh: 3
         case .direct: 4
         }
     }

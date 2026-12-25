@@ -47,7 +47,6 @@ final class PreviewFetcher {
 
     private nonisolated static let maxWidth = 960
     private nonisolated static let timeout: Duration = .seconds(3)
-    private nonisolated static let lanHeadStart: Duration = .milliseconds(350)
 
     init() {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -161,23 +160,23 @@ final class PreviewFetcher {
         case unreachable
     }
 
-    /// Happy Eyeballs route race: LAN starts immediately, Tailscale starts after a 350ms head-start
-    /// (or immediately when no LAN candidate exists). First reachable route wins and cancels the rest.
+    /// Tiered Happy Eyeballs route race: LAN starts first, then System Tailscale, then Embedded `tsnet` (if both
+    /// are active), then relayed/unverified `iroh`. Delayed tiers never open proxies unless they actually fire.
     private static func probeBestRoute(candidates: [MacRouteCandidate]) async -> PreviewResult {
-        guard !candidates.isEmpty else { return .unreachable }
-        if candidates.count == 1 {
-            return await requestPreview(from: candidates[0])
+        let specs = TailnetRoute.planDialSpecs(for: candidates)
+        guard !specs.isEmpty else { return .unreachable }
+        if specs.count == 1 {
+            return await requestPreview(from: specs[0])
         }
-        let hasLAN = candidates.contains { $0.route == .lan || $0.route == .usb }
+        let scheduled = TailnetRoute.DialSpec.scheduled(specs)
         return await withTaskGroup(of: PreviewResult.self) { group in
-            for (index, candidate) in candidates.enumerated() {
-                let delay: Duration = (hasLAN && candidate.route.yieldsToLAN) ? lanHeadStart : .milliseconds(index * 40)
+            for item in scheduled {
                 group.addTask {
-                    if delay > .zero {
-                        try? await Task.sleep(for: delay)
+                    if item.delayMs > 0 {
+                        try? await Task.sleep(for: .milliseconds(item.delayMs))
                         if Task.isCancelled { return .unreachable }
                     }
-                    return await requestPreview(from: candidate)
+                    return await requestPreview(from: item.spec)
                 }
             }
             var fallback: PreviewResult = .unreachable
@@ -189,7 +188,7 @@ final class PreviewFetcher {
                 case .pairingRequired:
                     // Keep racing briefly only if another route might auto-trust; otherwise take it immediately.
                     fallback = result
-                    if candidates.count == 1 {
+                    if specs.count == 1 {
                         group.cancelAll()
                         return result
                     }
@@ -203,13 +202,16 @@ final class PreviewFetcher {
 
     /// Opens a short-lived control connection, authenticates silently (trusted key or iCloud/Tailscale auto-trust,
     /// never pops a Host approval dialog), then asks for one encrypted `previewFrame`.
-    private static func requestPreview(from candidate: MacRouteCandidate) async -> PreviewResult {
+    private static func requestPreview(from spec: TailnetRoute.DialSpec) async -> PreviewResult {
         guard !Task.isCancelled else { return .unreachable }
+        let candidate = spec.candidate
         let proxy: TailnetRoute?
         let session: ControlSession
         switch candidate.target {
         case let .address(host, port):
-            let route = TailnetRoute.resolve(host: host, port: port)
+            guard let route = spec.transport.flatMap({ TailnetRoute.open(host: host, port: port, using: $0) }) else {
+                return .unreachable
+            }
             proxy = route
             session = ControlClient.connect(host: route.host, port: route.port)
         case let .service(endpoint):

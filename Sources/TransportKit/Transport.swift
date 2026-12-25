@@ -57,6 +57,54 @@ public enum ConnectionRoute: String, Codable, Sendable {
     public var yieldsToLAN: Bool { self == .tailscale || self == .iroh }
 }
 
+/// Pure, unit-testable transport selection policy coordinating System Tailscale, Embedded `tsnet`, and `iroh`
+/// so Clash/Surge/Shadowrocket TUN proxies never trap System Tailscale behind `tsnet` or let relayed `iroh`
+/// overshadow a working Tailscale path.
+public enum RouteDialPolicy {
+    public enum TailscaleTransport: Hashable, Sendable {
+        /// Direct OS socket routed through the system Tailscale `utun` (bypasses Clash TUN via kernel route + `IP_BOUND_IF`).
+        case system
+        /// Userspace WireGuard forwarder inside Neosei (`tsnet`), used when system Tailscale is absent or on a separate tailnet.
+        case embedded
+    }
+
+    /// Ordered Tailscale transports to try for a Tailscale host (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, or `.ts.net`).
+    /// Never lets `EmbeddedTailscale` shadow an active system Tailscale interface.
+    public static func tailscaleTransports(
+        hasSystemInterface: Bool,
+        embeddedRunning: Bool,
+        embeddedHasPeer: Bool,
+        embeddedPeersLoaded: Bool
+    ) -> [TailscaleTransport] {
+        if hasSystemInterface {
+            // System Tailscale always goes first; also race embedded tsnet only when it is running and either
+            // explicitly knows this peer (e.g. separate tailnet) or hasn't finished its first peer list poll yet.
+            if embeddedRunning && (embeddedHasPeer || !embeddedPeersLoaded) {
+                return [.system, .embedded]
+            }
+            return [.system]
+        }
+        if embeddedRunning {
+            return [.embedded]
+        }
+        return [.system]
+    }
+
+    /// Whether an `iroh` candidate should yield a brief head-start to `.tailscale` candidates during Happy Eyeballs.
+    /// - Zero delay when no Tailscale stack is active locally or no Tailscale candidate exists.
+    /// - Zero delay when `iroh` is already confirmed Direct (non-relayed) to this Mac.
+    /// - Yields when `iroh` is unknown or Relayed while a local Tailscale stack can reach a Tailscale candidate.
+    public static func shouldYieldIrohToTailscale(
+        hasTailscaleCandidate: Bool,
+        hasLocalTailscaleStack: Bool,
+        cachedIrohPath: IrohPathInfo?
+    ) -> Bool {
+        guard hasTailscaleCandidate, hasLocalTailscaleStack else { return false }
+        if let cachedIrohPath, !cachedIrohPath.isRelayed { return false }
+        return true
+    }
+}
+
 public struct DiscoveredHost: Identifiable, Hashable, Sendable {
     public let id: String
     public let name: String

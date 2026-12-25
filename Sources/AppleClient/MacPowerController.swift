@@ -55,7 +55,6 @@ final class MacPowerController {
     private static let vaultService = "com.jerrychaox.neosei.mac-unlock"
     private static let vaultIndexKey = "neosei.biometricVaultHostIDs"
     private nonisolated static let timeout: Duration = .seconds(3)
-    private nonisolated static let lanHeadStart: Duration = .milliseconds(350)
 
     private init() {
         savedHostIDs = Set(UserDefaults.standard.stringArray(forKey: Self.vaultIndexKey) ?? [])
@@ -353,17 +352,21 @@ final class MacPowerController {
         }
     }
 
-    /// Happy Eyeballs route race, as in `PreviewFetcher`: LAN dials first, Tailscale and iroh after a head start.
-    /// Only the winner is returned, so an action is never delivered over two routes.
+    /// Tiered Happy Eyeballs route race, as in `PreviewFetcher`: LAN dials first, then System Tailscale,
+    /// then Embedded `tsnet`, then relayed/unverified `iroh`. Only the winner is returned, so an action is
+    /// never delivered over two routes.
     private static func firstTrustedChannel(among candidates: [MacRouteCandidate]) async -> TrustedChannel? {
-        let hasLAN = candidates.contains { $0.route == .lan || $0.route == .usb }
+        let specs = TailnetRoute.planDialSpecs(for: candidates)
+        guard !specs.isEmpty else { return nil }
+        let scheduled = TailnetRoute.DialSpec.scheduled(specs)
         return await withTaskGroup(of: TrustedChannel?.self) { group in
-            for (index, candidate) in candidates.enumerated() {
-                let delay: Duration = (hasLAN && candidate.route.yieldsToLAN) ? lanHeadStart : .milliseconds(index * 40)
+            for item in scheduled {
                 group.addTask {
-                    try? await Task.sleep(for: delay)
-                    if Task.isCancelled { return nil }
-                    return await openTrustedChannel(to: candidate)
+                    if item.delayMs > 0 {
+                        try? await Task.sleep(for: .milliseconds(item.delayMs))
+                        if Task.isCancelled { return nil }
+                    }
+                    return await openTrustedChannel(to: item.spec)
                 }
             }
             var winner: TrustedChannel?
@@ -381,12 +384,14 @@ final class MacPowerController {
     }
 
     /// Authenticates silently (trusted key or auto-trust; never pops an approval dialog on the Mac).
-    private static func openTrustedChannel(to candidate: MacRouteCandidate) async -> TrustedChannel? {
+    private static func openTrustedChannel(to spec: TailnetRoute.DialSpec) async -> TrustedChannel? {
         let proxy: TailnetRoute?
         let session: ControlSession
-        switch candidate.target {
+        switch spec.candidate.target {
         case let .address(host, port):
-            let route = TailnetRoute.resolve(host: host, port: port)
+            guard let route = spec.transport.flatMap({ TailnetRoute.open(host: host, port: port, using: $0) }) else {
+                return nil
+            }
             proxy = route
             session = ControlClient.connect(host: route.host, port: route.port)
         case let .service(endpoint):

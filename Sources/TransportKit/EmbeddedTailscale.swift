@@ -1,4 +1,5 @@
 import CNeoseiTailscale
+import Darwin
 import Foundation
 import Observation
 import SharedCore
@@ -122,6 +123,68 @@ public final class EmbeddedTailscale {
             return true
         }
         return false
+    }
+
+    /// Active system Tailscale IPv4 addresses bound to OS interfaces (e.g. macOS/iOS Tailscale VPN `utun*`).
+    public nonisolated static func systemTailscaleIPv4s() -> [String] {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
+        defer { freeifaddrs(ifaddr) }
+        var ips: [String] = []
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0 && (flags & IFF_LOOPBACK) == 0
+            if isUp, let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET),
+               let ip = numericHost(addr), isTailscaleAddress(ip), !ips.contains(ip) {
+                ips.append(ip)
+            }
+            ptr = current.pointee.ifa_next
+        }
+        return ips
+    }
+
+    /// True when the OS currently has an active system Tailscale interface (IPv4 `100.64.0.0/10` or IPv6 `fd7a:115c:a1e0::/48`).
+    public nonisolated static func hasSystemTailscaleInterface() -> Bool {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return false }
+        defer { freeifaddrs(ifaddr) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0 && (flags & IFF_LOOPBACK) == 0
+            if isUp, let addr = current.pointee.ifa_addr {
+                let family = addr.pointee.sa_family
+                if (family == UInt8(AF_INET) || family == UInt8(AF_INET6)),
+                   let raw = numericHost(addr) {
+                    let ip = raw.split(separator: "%", maxSplits: 1).first.map(String.init) ?? raw
+                    if isTailscaleAddress(ip) {
+                        return true
+                    }
+                }
+            }
+            ptr = current.pointee.ifa_next
+        }
+        return false
+    }
+
+    /// True if `host` matches a known peer IP or DNS name on the embedded `tsnet` tailnet.
+    public func hasPeer(forHost host: String) -> Bool {
+        let normalized = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !normalized.isEmpty else { return false }
+        return peers.contains { peer in
+            if peer.ip.lowercased() == normalized { return true }
+            let dns = peer.dnsName.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return !dns.isEmpty && dns == normalized
+        }
+    }
+
+    private nonisolated static func numericHost(_ addr: UnsafePointer<sockaddr>) -> String? {
+        var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { return nil }
+        return String(decoding: host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
 
     /// Returns true if `host` is a private LAN address (RFC 1918, `.local`, link-local, or loopback).

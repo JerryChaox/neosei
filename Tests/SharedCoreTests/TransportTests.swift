@@ -550,3 +550,107 @@ private final class LockedBox<T: Sendable>: @unchecked Sendable {
     tunnel.setEnabled(true)
     #expect(IrohTunnel.isEnabled)
 }
+
+// MARK: - Clash Fake-IP & System/Embedded Tailscale Route Policy
+
+@Test func irohFakeIPDetectionCoversRFC2544AndMappedV6() {
+    #expect(IrohRelayPolicy.isFakeIP("198.18.0.1"))
+    #expect(IrohRelayPolicy.isFakeIP("198.18.10.167"))
+    #expect(IrohRelayPolicy.isFakeIP("198.19.255.254"))
+    #expect(IrohRelayPolicy.isFakeIP("198.18.11.16:443"))
+    #expect(IrohRelayPolicy.isFakeIP("::ffff:198.18.0.1"))
+    #expect(IrohRelayPolicy.isFakeIP("[::ffff:198.19.1.2]:443"))
+
+    #expect(!IrohRelayPolicy.isFakeIP("198.17.255.255"))
+    #expect(!IrohRelayPolicy.isFakeIP("198.20.0.1"))
+    #expect(!IrohRelayPolicy.isFakeIP("100.75.204.89"))
+    #expect(!IrohRelayPolicy.isFakeIP("192.168.1.22"))
+    #expect(!IrohRelayPolicy.isFakeIP("1.1.1.1"))
+    #expect(!IrohRelayPolicy.isFakeIP(nil))
+    #expect(!IrohRelayPolicy.isFakeIP(""))
+}
+
+@Test func irohRelayPolicyPreservesHKUnderFakeIPTUNWithoutAffectingDirectUsers() {
+    let hk = IrohRelayPolicy.hkRelayURL
+    let custom = URL(string: "https://relay.selfhosted.example")!
+
+    // Under Clash/Surge Fake-IP TUN, proxy-distorted n0 RTTs (even < 90ms or faster than HK) must NOT strip HK.
+    #expect(IrohRelayPolicy.select(customRelayURL: nil, n0RTTsMs: [25, 60], hkRTTMs: 120, isFakeIPProxied: true) == .n0WithHK(hk))
+    #expect(IrohRelayPolicy.select(customRelayURL: nil, n0RTTsMs: [620, 730], hkRTTMs: 970, isFakeIPProxied: true) == .n0WithHK(hk))
+    #expect(IrohRelayPolicy.select(customRelayURL: nil, n0RTTsMs: [], hkRTTMs: 120, isFakeIPProxied: true) == .hkOnly(hk))
+    #expect(IrohRelayPolicy.select(customRelayURL: nil, n0RTTsMs: [], hkRTTMs: nil, isFakeIPProxied: true) == .n0WithHK(hk))
+    // If HK explicitly failed while n0 succeeded, still fall back to n0Only.
+    #expect(IrohRelayPolicy.select(customRelayURL: nil, n0RTTsMs: [120], hkRTTMs: nil, isFakeIPProxied: true) == .n0Only)
+    // Custom relay still wins unconditionally.
+    #expect(IrohRelayPolicy.select(customRelayURL: custom, n0RTTsMs: [25], hkRTTMs: 120, isFakeIPProxied: true) == .customOnly(custom))
+
+    // Non-Fake-IP global users remain strictly .n0Only with zero HK traffic.
+    #expect(IrohRelayPolicy.select(customRelayURL: nil, n0RTTsMs: [25, 60], hkRTTMs: 120, isFakeIPProxied: false) == .n0Only)
+}
+
+@Test func routeDialPolicyPreventsEmbeddedTsnetFromShadowingSystemTailscale() {
+    // Both System Tailscale and Embedded tsnet running, target NOT in embedded peers (e.g. shared to system node only):
+    // must dial System Tailscale directly, never trapped in tsnet.
+    #expect(
+        RouteDialPolicy.tailscaleTransports(
+            hasSystemInterface: true,
+            embeddedRunning: true,
+            embeddedHasPeer: false,
+            embeddedPeersLoaded: true
+        ) == [.system]
+    )
+
+    // Both running and target IS in embedded peers (or peer list not loaded yet): System Tailscale first, embedded second.
+    #expect(
+        RouteDialPolicy.tailscaleTransports(
+            hasSystemInterface: true,
+            embeddedRunning: true,
+            embeddedHasPeer: true,
+            embeddedPeersLoaded: true
+        ) == [.system, .embedded]
+    )
+    #expect(
+        RouteDialPolicy.tailscaleTransports(
+            hasSystemInterface: true,
+            embeddedRunning: true,
+            embeddedHasPeer: false,
+            embeddedPeersLoaded: false
+        ) == [.system, .embedded]
+    )
+
+    // iOS with Clash holding the VPN slot (no system Tailscale interface, embedded running): use embedded tsnet.
+    #expect(
+        RouteDialPolicy.tailscaleTransports(
+            hasSystemInterface: false,
+            embeddedRunning: true,
+            embeddedHasPeer: false,
+            embeddedPeersLoaded: true
+        ) == [.embedded]
+    )
+
+    // Neither embedded nor system interface detected: fall back to direct OS dial.
+    #expect(
+        RouteDialPolicy.tailscaleTransports(
+            hasSystemInterface: false,
+            embeddedRunning: false,
+            embeddedHasPeer: false,
+            embeddedPeersLoaded: false
+        ) == [.system]
+    )
+}
+
+@Test func routeDialPolicyYieldsRelayedIrohToActiveTailscaleOnlyWhenApplicable() {
+    let relayed = IrohPathInfo(isRelayed: true, rttMs: 320)
+    let direct = IrohPathInfo(isRelayed: false, rttMs: 28)
+
+    // No local Tailscale stack or no Tailscale candidate -> zero delay for iroh.
+    #expect(!RouteDialPolicy.shouldYieldIrohToTailscale(hasTailscaleCandidate: true, hasLocalTailscaleStack: false, cachedIrohPath: relayed))
+    #expect(!RouteDialPolicy.shouldYieldIrohToTailscale(hasTailscaleCandidate: false, hasLocalTailscaleStack: true, cachedIrohPath: relayed))
+
+    // Confirmed Direct iroh -> races alongside Tailscale with zero delay.
+    #expect(!RouteDialPolicy.shouldYieldIrohToTailscale(hasTailscaleCandidate: true, hasLocalTailscaleStack: true, cachedIrohPath: direct))
+
+    // Relayed or unverified iroh with an active Tailscale stack + candidate -> yields head-start to Tailscale.
+    #expect(RouteDialPolicy.shouldYieldIrohToTailscale(hasTailscaleCandidate: true, hasLocalTailscaleStack: true, cachedIrohPath: relayed))
+    #expect(RouteDialPolicy.shouldYieldIrohToTailscale(hasTailscaleCandidate: true, hasLocalTailscaleStack: true, cachedIrohPath: nil))
+}

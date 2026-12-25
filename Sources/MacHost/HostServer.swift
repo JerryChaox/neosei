@@ -331,34 +331,14 @@ final class HostServer {
         hostLog.info("Updated Bonjour TXT ip4=\(lanIPv4 ?? "-", privacy: .public) ts=\(tsHosts.joined(separator: ","), privacy: .public) irohRelay=\(self.irohRelayURL ?? "-", privacy: .public)")
     }
 
-    /// Live Tailscale IPv4 addresses for this Mac (built-in `tsnet` IP first if running, then system Tailscale `utun` IP).
+    /// Live Tailscale IPv4 addresses for this Mac (system Tailscale `utun` IP first so OS WireGuard takes
+    /// precedence over Clash TUN, followed by the built-in `tsnet` IP for iOS/Clash-only clients).
     private func currentTailscaleHosts() -> [String] {
-        var result: [String] = []
-        if let embedded = EmbeddedTailscale.shared.selfIP, !embedded.isEmpty {
+        var result = EmbeddedTailscale.systemTailscaleIPv4s()
+        if let embedded = EmbeddedTailscale.shared.selfIP, !embedded.isEmpty, !result.contains(embedded) {
             result.append(embedded)
         }
-        for ip in Self.systemTailscaleIPv4s() where !result.contains(ip) {
-            result.append(ip)
-        }
         return result
-    }
-
-    private static func systemTailscaleIPv4s() -> [String] {
-        var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
-        defer { freeifaddrs(ifaddr) }
-        var ips: [String] = []
-        var ptr: UnsafeMutablePointer<ifaddrs>? = first
-        while let current = ptr {
-            let flags = Int32(current.pointee.ifa_flags)
-            let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0 && (flags & IFF_LOOPBACK) == 0
-            if isUp, let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET),
-               let ip = Self.numericHost(addr), EmbeddedTailscale.isTailscaleAddress(ip), !ips.contains(ip) {
-                ips.append(ip)
-            }
-            ptr = current.pointee.ifa_next
-        }
-        return ips
     }
 
     private static func numericHost(_ addr: UnsafePointer<sockaddr>) -> String? {
