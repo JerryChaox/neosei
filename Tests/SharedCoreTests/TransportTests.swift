@@ -735,3 +735,56 @@ private final class LockedBox<T: Sendable>: @unchecked Sendable {
     #expect(PairingInviteCodec.parseClipboard("nothex.iroh") == nil)
     #expect(PairingInviteCodec.parseClipboard("check 100.75.204.89 later") == nil)
 }
+
+// MARK: - iCloud Relay-Free Discovery & Direct P2P Hints
+
+@Test func cloudMacAndIrohMacDirectAddressesRemainBackwardCompatible() throws {
+    let cloud = DeviceIdentity.CloudMac(
+        hostID: "host123",
+        name: "Mac mini",
+        lanIPv4: " 192.168.1.60 ",
+        tailscaleHosts: ["100.75.204.89", "", "100.90.72.46"],
+        macAddress: "aa:bb:cc:dd:ee:ff"
+    )
+    let roundTrippedCloud = try JSONDecoder().decode(DeviceIdentity.CloudMac.self, from: JSONEncoder().encode(cloud))
+    #expect(roundTrippedCloud == cloud)
+    #expect(roundTrippedCloud.lanIPv4 == "192.168.1.60")
+    #expect(roundTrippedCloud.tailscaleHosts == ["100.75.204.89", "100.90.72.46"])
+
+    // Legacy IrohMac payload without directAddresses must decode cleanly.
+    let legacyJSON = Data(#"{"hostID":"h1","endpointID":"ep1","name":"Mac","relayURL":"https://relay-hk.neosei.app/"}"#.utf8)
+    let legacy = try JSONDecoder().decode(DeviceIdentity.IrohMac.self, from: legacyJSON)
+    #expect(legacy.hostID == "h1")
+    #expect(legacy.directAddresses == nil)
+
+    // New IrohMac with directAddresses round-trips cleanly.
+    let withDirect = DeviceIdentity.IrohMac(
+        hostID: "h1",
+        endpointID: "ep1",
+        name: "Mac",
+        relayURL: "https://relay-hk.neosei.app/",
+        directAddresses: ["[240e:3b4:1::1]:54321", "116.233.106.147:54321"]
+    )
+    let decoded = try JSONDecoder().decode(DeviceIdentity.IrohMac.self, from: JSONEncoder().encode(withDirect))
+    #expect(decoded == withDirect)
+}
+
+@Test func irohDirectAddressFilterKeepsOnlyPublicRoutableEndpoints() {
+    let filtered = IrohRelayPolicy.filterDirectAddresses([
+        "127.0.0.1:47910",
+        "10.0.0.5:47910",
+        "172.16.0.9:47910",
+        "192.168.1.60:47910",
+        "169.254.1.2:47910",
+        "100.75.204.89:47910",
+        "198.18.0.1:47910",
+        "[::1]:47910",
+        "[fe80::1%en0]:47910",
+        "[fd7a:115c:a1e0::1]:47910",
+        "116.233.106.147:62842",
+        "[240e:3b4:1::1]:54321",
+        "116.233.106.147:62842",
+        "not-a-socket"
+    ])
+    #expect(filtered == ["116.233.106.147:62842", "[240e:3b4:1::1]:54321"])
+}

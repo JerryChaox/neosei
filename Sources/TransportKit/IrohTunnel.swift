@@ -158,6 +158,65 @@ public enum IrohRelayPolicy {
         let map = RelayMode.defaultMode().relayMap()
         return map.urls().compactMap { try? map.get(url: $0) }
     }
+
+    /// Filters raw `EndpointAddr.directAddresses()` (`ip:port` or `[ipv6]:port`) down to globally routable
+    /// public IPv4 / global unicast IPv6 endpoints suitable for cross-network direct P2P probing.
+    /// Excludes RFC 1918 LAN, loopback, link-local, CGNAT/Tailscale (`100.64.0.0/10`), Clash Fake-IP (`198.18.0.0/15`),
+    /// and IPv6 ULA (`fc00::/7`) / link-local (`fe80::/10`).
+    public static func filterDirectAddresses(_ raw: [String]) -> [String] {
+        var result: [String] = []
+        var seen: Set<String> = []
+        for entry in raw {
+            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let host = extractHost(fromSocketAddr: trimmed), isPublicRoutableIP(host) else { continue }
+            let key = trimmed.lowercased()
+            if seen.insert(key).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
+    private static func extractHost(fromSocketAddr addr: String) -> String? {
+        if addr.hasPrefix("[") {
+            guard let close = addr.firstIndex(of: "]") else { return nil }
+            let after = addr.index(after: close)
+            guard after < addr.endIndex, addr[after] == ":" else { return nil }
+            let portStr = addr[addr.index(after: after)...]
+            guard let port = UInt16(portStr), port > 0 else { return nil }
+            let host = String(addr[addr.index(after: addr.startIndex)..<close])
+            return host.split(separator: "%", maxSplits: 1).first.map(String.init)
+        }
+        guard let colon = addr.lastIndex(of: ":") else { return nil }
+        let portStr = addr[addr.index(after: colon)...]
+        guard let port = UInt16(portStr), port > 0 else { return nil }
+        return String(addr[..<colon])
+    }
+
+    private static func isPublicRoutableIP(_ ip: String) -> Bool {
+        var v4 = in_addr()
+        if inet_pton(AF_INET, ip, &v4) == 1 {
+            let n = UInt32(bigEndian: v4.s_addr)
+            let a = (n >> 24) & 0xFF
+            let b = (n >> 16) & 0xFF
+            if a == 0 || a == 10 || a == 127 { return false }
+            if a == 100 && (64...127).contains(b) { return false } // CGNAT / Tailscale
+            if a == 169 && b == 254 { return false } // Link-local
+            if a == 172 && (16...31).contains(b) { return false } // RFC 1918
+            if a == 192 && b == 168 { return false } // RFC 1918
+            if a == 198 && (b == 18 || b == 19) { return false } // Clash/Surge Fake-IP
+            if a >= 224 { return false } // Multicast / reserved
+            return true
+        }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, ip, &v6) == 1 {
+            let bytes = withUnsafeBytes(of: v6) { Array($0) }
+            guard bytes.count == 16 else { return false }
+            // Global unicast IPv6 is 2000::/3 (top 3 bits == 001 -> first byte in 0x20...0x3f).
+            return (bytes[0] & 0xE0) == 0x20
+        }
+        return false
+    }
 }
 
 /// Snapshot of the selected QUIC path for an iroh connection.
@@ -267,8 +326,10 @@ public final class IrohTunnel: @unchecked Sendable {
     private var reevaluateTask: Task<Void, Never>?
     private var activeSelection: IrohRelaySelection = .n0Only
     private var currentHomeRelayURL: String?
+    private var currentDirectAddresses: [String] = []
     private var homeRelayChangedHandler: (@Sendable (String?) -> Void)?
     private var relayHintsByEndpointID: [String: String] = [:]
+    private var directAddressesByEndpointID: [String: [String]] = [:]
     private var cachedPathByEndpointID: [String: IrohPathInfo] = [:]
     private var incomingByLoopback: [String: IncomingPeerEntry] = [:]
     private var servedPorts: Set<UInt16> = []
@@ -282,12 +343,17 @@ public final class IrohTunnel: @unchecked Sendable {
         lock.withLock { currentHomeRelayURL }
     }
 
+    /// Routable public `ip:port` addresses discovered on this local endpoint (e.g. global IPv6 or UPnP-mapped IPv4).
+    public var localDirectAddresses: [String] {
+        lock.withLock { currentDirectAddresses }
+    }
+
     /// The relay routing selection currently active on this endpoint.
     public var relaySelection: IrohRelaySelection {
         lock.withLock { activeSelection }
     }
 
-    /// Invoked whenever this endpoint's home relay URL changes (e.g. coming online or migrating relays).
+    /// Invoked whenever this endpoint's home relay URL or public direct addresses change.
     public var onHomeRelayChanged: (@Sendable (String?) -> Void)? {
         get { lock.withLock { homeRelayChangedHandler } }
         set { lock.withLock { homeRelayChangedHandler = newValue } }
@@ -302,6 +368,19 @@ public final class IrohTunnel: @unchecked Sendable {
 
     public func relayHint(for endpointID: String) -> String? {
         lock.withLock { relayHintsByEndpointID[endpointID] }
+    }
+
+    /// Remembers routable public `ip:port` direct addresses for a remote Mac's `endpointID` so dialling can
+    /// attempt direct P2P UDP immediately on packet 1 alongside relay discovery.
+    public func rememberDirectAddresses(_ addresses: [String]?, for endpointID: String) {
+        guard !endpointID.isEmpty, let addresses else { return }
+        let filtered = IrohRelayPolicy.filterDirectAddresses(addresses)
+        guard !filtered.isEmpty else { return }
+        lock.withLock { directAddressesByEndpointID[endpointID] = filtered }
+    }
+
+    public func directAddresses(for endpointID: String) -> [String] {
+        lock.withLock { directAddressesByEndpointID[endpointID] ?? [] }
     }
 
     /// Binds the endpoint once and returns its id. A Mac keeps one key so it is always dialled at the same id; an
@@ -342,6 +421,7 @@ public final class IrohTunnel: @unchecked Sendable {
                 let p = Array(proxies.values)
                 proxies = [:]
                 currentHomeRelayURL = nil
+                currentDirectAddresses = []
                 cachedPathByEndpointID = [:]
                 incomingByLoopback = [:]
                 return (t, w, m, p)
@@ -385,6 +465,7 @@ public final class IrohTunnel: @unchecked Sendable {
         let oldWatches = lock.withLock { () -> [WatchHandle] in
             activeSelection = selection
             currentHomeRelayURL = nil
+            currentDirectAddresses = []
             defer { endpointWatches = [] }
             return endpointWatches
         }
@@ -395,7 +476,7 @@ public final class IrohTunnel: @unchecked Sendable {
         irohLog.info("iroh endpoint \(endpoint.id(), privacy: .public) bound (relays: \(String(describing: selection), privacy: .public))")
         Task {
             await endpoint.online()
-            self.updateHomeRelay(endpoint.addr().relayUrl())
+            self.updateLocalAddr(endpoint.addr())
         }
         return endpoint
     }
@@ -422,7 +503,7 @@ public final class IrohTunnel: @unchecked Sendable {
 
     private func attachEndpointWatchers(to endpoint: Endpoint) {
         let addrWatch = endpoint.watchAddr(callback: AddrWatcherBridge { [weak self] addr in
-            self?.updateHomeRelay(addr.relayUrl())
+            self?.updateLocalAddr(addr)
         })
         // Use Apple's event-driven NWPathMonitor instead of iroh-ffi's watchNetworkChange
         // (iroh-ffi 1.2.0's spawn_network_change_watch busy-loops and burns ~50-100% of a core while idle).
@@ -451,14 +532,18 @@ public final class IrohTunnel: @unchecked Sendable {
         monitor.start(queue: DispatchQueue(label: "com.jerrychaox.neosei.iroh.netpath", qos: .utility))
     }
 
-    private func updateHomeRelay(_ relayURL: String?) {
-        let normalized = IrohRelayPolicy.normalizedRelayURL(relayURL)
-        let handler: (@Sendable (String?) -> Void)? = lock.withLock {
-            guard normalized != currentHomeRelayURL else { return nil }
+    private func updateLocalAddr(_ addr: EndpointAddr) {
+        let normalized = IrohRelayPolicy.normalizedRelayURL(addr.relayUrl())
+        let direct = IrohRelayPolicy.filterDirectAddresses(addr.directAddresses()).sorted()
+        let (relayChanged, handler): (Bool, (@Sendable (String?) -> Void)?) = lock.withLock {
+            let rChanged = normalized != currentHomeRelayURL
+            let dChanged = direct != currentDirectAddresses
+            guard rChanged || dChanged else { return (false, nil) }
             currentHomeRelayURL = normalized
-            return homeRelayChangedHandler
+            currentDirectAddresses = direct
+            return (rChanged, homeRelayChangedHandler)
         }
-        if let normalized {
+        if relayChanged, let normalized {
             irohLog.info("iroh home relay \(normalized, privacy: .public)")
         }
         handler?(normalized)
@@ -644,12 +729,15 @@ public final class IrohTunnel: @unchecked Sendable {
             var connection: Connection?
             do {
                 let ep = try await endpoint()
-                let (hint, selection) = lock.withLock { (relayHintsByEndpointID[endpointID], activeSelection) }
+                let (hint, directAddrs, selection) = lock.withLock {
+                    (relayHintsByEndpointID[endpointID], directAddressesByEndpointID[endpointID] ?? [], activeSelection)
+                }
                 let dialled = try await peers.connection(
                     to: endpointID,
                     via: ep,
                     customRelayURL: Self.customRelayURL,
                     peerRelayHint: hint,
+                    peerDirectAddresses: directAddrs,
                     localSelection: selection
                 )
                 connection = dialled
@@ -967,6 +1055,7 @@ private actor Peers {
         via endpoint: Endpoint,
         customRelayURL: URL?,
         peerRelayHint: String?,
+        peerDirectAddresses: [String],
         localSelection: IrohRelaySelection
     ) async throws -> Connection {
         if let connection = established(endpointID) { return connection }
@@ -982,7 +1071,7 @@ private actor Peers {
             let connection: Connection
             do {
                 connection = try await endpoint.connect(
-                    addr: EndpointAddr(id: id, relayUrl: initialHint, addresses: []),
+                    addr: EndpointAddr(id: id, relayUrl: initialHint, addresses: peerDirectAddresses),
                     alpn: alpn
                 )
             } catch {
@@ -994,7 +1083,7 @@ private actor Peers {
                 }
                 irohLog.info("iroh dial via hint \(initialHint ?? "-", privacy: .public) failed; falling back to n0 discovery")
                 connection = try await endpoint.connect(
-                    addr: EndpointAddr(id: id, relayUrl: nil, addresses: []),
+                    addr: EndpointAddr(id: id, relayUrl: nil, addresses: peerDirectAddresses),
                     alpn: alpn
                 )
             }

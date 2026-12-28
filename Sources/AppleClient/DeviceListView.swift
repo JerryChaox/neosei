@@ -72,6 +72,8 @@ final class MacDirectory {
     /// Last LAN IPv4 each Mac that trusts this device answered from. Keeps a LAN-only Mac's card (and its Wake)
     /// once it sleeps and drops off Bonjour; never filled for Macs merely seen on a network.
     private var lanHostByHostID: [String: String]
+    /// Macs on this Apple ID discovered via iCloud Keychain (LAN, Tailscale, WoL MAC), independent of Relay.
+    private var cloudMacs: [DeviceIdentity.CloudMac] = []
     /// Macs on this Apple ID, from iCloud Keychain: reachable over iroh from any network.
     private var irohMacs: [DeviceIdentity.IrohMac] = []
     /// iroh endpoint ID + home relay hint learned from `.welcome` or trusted LAN sessions (enables cross-Apple-ID roaming).
@@ -124,6 +126,7 @@ final class MacDirectory {
     func startBrowsing() {
         guard !isBrowsing else { return }
         isBrowsing = true
+        refreshCloudMacs()
         refreshIrohMacs()
         startBonjour()
         pathWatcher.start { [weak self] in
@@ -134,6 +137,8 @@ final class MacDirectory {
     func restartBrowsing() {
         guard isBrowsing else { return }
         browser.stop()
+        refreshCloudMacs()
+        refreshIrohMacs()
         startBonjour()
     }
 
@@ -186,9 +191,24 @@ final class MacDirectory {
             try? await Task.sleep(for: .milliseconds(600))
             guard let self, !Task.isCancelled else { return }
             self.restartBrowsing()
+            self.refreshCloudMacs()
             self.refreshIrohMacs()
             self.networkGeneration &+= 1
             await EmbeddedTailscale.shared.refreshNow()
+        }
+    }
+
+    private func refreshCloudMacs() {
+        Task.detached {
+            let macs = DeviceIdentity.cloudMacs()
+            await MainActor.run {
+                if self.cloudMacs != macs { self.cloudMacs = macs }
+                for mac in macs {
+                    if let macAddress = mac.macAddress {
+                        self.recordMacAddress(macAddress, for: mac.hostID)
+                    }
+                }
+            }
         }
     }
 
@@ -198,6 +218,7 @@ final class MacDirectory {
             let macs = DeviceIdentity.irohMacs()
             for mac in macs {
                 IrohTunnel.shared.rememberRelayHint(mac.relayURL, for: mac.endpointID)
+                IrohTunnel.shared.rememberDirectAddresses(mac.directAddresses, for: mac.endpointID)
             }
             await MainActor.run { if self.irohMacs != macs { self.irohMacs = macs } }
         }
@@ -495,6 +516,30 @@ final class MacDirectory {
                 name: hostNameByID[hostID] ?? host,
                 candidate: MacRouteCandidate(route: .lan, target: .address(host: host, port: NeoseiProtocol.defaultControlPort))
             )
+        }
+
+        // 1b2. Relay-free iCloud Keychain auto-discovery (same Apple ID): LAN + Tailscale routes even when Relay is off.
+        for mac in cloudMacs {
+            if let lanIPv4 = mac.lanIPv4 {
+                merge(
+                    hostID: mac.hostID,
+                    name: mac.name,
+                    candidate: MacRouteCandidate(
+                        route: .lan,
+                        target: .address(host: lanIPv4, port: NeoseiProtocol.defaultControlPort)
+                    )
+                )
+            }
+            for tsHost in mac.tailscaleHosts {
+                merge(
+                    hostID: mac.hostID,
+                    name: mac.name,
+                    candidate: MacRouteCandidate(
+                        route: .tailscale,
+                        target: .address(host: tsHost, port: NeoseiProtocol.defaultControlPort)
+                    )
+                )
+            }
         }
 
         // 1c. Macs reachable over iroh from any network: same Apple ID (iCloud Keychain) plus

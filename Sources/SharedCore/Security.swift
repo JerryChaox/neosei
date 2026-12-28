@@ -94,6 +94,63 @@ public struct DeviceIdentity: Sendable {
         return diff == 0
     }
 
+    // MARK: - iCloud Keychain Auto-Discovery (Relay-free LAN / Tailscale / Wake-on-LAN sync)
+
+    /// Relay-independent reachability record published by a Mac into iCloud Keychain (`com.jerrychaox.neosei.icloud-macs`)
+    /// so devices on the same Apple ID discover it automatically over LAN or Tailscale even when Relay (iroh) is off.
+    public struct CloudMac: Codable, Hashable, Sendable {
+        public let hostID: String
+        public let name: String
+        public let lanIPv4: String?
+        public let tailscaleHosts: [String]
+        public let macAddress: String?
+
+        public init(
+            hostID: String,
+            name: String,
+            lanIPv4: String? = nil,
+            tailscaleHosts: [String] = [],
+            macAddress: String? = nil
+        ) {
+            self.hostID = hostID
+            self.name = name
+            let cleanLAN = lanIPv4?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.lanIPv4 = (cleanLAN?.isEmpty == false) ? cleanLAN : nil
+            self.tailscaleHosts = tailscaleHosts
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let cleanMAC = macAddress?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.macAddress = (cleanMAC?.isEmpty == false) ? cleanMAC : nil
+        }
+    }
+
+    private static let cloudMacsService = "com.jerrychaox.neosei.icloud-macs"
+
+    /// Publishes this Mac's non-relay reachability (LAN IPv4, Tailscale IPs, WoL MAC) to iCloud Keychain.
+    public static func publishCloudMac(_ mac: CloudMac) {
+        let account = "host.\(mac.hostID)"
+        let data = (try? JSONEncoder().encode(mac)) ?? Data()
+        if loadKeychainData(service: cloudMacsService, account: account, synchronizable: true) == data { return }
+        saveKeychainData(data, service: cloudMacsService, account: account, synchronizable: true)
+    }
+
+    /// Reads all Macs on the same Apple ID from iCloud Keychain (works even when Relay / iroh is disabled).
+    public static func cloudMacs() -> [CloudMac] {
+        var query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: cloudMacsService,
+            kSecAttrSynchronizable: kCFBooleanTrue!,
+            kSecReturnData: true,
+            kSecMatchLimit: kSecMatchLimitAll
+        ]
+        #if os(macOS)
+        query[kSecUseDataProtectionKeychain] = kCFBooleanTrue!
+        #endif
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let items = result as? [Data] else { return [] }
+        return items.compactMap { try? JSONDecoder().decode(CloudMac.self, from: $0) }
+    }
+
     // MARK: - iroh: this Mac's key, and every Mac on the same Apple ID
 
     public struct IrohMac: Codable, Hashable, Sendable {
@@ -102,12 +159,22 @@ public struct DeviceIdentity: Sendable {
         public let name: String
         /// Home relay URL hint where this Mac is reachable without requiring n0 DNS discovery.
         public let relayURL: String?
+        /// Optional routable public `ip:port` endpoints (e.g. global IPv6 or UPnP-mapped IPv4) for immediate direct P2P probing.
+        public let directAddresses: [String]?
 
-        public init(hostID: String, endpointID: String, name: String, relayURL: String? = nil) {
+        public init(
+            hostID: String,
+            endpointID: String,
+            name: String,
+            relayURL: String? = nil,
+            directAddresses: [String]? = nil
+        ) {
             self.hostID = hostID
             self.endpointID = endpointID
             self.name = name
             self.relayURL = relayURL
+            let clean = directAddresses?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            self.directAddresses = (clean?.isEmpty == false) ? clean : nil
         }
     }
 

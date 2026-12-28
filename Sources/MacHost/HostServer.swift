@@ -163,6 +163,7 @@ final class HostServer {
             }
             self.mediaServer = mediaServer
             self.server = server
+            publishCurrentCloudMac(lanIPv4: Self.primaryLANIPv4(), tailscaleHosts: currentTailscaleHosts(), macAddress: power.primaryMACAddress)
             startBonjourTXTMonitor()
             startSelfCheck()
             if IrohTunnel.isEnabled { startIroh() }
@@ -236,10 +237,26 @@ final class HostServer {
             hostID: trust.identity.deviceID,
             endpointID: endpointID,
             name: hostName,
-            relayURL: irohRelayURL
+            relayURL: irohRelayURL,
+            directAddresses: IrohTunnel.shared.localDirectAddresses
         )
         Task.detached {
             DeviceIdentity.publishIrohMac(mac)
+        }
+    }
+
+    /// Publishes relay-free reachability (LAN IPv4, Tailscale IPs, WoL MAC) to iCloud Keychain so same-Apple-ID
+    /// devices auto-discover this Mac over LAN or Tailscale even when Relay (iroh) is turned off.
+    private func publishCurrentCloudMac(lanIPv4: String?, tailscaleHosts: [String], macAddress: String?) {
+        let mac = DeviceIdentity.CloudMac(
+            hostID: trust.identity.deviceID,
+            name: hostName,
+            lanIPv4: lanIPv4,
+            tailscaleHosts: tailscaleHosts,
+            macAddress: macAddress
+        )
+        Task.detached {
+            DeviceIdentity.publishCloudMac(mac)
         }
     }
 
@@ -328,6 +345,7 @@ final class HostServer {
             irohEndpointID: irohEndpointID,
             irohRelayURL: irohRelayURL
         )
+        publishCurrentCloudMac(lanIPv4: lanIPv4, tailscaleHosts: tsHosts, macAddress: macAddress)
         hostLog.info("Updated Bonjour TXT ip4=\(lanIPv4 ?? "-", privacy: .public) ts=\(tsHosts.joined(separator: ","), privacy: .public) irohRelay=\(self.irohRelayURL ?? "-", privacy: .public)")
     }
 
