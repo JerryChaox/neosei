@@ -99,8 +99,8 @@ Every view in `MacHost` and `AppleClient` MUST follow these rules:
 - **iOS Client**: paired physical iPhone (`00008150-001E611C1439401C`).
 
 ## Release Checklist
-- **App Store Connect API credentials** (never commit secret values):
-  - **Local (for CLI / agent releases)**: `~/.appstoreconnect/neosei-asc.json` (`0600`, holds `key_id`, `issuer_id`, and `key_path` pointing to `~/.appstoreconnect/private_keys/AuthKey_54HDGYKH29.p8`).
+- **App Store Connect API credentials** (never commit or store plaintext JSON):
+  - **macOS Keychain (for local CLI / agent releases)**: Issuer ID is stored in Keychain under service `neosei-asc-issuer-id`, account `54HDGYKH29` (`security find-generic-password -s neosei-asc-issuer-id -a 54HDGYKH29 -w`), paired with `~/.appstoreconnect/private_keys/AuthKey_54HDGYKH29.p8`.
   - **Cloudflare Secrets Store** (`default_secrets_store`, store ID `16d51b403f21414c849e295dd7b5c686`, write-only from CLI / readable by bound Workers): `neosei_asc_issuer_id`, `neosei_asc_key_id`, `neosei_asc_private_key_p8_b64` (base64-encoded `.p8`).
 - **TestFlight → always update external `Beta` group**: Every time a new iOS/iPadOS build is uploaded (`make testflight`) and finishes processing (`VALID`), **always** update its `en-US` "What to Test" (`betaBuildLocalizations`), add the build to the external **`Beta`** TestFlight group (not just internal `Team`), and submit it to Beta App Review (`betaAppReviewSubmissions`) so public-link testers stay on the latest build.
 - **macOS release**: Run `make release-macos VERSION=x.y.z` (Developer ID sign + Apple notarize + staple + upload `Neosei.dmg` & `SHA256SUMS.txt` to GitHub Release `v<VERSION>`), update release notes, and install the notarized DMG on both the local MacBook and `macmini`.
