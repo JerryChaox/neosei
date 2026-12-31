@@ -64,7 +64,12 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private let lock = NSLock()
     private var stream: SCStream?
     private var scDisplay: SCDisplay?
-    private var streamConfig: SCStreamConfiguration?
+    private var activePixelFormat: OSType?
+    private var desiredShowsCursor: Bool
+    private var appliedShowsCursor: Bool
+    /// Serializes every `SCStream` control mutation (`updateConfiguration`, `updateContentFilter`, `stopCapture`)
+    /// so ScreenCaptureKit never serializes a configuration concurrently with another update or teardown.
+    private var streamOpTask: Task<Void, Never>?
     private var excludedWindowIDs: Set<CGWindowID>
     private var stopped = false
     private var forceKeyframe = true
@@ -103,6 +108,8 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let profile = StreamEncodingProfile.resolve(quality: quality, refreshRate: refreshRate)
         self.encodingProfile = profile
         self.showsCursor = showsCursor
+        self.desiredShowsCursor = showsCursor
+        self.appliedShowsCursor = showsCursor
         self.excludedWindowIDs = excludedWindowIDs
         self.sender = sender
         let abr = StreamBitrateController(profile: profile, isRelayed: isRelayed)
@@ -173,7 +180,7 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         return display.displayID
     }
 
-    private func startCapture(on display: SCDisplay, pixelFormat: OSType) async throws {
+    private func makeStreamConfiguration(pixelFormat: OSType, showsCursor: Bool) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
         config.width = width
         config.height = height
@@ -186,46 +193,64 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         config.sampleRate = 48_000
         config.channelCount = 2
         config.excludesCurrentProcessAudio = true
+        return config
+    }
 
-        let excludedIDs = lock.withLock { excludedWindowIDs }
+    private func enqueueStreamOp(_ work: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
+        lock.withLock {
+            let previous = streamOpTask
+            let next = Task {
+                await previous?.value
+                await work()
+            }
+            streamOpTask = next
+            return next
+        }
+    }
+
+    private func startCapture(on display: SCDisplay, pixelFormat: OSType) async throws {
+        let (initialShowsCursor, excludedIDs) = lock.withLock { (desiredShowsCursor, excludedWindowIDs) }
+        let config = makeStreamConfiguration(pixelFormat: pixelFormat, showsCursor: initialShowsCursor)
         let excludedWindows = try await Self.resolveExcludedWindows(ids: excludedIDs)
         let stream = SCStream(filter: SCContentFilter(display: display, excludingWindows: excludedWindows), configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
         try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
 
-        let alreadyStopped = lock.withLock {
-            if !stopped {
-                self.stream = stream
-                self.scDisplay = display
-                self.streamConfig = config
+        guard !lock.withLock({ stopped }) else { return }
+        try await stream.startCapture()
+
+        let (shouldStopNow, needsCursorSync) = lock.withLock { () -> (Bool, Bool) in
+            if stopped {
+                return (true, false)
             }
-            return stopped
+            self.stream = stream
+            self.scDisplay = display
+            self.activePixelFormat = pixelFormat
+            self.appliedShowsCursor = initialShowsCursor
+            return (false, self.desiredShowsCursor != initialShowsCursor)
         }
-        guard !alreadyStopped else { return }
-        do {
-            try await stream.startCapture()
-        } catch {
-            lock.withLock {
-                if self.stream === stream {
-                    self.stream = nil
-                    self.scDisplay = nil
-                    self.streamConfig = nil
-                }
-            }
-            throw error
-        }
-        if lock.withLock({ stopped }) {
+        if shouldStopNow {
             try? await stream.stopCapture()
+            return
+        }
+        if needsCursorSync {
+            scheduleCursorSync()
         }
     }
 
     func stop() async {
-        let stream = lock.withLock {
+        let (stream, pendingOp) = lock.withLock { () -> (SCStream?, Task<Void, Never>?) in
             stopped = true
             scDisplay = nil
-            defer { self.stream = nil }
-            return self.stream
+            activePixelFormat = nil
+            let currentStream = self.stream
+            self.stream = nil
+            let op = self.streamOpTask
+            self.streamOpTask = nil
+            return (currentStream, op)
         }
+        // Drain any in-flight SCStream configuration/filter update before stopping capture.
+        await pendingOp?.value
         try? await stream?.stopCapture()
         VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: .invalid)
         audioQueue.async { self.aacEncoder?.reset() }
@@ -268,25 +293,44 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     /// Returns `true` when every requested window ID was found and excluded (or stream is not started yet).
     @discardableResult
     func setExcludedWindowIDs(_ ids: Set<CGWindowID>) async -> Bool {
-        let target: (SCStream, SCDisplay)? = lock.withLock {
+        let hasLiveStream: Bool = lock.withLock {
             excludedWindowIDs = ids
-            guard !stopped, let stream, let scDisplay else { return nil }
-            return (stream, scDisplay)
+            return !stopped && stream != nil && scDisplay != nil
         }
-        guard let (stream, display) = target else { return true }
-        do {
-            let windows = try await Self.resolveExcludedWindows(ids: ids)
-            if !ids.isEmpty && windows.count < ids.count {
-                hostLog.warning("Curtain exclusion incomplete: found \(windows.count, privacy: .public)/\(ids.count, privacy: .public) window(s)")
-                return false
+        guard hasLiveStream else { return true }
+        let resultBox = LockedResult()
+        let op = enqueueStreamOp { [weak self] in
+            guard let self else { return }
+            let target: (SCStream, SCDisplay)? = self.lock.withLock {
+                guard !self.stopped, let stream = self.stream, let display = self.scDisplay else { return nil }
+                return (stream, display)
             }
-            let filter = SCContentFilter(display: display, excludingWindows: windows)
-            try await stream.updateContentFilter(filter)
-            return true
-        } catch {
-            hostLog.error("Failed to update SCContentFilter for Curtain Mode: \(error.localizedDescription, privacy: .public)")
-            return false
+            guard let (stream, display) = target else { return }
+            do {
+                let windows = try await Self.resolveExcludedWindows(ids: ids)
+                if !ids.isEmpty && windows.count < ids.count {
+                    hostLog.warning("Curtain exclusion incomplete: found \(windows.count, privacy: .public)/\(ids.count, privacy: .public) window(s)")
+                    resultBox.set(false)
+                    return
+                }
+                let stillLive = self.lock.withLock { !self.stopped && self.stream === stream }
+                guard stillLive else { return }
+                let filter = SCContentFilter(display: display, excludingWindows: windows)
+                try await stream.updateContentFilter(filter)
+            } catch {
+                hostLog.error("Failed to update SCContentFilter for Curtain Mode: \(error.localizedDescription, privacy: .public)")
+                resultBox.set(false)
+            }
         }
+        await op.value
+        return resultBox.get()
+    }
+
+    private final class LockedResult: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = true
+        func set(_ newValue: Bool) { lock.withLock { value = newValue } }
+        func get() -> Bool { lock.withLock { value } }
     }
 
     private static func resolveExcludedWindows(ids: Set<CGWindowID>) async throws -> [SCWindow] {
@@ -303,15 +347,39 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     /// Dynamically toggles remote cursor capture without restarting SCStream so macOS clients
     /// never show double cursors when hovering over local window edges, traffic lights, or floating chrome.
+    /// Builds an immutable `SCStreamConfiguration` snapshot per call and serializes all updates so
+    /// ScreenCaptureKit never races `serializeStreamProperties` against concurrent toggles or `stopCapture`.
     func setCursorVisible(_ visible: Bool) {
-        let pair: (SCStream, SCStreamConfiguration)? = lock.withLock {
-            guard !stopped, let stream, let config = streamConfig, config.showsCursor != visible else { return nil }
-            config.showsCursor = visible
-            return (stream, config)
+        let shouldSchedule: Bool = lock.withLock {
+            desiredShowsCursor = visible
+            return !stopped && stream != nil && activePixelFormat != nil && appliedShowsCursor != visible
         }
-        guard let (stream, config) = pair else { return }
-        Task {
-            try? await stream.updateConfiguration(config)
+        guard shouldSchedule else { return }
+        scheduleCursorSync()
+    }
+
+    private func scheduleCursorSync() {
+        _ = enqueueStreamOp { [weak self] in
+            guard let self else { return }
+            let snapshot: (SCStream, OSType, Bool)? = self.lock.withLock {
+                guard !self.stopped,
+                      let stream = self.stream,
+                      let pixelFormat = self.activePixelFormat,
+                      self.appliedShowsCursor != self.desiredShowsCursor else { return nil }
+                return (stream, pixelFormat, self.desiredShowsCursor)
+            }
+            guard let (stream, pixelFormat, visible) = snapshot else { return }
+            let config = self.makeStreamConfiguration(pixelFormat: pixelFormat, showsCursor: visible)
+            do {
+                try await stream.updateConfiguration(config)
+                self.lock.withLock {
+                    if self.stream === stream {
+                        self.appliedShowsCursor = visible
+                    }
+                }
+            } catch {
+                hostLog.warning("Failed to update cursor visibility on SCStream: \(error.localizedDescription, privacy: .public)")
+            }
         }
     }
 
