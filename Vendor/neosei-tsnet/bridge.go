@@ -492,10 +492,16 @@ func neosei_ts_open_proxy(targetIPC *C.char, targetPort C.uint16_t) C.uint16_t {
 	bridge.mu.Unlock()
 
 	go func() {
+		// Closing the listener must also retire accepted sockets. A late media dial
+		// from a discarded attempt would evict the replacement on the Mac.
+		proxyCtx, stop := context.WithCancel(context.Background())
 		defer func() {
+			stop()
 			ln.Close()
 			bridge.mu.Lock()
-			delete(bridge.proxies, localPort)
+			if bridge.proxies[localPort] == ln {
+				delete(bridge.proxies, localPort)
+			}
 			bridge.mu.Unlock()
 		}()
 		for {
@@ -505,13 +511,18 @@ func neosei_ts_open_proxy(targetIPC *C.char, targetPort C.uint16_t) C.uint16_t {
 			}
 			go func(lc net.Conn) {
 				defer lc.Close()
-				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+				ctx, cancel := context.WithTimeout(proxyCtx, 6*time.Second)
 				remoteConn, err := srv.Dial(ctx, "tcp", addr)
 				cancel()
 				if err != nil {
 					return
 				}
 				defer remoteConn.Close()
+				stopClosing := context.AfterFunc(proxyCtx, func() {
+					lc.Close()
+					remoteConn.Close()
+				})
+				defer stopClosing()
 				pipeBidirectional(lc, remoteConn)
 			}(localConn)
 		}

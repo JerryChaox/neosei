@@ -1,5 +1,6 @@
 import SharedCore
 import SwiftUI
+import TransportKit
 
 struct StreamView: View {
     let mac: MacEntry
@@ -36,7 +37,6 @@ struct StreamView: View {
     #endif
     @State private var isZoomed = false
     @State private var resetZoomToken = 0
-    @State private var wasBackgrounded = false
     /// Set by the user's own exit, so the "closed" pill does not flash while the view animates out.
     @State private var isExiting = false
     @Environment(\.scenePhase) private var scenePhase
@@ -126,14 +126,18 @@ struct StreamView: View {
             .onChange(of: scenePhase) { _, phase in
                 session.setAppActive(phase == .active)
                 if phase == .background {
-                    wasBackgrounded = true
+                    session.suspendForBackground()
                     #if os(iOS)
-                    session.stopTalking()
+                    directory.stopBrowsing()
                     #endif
-                } else if phase == .active, wasBackgrounded {
-                    wasBackgrounded = false
-                    session.resumeFromBackground()
                 }
+                #if os(iOS)
+                if phase == .active {
+                    // The gallery that normally refreshes routes is offscreen during a stream.
+                    directory.startBrowsing()
+                    Task { await EmbeddedTailscale.shared.refreshNow() }
+                }
+                #endif
             }
             .preferredColorScheme(.dark)
     }
@@ -189,6 +193,8 @@ struct StreamView: View {
                     },
                     onToggleChrome: toggleChrome
                 )
+                .id(session.videoSurfaceGeneration)
+                .onChange(of: session.videoSurfaceGeneration) { isZoomed = false }
                 .placed(in: layout.canvas)
                 if showsBar {
                     let bar = layout.bar.insetBy(dx: layout.chromeCornerInset, dy: 0)
@@ -303,6 +309,7 @@ struct StreamView: View {
     private var stage: some View {
         ZStack {
             VideoDecoderView(decoder: session.decoder) { session.updateViewport($0) }
+                .id(session.videoSurfaceGeneration)
             InputSurface(
                 session: session,
                 hideLocalCursor: isStreaming && !hoveringChrome,
@@ -337,7 +344,7 @@ struct StreamView: View {
 
     @ViewBuilder
     private var status: some View {
-        switch session.connectionState {
+        switch session.isRecoveringVideo ? .reconnecting : session.connectionState {
         case .idle, .connecting:
             ProgressView()
                 .controlSize(.large)

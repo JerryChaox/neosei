@@ -370,6 +370,58 @@ private func waitUntil(_ condition: @Sendable () -> Bool) async throws {
     #expect(nonces.count == total)
 }
 
+@Test func mediaEOFReportsOnceAndReplacementReceivesKeyframe() async throws {
+    let (hostCipher, clientCipher) = try cipherPair()
+    let server = MediaStreamServer()
+    defer { server.stop() }
+    server.setCipher(hostCipher)
+    let accepts = Counter()
+    try server.start(port: 0, onClientConnected: { accepts.increment() })
+    try await waitUntil { server.boundPort != nil }
+    let port = try #require(server.boundPort)
+    let closes = Counter()
+    let first = MediaStreamClient(host: "127.0.0.1", port: port, cipher: clientCipher)
+    defer { first.stop() }
+    let frames = FrameLog()
+    first.start(onClose: { closes.increment() }, onFrame: { frames.append($0) })
+    try await waitUntil { accepts.value == 1 }
+    try #require(accepts.value == 1)
+    server.sendFrame(payload: Data([1]), kind: .video, flags: [], timestampUs: 1)
+    try await waitUntil { frames.all.count == 1 }
+    try #require(frames.all.count == 1)
+    server.closeClient()
+    try await waitUntil { closes.value == 1 }
+    #expect(closes.value == 1)
+
+    let replacement = MediaStreamClient(host: "127.0.0.1", port: port, cipher: clientCipher)
+    replacement.start(onClose: { closes.increment() }, onFrame: { frames.append($0) })
+    try await waitUntil { accepts.value == 2 }
+    server.sendFrame(payload: Data([2]), kind: .video, flags: [.keyframe], timestampUs: 2)
+    try await waitUntil { frames.all.count == 2 }
+    #expect(frames.all.map(\.payload) == [Data([1]), Data([2])])
+    #expect(frames.all.last?.flags.contains(.keyframe) == true)
+    replacement.stop()
+    server.closeClient()
+    #expect(closes.value == 1)
+}
+
+@Test func unreadableEncryptedMediaReportsCloseWithoutDeliveringFrames() async throws {
+    let server = MediaStreamServer()
+    defer { server.stop() }
+    let accepts = Counter()
+    try server.start(port: 0, onClientConnected: { accepts.increment() })
+    try await waitUntil { server.boundPort != nil }
+    let port = try #require(server.boundPort)
+    let client = MediaStreamClient(host: "127.0.0.1", port: port, cipher: try cipherPair().client)
+    defer { client.stop() }
+    let closes = Counter()
+    client.start(onClose: { closes.increment() }, onFrame: { _ in Issue.record("Invalid media delivered") })
+    try await waitUntil { accepts.value == 1 }
+    server.sendFrame(payload: Data([1]), kind: .video, flags: [], timestampUs: 1)
+    try await waitUntil { closes.value == 1 }
+    #expect(closes.value == 1)
+}
+
 @Test func encryptedMediaStreamLoopback() async throws {
     let (hostCipher, clientCipher) = try cipherPair()
     let connected = LockedBox<Bool>()

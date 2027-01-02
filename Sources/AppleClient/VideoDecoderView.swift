@@ -9,7 +9,9 @@ import VideoToolbox
 /// `AVSampleBufferVideoRenderer`. All decode state lives on one serial queue.
 final class VideoStreamDecoder: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.neosei.client.decode", qos: .userInteractive)
+    @MainActor private weak var displayLayer: AVSampleBufferDisplayLayer?
     private var renderer: AVSampleBufferVideoRenderer?
+    private var suspended = false
     private var parameterSets: [Data] = []
     private var formatDescription: CMVideoFormatDescription?
     private var needsKeyframe = true
@@ -19,6 +21,8 @@ final class VideoStreamDecoder: @unchecked Sendable {
     private var renderedSinceFormatChange = 0
     private let frameSize = OSAllocatedUnfairLock<CGSize?>(initialState: nil)
 
+    @MainActor init() {}
+
     /// Pixel size of the picture being decoded, which a resize changes before the host says so.
     var pixelSize: CGSize? { frameSize.withLock { $0 } }
 
@@ -27,8 +31,14 @@ final class VideoStreamDecoder: @unchecked Sendable {
     /// Invoked on the decode queue when the renderer repeatedly fails on the current format (e.g. unsupported 4:4:4).
     var onDecodeFailure: (@Sendable () -> Void)?
 
-    func attach(_ renderer: AVSampleBufferVideoRenderer) {
-        queue.sync { self.renderer = renderer }
+    @MainActor func attach(_ layer: AVSampleBufferDisplayLayer) {
+        displayLayer = layer
+        let renderer = layer.sampleBufferRenderer
+        queue.sync {
+            let replacing = self.renderer != nil
+            self.renderer = renderer
+            if replacing, !suspended { flushAndRequestKeyframe(force: true) }
+        }
     }
 
     /// The picture on screen right now, at the Mac's own resolution.
@@ -44,23 +54,41 @@ final class VideoStreamDecoder: @unchecked Sendable {
         queue.async { self.process(frame) }
     }
 
-    /// Drops buffered frames and asks for a keyframe right away (returning to the foreground, a
-    /// new connection). Never throttled: a request swallowed here leaves the picture frozen.
-    func resync() {
+    /// v1 sends a fresh config before each IDR. Never reuse pre-suspension format state,
+    /// failure counts or queued frames as evidence that the new stream is working.
+    func reset(suspended: Bool = false) {
         queue.async {
-            self.flushAndRequestKeyframe(force: true)
+            self.suspended = suspended
+            self.renderer?.flush()
+            self.needsKeyframe = true
+            self.parameterSets = []
+            self.formatDescription = nil
+            self.frameSize.withLock { $0 = nil }
+            self.failuresForCurrentFormat = 0
+            self.renderedSinceFormatChange = 0
+            self.renderedFrames = 0
         }
     }
 
-    /// Frames handed to the renderer since the previous call.
-    func drainRenderedFrameCount() -> Int {
-        queue.sync {
+    /// Enqueueing can succeed while the layer is black. Wait for the renderer and its
+    /// layer before counting the first post-flush frame, even on a static desktop.
+    @MainActor func drainRenderedFrameCount() -> Int {
+        let visible = displayLayer?.isReadyForDisplay == true
+        return queue.sync {
+            guard !suspended, visible, let renderer, renderer.status == .rendering,
+                  !renderer.requiresFlushToResumeDecoding else { return 0 }
             defer { renderedFrames = 0 }
             return renderedFrames
         }
     }
 
+    /// Consulted only when the watchdog timed out after a flush and a fresh IDR request.
+    var rendererStalled: Bool {
+        queue.sync { renderedFrames > 0 || renderer?.status == .failed }
+    }
+
     private func process(_ frame: MediaReassembler.AssembledFrame) {
+        guard !suspended else { return }
         if frame.flags.contains(.config) {
             updateFormat(frame.payload)
             return
@@ -68,9 +96,9 @@ final class VideoStreamDecoder: @unchecked Sendable {
 
         guard let renderer else { return }
         if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
-            if renderer.status == .failed {
+            // iOS revoking the decoder also sets .failed. That says nothing about 4:4:4 support.
+            if !renderer.requiresFlushToResumeDecoding, renderedSinceFormatChange > 0 {
                 failuresForCurrentFormat += 1
-                renderedSinceFormatChange = 0
                 if failuresForCurrentFormat >= 2 {
                     failuresForCurrentFormat = 0
                     onDecodeFailure?()
@@ -86,7 +114,10 @@ final class VideoStreamDecoder: @unchecked Sendable {
         }
         guard let formatDescription,
               let sample = makeSampleBuffer(frame, format: formatDescription, isKeyframe: isKeyframe)
-        else { return }
+        else {
+            requestIDR()
+            return
+        }
 
         needsKeyframe = false
         renderer.enqueue(sample)
@@ -110,12 +141,15 @@ final class VideoStreamDecoder: @unchecked Sendable {
         if hadPreviousFormat {
             // Reset queued decode state on HEVC profile/chroma or resolution switches while keeping the last frame visible.
             renderer?.flush()
+            renderedFrames = 0
             needsKeyframe = true
         }
     }
 
     private func flushAndRequestKeyframe(force: Bool = false) {
         renderer?.flush()
+        renderedFrames = 0
+        renderedSinceFormatChange = 0
         needsKeyframe = true
         requestIDR(force: force)
     }
@@ -253,7 +287,7 @@ struct VideoDecoderView: NSViewRepresentable {
     func makeNSView(context: Context) -> SampleBufferView {
         let view = SampleBufferView()
         view.onMetrics = onMetrics
-        decoder.attach(view.displayLayer.sampleBufferRenderer)
+        decoder.attach(view.displayLayer)
         return view
     }
 

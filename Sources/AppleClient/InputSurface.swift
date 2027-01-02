@@ -173,7 +173,7 @@ final class StreamCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerD
 
         videoView.isUserInteractionEnabled = false
         scrollView.addSubview(videoView)
-        decoder.attach(videoView.displayLayer.sampleBufferRenderer)
+        decoder.attach(videoView.displayLayer)
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
         let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleTwoFingerTap))

@@ -336,7 +336,7 @@ public final class IrohTunnel: @unchecked Sendable {
     private var proxies: [UInt16: DispatchSourceRead] = [:]
     private var streams = 0
 
-    private let peers = Peers()
+    private let peers = IrohPeers()
 
     /// Live home relay URL this endpoint is currently connected to (nil until online).
     public var homeRelayURL: String? {
@@ -685,10 +685,16 @@ public final class IrohTunnel: @unchecked Sendable {
         }
         let localPort = UInt16(bigEndian: addr.sin_port)
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .global(qos: .userInitiated))
+        let proxyID = ObjectIdentifier(source)
         source.setEventHandler { [weak self] in
             while case let client = accept(fd, nil, nil), client >= 0 {
                 Socket.prepare(client)
-                Task { await self?.forward(client, to: endpointID, port: port) }
+                Task {
+                    guard let self else { close(client); return }
+                    await self.forward(client, to: endpointID, port: port, whileOpen: {
+                        self.lock.withLock { self.proxies[localPort].map(ObjectIdentifier.init) == proxyID }
+                    })
+                }
             }
         }
         source.setCancelHandler { close(fd) }
@@ -699,6 +705,13 @@ public final class IrohTunnel: @unchecked Sendable {
 
     public func closeProxy(_ localPort: UInt16) {
         lock.withLock { proxies.removeValue(forKey: localPort) }?.cancel()
+    }
+
+    /// A failed end-to-end probe supersedes QUIC's local closeReason, which can lag a
+    /// lost NAT mapping by tens of seconds. Other streams keep their own references.
+    public func invalidateConnection(to endpointID: String) async {
+        await peers.invalidate(endpointID)
+        updateCachedPath(nil, for: endpointID)
     }
 
     /// Last known selected path (Direct vs Relay) for a dialled peer, readable synchronously by route racers.
@@ -722,10 +735,12 @@ public final class IrohTunnel: @unchecked Sendable {
         return (selected.isRelay, selected.rttMs)
     }
 
-    private func forward(_ client: Int32, to endpointID: String, port: UInt16) async {
+    private func forward(_ client: Int32, to endpointID: String, port: UInt16,
+                         whileOpen: @escaping @Sendable () -> Bool) async {
         // A connection to a Mac that has since restarted still looks open until it times out; only the missing
         // answer gives it away, so drop it and dial once more.
         for attempt in 0..<2 {
+            guard whileOpen() else { break }
             var connection: Connection?
             do {
                 let ep = try await endpoint()
@@ -741,6 +756,7 @@ public final class IrohTunnel: @unchecked Sendable {
                     localSelection: selection
                 )
                 connection = dialled
+                guard whileOpen() else { break }
                 updateCachedPath(IrohPathInfo.classify(paths: dialled.paths()), for: endpointID)
                 if let discoveredRelay = await ep.remoteAddr(id: dialled.remoteId())?.relayUrl() {
                     rememberRelayHint(discoveredRelay, for: endpointID)
@@ -748,6 +764,9 @@ public final class IrohTunnel: @unchecked Sendable {
                 let (stream, answer) = try await Self.within(seconds: 3, abandon: { await Self.abandon($0.0) }) {
                     let stream = try await dialled.openBi()
                     do {
+                        // A delayed media dial from a discarded attempt would otherwise
+                        // reach the host and evict the new media socket.
+                        guard !Task.isCancelled, whileOpen() else { throw CancellationError() }
                         try await stream.send().writeAll(buf: Data([UInt8(port >> 8), UInt8(port & 0xFF)]))
                         return (stream, try await stream.recv().readExact(size: 1).first)
                     } catch {
@@ -755,11 +774,15 @@ public final class IrohTunnel: @unchecked Sendable {
                         throw error
                     }
                 }
-                guard answer == Self.reached else { break }
+                guard answer == Self.reached, whileOpen() else {
+                    await Self.abandon(stream)
+                    break
+                }
                 await Splice.run(fd: client, stream: stream)
                 close(client)
                 return
             } catch {
+                guard whileOpen() else { break }
                 irohLog.error("iroh dial \(endpointID.prefix(10), privacy: .public):\(port) failed: \(error.localizedDescription, privacy: .public)")
                 if attempt == 0, let connection {
                     await peers.drop(connection, of: endpointID)
@@ -799,7 +822,7 @@ public final class IrohTunnel: @unchecked Sendable {
     ) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             let once = Once(continuation)
-            Task {
+            let work = Task {
                 do {
                     let value = try await operation()
                     if !once.resume(.success(value)) { await abandon(value) }
@@ -809,7 +832,7 @@ public final class IrohTunnel: @unchecked Sendable {
             }
             Task {
                 try? await Task.sleep(for: .seconds(seconds))
-                once.resume(.failure(CancellationError()))
+                if once.resume(.failure(CancellationError())) { work.cancel() }
             }
         }
     }
@@ -1042,7 +1065,7 @@ private final class AddrWatcherBridge: AddrChangeCallback, @unchecked Sendable {
 }
 
 /// One QUIC connection per Mac, shared by every stream to it and redialled once it has closed.
-private actor Peers {
+actor IrohPeers {
     private var dials: [String: Task<Connection, Error>] = [:]
     private var connections: [String: Connection] = [:]
 
@@ -1058,9 +1081,7 @@ private actor Peers {
         peerDirectAddresses: [String],
         localSelection: IrohRelaySelection
     ) async throws -> Connection {
-        if let connection = established(endpointID) { return connection }
-        if let dial = dials[endpointID] { return try await dial.value }
-        let dial = Task {
+        try await connection(to: endpointID) {
             let id = try EndpointId.fromString(s: endpointID)
             let initialHint = IrohRelayPolicy.dialRelayHint(
                 customRelayURL: customRelayURL,
@@ -1090,11 +1111,27 @@ private actor Peers {
             try? connection.setReceiveWindow(count: Self.receiveWindow)
             return connection
         }
-        dials[endpointID] = dial
-        defer { if dials[endpointID] == dial { dials[endpointID] = nil } }
-        let connection = try await dial.value
-        connections[endpointID] = connection
+    }
+
+    func connection(to endpointID: String, dial: @escaping @Sendable () async throws -> Connection) async throws -> Connection {
+        if let connection = established(endpointID) { return connection }
+        let task = dials[endpointID] ?? Task(operation: dial)
+        dials[endpointID] = task
+        defer { if dials[endpointID] == task { dials[endpointID] = nil } }
+        let connection = try await task.value
+        // The FFI dial can finish after reset or invalidation. Never let a late waiter
+        // publish it over the replacement connection or reopen it after a drop.
+        if dials[endpointID] == task {
+            connections[endpointID] = connection
+        } else if connections[endpointID] !== connection {
+            throw CancellationError()
+        }
         return connection
+    }
+
+    func invalidate(_ endpointID: String) {
+        dials[endpointID] = nil
+        connections[endpointID] = nil
     }
 
     func reset() {

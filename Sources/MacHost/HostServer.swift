@@ -465,7 +465,7 @@ final class HostServer {
             resizeGeneration &+= 1
             let generation = resizeGeneration
             reconfigure { server in
-                guard generation == server.resizeGeneration else { return }
+                guard source === server.session, generation == server.resizeGeneration else { return }
                 await server.resize(to: spec.sanitized)
             }
         case let .input(event):
@@ -622,7 +622,9 @@ final class HostServer {
             pendingConnections[id] = nil
             if session != nil {
                 let displaced = activeClientID != pending.clientID
-                endSession(reason: displaced ? "Taken over by \(clientName)" : nil)
+                // A bare EOF makes the old window reconnect and take the stream straight back.
+                // An empty v1 bye closes a replaced session without showing an error.
+                endSession(reason: displaced ? "Taken over by \(clientName)" : "")
             } else {
                 mediaServer?.closeClient()
             }

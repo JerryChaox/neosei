@@ -625,7 +625,8 @@ final class StreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     private func send(_ sample: CMSampleBuffer) {
-        guard let block = CMSampleBufferGetDataBuffer(sample) else { return }
+        // Completing the old encoder during teardown can deliver callbacks after a takeover.
+        guard !lock.withLock({ stopped }), let block = CMSampleBufferGetDataBuffer(sample) else { return }
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
         let isKey = !(attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false)
         let pts = CMSampleBufferGetPresentationTimeStamp(sample)

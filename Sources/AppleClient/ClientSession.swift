@@ -50,6 +50,8 @@ final class ClientSession {
     static var isViewing: Bool { !live.isEmpty }
     #endif
     private(set) var activeRoute: ConnectionRoute
+    private(set) var isRecoveringVideo = false
+    private(set) var videoSurfaceGeneration = 0
     private(set) var fps = 0
     private(set) var rttMs: Int?
     /// Over iroh: whether the connection runs direct or through a relay right now.
@@ -120,6 +122,9 @@ final class ClientSession {
     @ObservationIgnored private let onUpdatedTailscaleHosts: (@MainActor (String, String, [String]) -> Void)?
     @ObservationIgnored private let onUpdatedIroh: (@MainActor (String, String, String, String?) -> Void)?
     @ObservationIgnored private var mediaClient: MediaStreamClient?
+    @ObservationIgnored private var mediaPort: UInt16?
+    @ObservationIgnored private var mediaRoute: TailnetRoute?
+    @ObservationIgnored private var reopeningMedia = false
     @ObservationIgnored private let proxies = TailnetProxies()
     @ObservationIgnored private var control: ControlSession?
     @ObservationIgnored private var probeTask: Task<Void, Never>?
@@ -134,13 +139,16 @@ final class ClientSession {
     @ObservationIgnored private var helloSent = false
     /// True after a stream was established, until the user or host ends it deliberately.
     @ObservationIgnored private var autoReconnect = false
-    @ObservationIgnored private var reconnectAttempt = 0
+    @ObservationIgnored private var retries = StreamRetries()
     @ObservationIgnored private var reconnectTask: Task<Void, Never>?
+    @ObservationIgnored private var attemptTimeout: Task<Void, Never>?
     @ObservationIgnored private var requestedSpec: DisplaySpec?
     @ObservationIgnored private var lastSentSpec: DisplaySpec?
     @ObservationIgnored private var viewportMetrics: ViewportMetrics?
+    @ObservationIgnored private var deferredViewport: ViewportMetrics?
     @ObservationIgnored private var resizeTask: Task<Void, Never>?
     @ObservationIgnored private var telemetryTask: Task<Void, Never>?
+    @ObservationIgnored private var watchdog: StreamWatchdog?
     @ObservationIgnored private var pingNonce: UInt64 = 0
 
     init(
@@ -178,6 +186,7 @@ final class ClientSession {
         case .connecting, .streaming, .reconnecting: return
         }
         reconnectTask?.cancel()
+        retries.reset()
         startAttempt(.connecting)
     }
 
@@ -198,7 +207,7 @@ final class ClientSession {
             mediaUDPPort: NeoseiProtocol.defaultMediaPort,
             forceTakeOver: true
         ))
-        startTelemetry()
+        startAttemptTimeout()
     }
 
     /// Reconnects presenting the code shown on the host; the host then remembers this device.
@@ -216,7 +225,7 @@ final class ClientSession {
     }
 
     func requestIDR() {
-        guard helloSent else { return }
+        guard helloSent, !retries.isSuspended else { return }
         control?.send(.requestIDR)
     }
 
@@ -225,10 +234,42 @@ final class ClientSession {
         control?.send(.setCursorVisible(visible))
     }
 
-    /// The decoder and the audio engine were starved or stopped while suspended.
-    func resumeFromBackground() {
-        decoder.resync()
-        audioPlayer.resumeIfRunning()
+    func suspendForBackground() {
+        retries.suspend()
+        reconnectTask?.cancel()
+        telemetryTask?.cancel()
+        watchdog = nil
+        #if os(iOS)
+        stopTalking()
+        #endif
+        switch connectionState {
+        case .connecting, .reconnecting:
+            // Neither the pending route race nor its deadline survives suspension.
+            teardown()
+        case .streaming:
+            decoder.reset(suspended: true)
+            audioPlayer.stop()
+        default:
+            break
+        }
+    }
+
+    private func resumeFromBackground() {
+        retries.resume()
+        switch connectionState {
+        case .streaming:
+            guard control != nil else { scheduleReconnect(); return }
+            audioPlayer.start()
+            reopeningMedia = false
+            probeStream()
+        case .connecting:
+            startAttempt(.connecting)
+        case .reconnecting, .failed:
+            // Only transport exhaustion leaves autoReconnect set. A host bye is final.
+            if autoReconnect { scheduleReconnect(immediately: true) }
+        default:
+            break
+        }
     }
 
     /// Clipboard monitoring only runs while the app is frontmost, so a backgrounded stream costs
@@ -237,10 +278,19 @@ final class ClientSession {
         guard active != isAppActive else { return }
         isAppActive = active
         if active {
+            if retries.isSuspended { resumeFromBackground() }
+            if let deferredViewport {
+                self.deferredViewport = nil
+                updateViewport(deferredViewport)
+            }
             audioPlayer.resumeIfRunning()
             syncLocalClipboardToHost()
             startClipboardMonitoring()
         } else {
+            #if os(iOS)
+            resizeTask?.cancel()
+            deferredViewport = viewportMetrics
+            #endif
             stopClipboardMonitoring()
         }
     }
@@ -315,6 +365,11 @@ final class ClientSession {
 
     /// The first metrics are applied immediately; later changes are debounced (rotation, window resize).
     func updateViewport(_ metrics: ViewportMetrics) {
+        #if os(iOS)
+        // A portrait app above a landscape stream can briefly change the hidden window's
+        // geometry. Debounce the last layout after activation, even if UIKit doesn't resend it.
+        guard isAppActive else { deferredViewport = metrics; return }
+        #endif
         viewportMetrics = metrics
         let highRefresh = metrics.maximumFramesPerSecond >= 120
         if highRefresh != supportsHighRefreshRate { supportsHighRefreshRate = highRefresh }
@@ -337,11 +392,17 @@ final class ClientSession {
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled, let self, spec != self.requestedSpec else { return }
             self.requestedSpec = spec
-            if self.helloSent {
-                self.lastSentSpec = spec
-                self.control?.send(.displayResize(spec))
-            }
+            self.sendResizeIfNeeded()
         }
+    }
+
+    /// Don't interrupt a foreground IDR probe with a virtual display rebuild. If it
+    /// fails, the new hello will already contain the latest geometry.
+    private func sendResizeIfNeeded() {
+        guard case .streaming = connectionState, !retries.isSuspended, watchdog?.isProbing != true,
+              let requestedSpec, requestedSpec != lastSentSpec else { return }
+        lastSentSpec = requestedSpec
+        control?.send(.displayResize(requestedSpec))
     }
 
     /// Remembered per kind of screen, so a fold never carries a phone's choice onto the open screen.
@@ -379,16 +440,12 @@ final class ClientSession {
         )
         guard spec != requestedSpec else { return }
         requestedSpec = spec
-        if helloSent {
-            lastSentSpec = spec
-            control?.send(.displayResize(spec))
-        } else {
-            sendHelloIfReady()
-        }
+        if helloSent { sendResizeIfNeeded() } else { sendHelloIfReady() }
     }
 
     private func handleDecodeFailure() {
-        guard effectiveStreamQuality == .sharpText, let viewportMetrics else { return }
+        guard !retries.isSuspended, watchdog?.isProbing != true, case .streaming = connectionState,
+              effectiveStreamQuality == .sharpText, let viewportMetrics else { return }
         chroma444Unavailable = true
         applySpecImmediately(for: viewportMetrics)
     }
@@ -512,8 +569,9 @@ final class ClientSession {
 
     private func startAttempt(_ state: ConnectionState) {
         teardown()
-        decoder.resync()
         connectionState = state
+        guard !retries.isSuspended else { return }
+        startAttemptTimeout()
         openControlChannel()
     }
 
@@ -614,7 +672,8 @@ final class ClientSession {
                     let step = auth.handle(message)
                     let hostID = auth.resolvedHostID
                     let hostName = auth.resolvedHostName
-                    Task { @MainActor in
+                    // Preserve the wire order, especially a deliberate bye followed by EOF.
+                    DispatchQueue.main.async {
                         guard let self, self.activeRace === race else { return }
                         if claim == .justWon {
                             self.promoteWinningProbe(sessionID)
@@ -630,7 +689,7 @@ final class ClientSession {
                 onClose: { [weak self] error in
                     let reason = error?.localizedDescription
                     let outcome = race.markClosed(sessionID)
-                    Task { @MainActor in
+                    DispatchQueue.main.async {
                         guard let self, self.activeRace === race else { return }
                         if let entry = self.pendingProbes.removeValue(forKey: sessionID) {
                             entry.proxy?.close()
@@ -696,21 +755,11 @@ final class ClientSession {
     }
 
     private func allProbesFailed(reason: String?) {
-        probeTask?.cancel()
-        probeTask = nil
         switch connectionState {
         case .closed, .failed, .pairingRequired, .sessionBusy:
             return
-        case .streaming, .reconnecting:
-            teardown()
+        case .streaming, .reconnecting, .idle, .connecting, .awaitingApproval:
             if autoReconnect {
-                scheduleReconnect()
-            } else {
-                connectionState = .failed(reason ?? "Disconnected")
-            }
-        case .idle, .connecting, .awaitingApproval:
-            if autoReconnect {
-                teardown()
                 scheduleReconnect()
             } else {
                 fail(reason ?? "Disconnected")
@@ -719,7 +768,7 @@ final class ClientSession {
     }
 
     private func sendHelloIfReady() {
-        guard mediaCipher != nil, !helloSent, let control, let spec = requestedSpec else { return }
+        guard !retries.isSuspended, mediaCipher != nil, !helloSent, let control, let spec = requestedSpec else { return }
         helloSent = true
         lastSentSpec = spec
         control.send(.hello(
@@ -728,7 +777,7 @@ final class ClientSession {
             display: spec,
             mediaUDPPort: NeoseiProtocol.defaultMediaPort
         ))
-        startTelemetry()
+        startAttemptTimeout()
     }
 
     private func handle(_ step: ClientAuth.Step) {
@@ -738,6 +787,7 @@ final class ClientSession {
         case .consumed:
             break
         case let .accepted(cipher):
+            if case .awaitingApproval = connectionState { connectionState = .connecting }
             mediaCipher = cipher
             pairingCode = nil
             invitedCode = false
@@ -745,6 +795,7 @@ final class ClientSession {
         case let .awaitingApproval(hostName):
             autoReconnect = false
             reconnectTask?.cancel()
+            attemptTimeout?.cancel()
             connectionState = .awaitingApproval(hostName: hostName)
         case let .rejected(hostName, invalidCode):
             if invalidCode, invitedCode {
@@ -782,16 +833,18 @@ final class ClientSession {
             if display.quality == .high, effectiveStreamQuality == .sharpText {
                 chroma444Unavailable = true
             }
+            isRecoveringVideo = connectionState == .reconnecting
             connectionState = .streaming(hostName: hostName)
             autoReconnect = true
-            reconnectAttempt = 0
             reconnectTask?.cancel()
+            attemptTimeout?.cancel()
+            mediaPort = hostMediaPort
+            guard !retries.isSuspended else { return }
             audioPlayer.start()
+            decoder.reset()
             openMediaChannel(port: hostMediaPort)
-            if let requestedSpec, requestedSpec != lastSentSpec {
-                lastSentSpec = requestedSpec
-                control?.send(.displayResize(requestedSpec))
-            }
+            startTelemetry(resuming: false)
+            sendResizeIfNeeded()
             learn(macAddress: macAddress)
             syncLocalClipboardToHost()
             startClipboardMonitoring()
@@ -811,8 +864,15 @@ final class ClientSession {
             if display.quality == .high, effectiveStreamQuality == .sharpText {
                 chroma444Unavailable = true
             }
-        case let .pong(_, clientSentAtUs, _):
+        case let .pong(nonce, clientSentAtUs, _):
+            guard nonce <= pingNonce, watchdog?.receivePong(nonce) == true else { return }
             rttMs = Int((Self.nowUs &- clientSentAtUs) / 1000)
+            // The host may close media just before a deliberate bye. Reopen only once,
+            // and only after the *same* control session answers a fresh ping.
+            if mediaClient == nil, !reopeningMedia, let mediaPort {
+                reopeningMedia = true
+                openMediaChannel(port: mediaPort)
+            }
         case let .clipboard(text):
             lastSyncedClipboard = text
             lastPasteboardChangeCount = Self.writeClipboard(text)
@@ -822,6 +882,7 @@ final class ClientSession {
             connectionState = reason.isEmpty ? .closed : .failed(reason)
         case let .sessionBusy(hostName, activeClientName):
             autoReconnect = false
+            attemptTimeout?.cancel()
             helloSent = false
             stopClipboardMonitoring()
             telemetryTask?.cancel()
@@ -850,51 +911,90 @@ final class ClientSession {
         connectionState = reason.map { .failed($0) } ?? .closed
     }
 
-    private static let maxReconnectAttempts = 6
-    private static let reconnectAttemptTimeout: Duration = .seconds(5)
+    /// Give route selection / authentication and the host's serialized display setup
+    /// independent deadlines. A new hello must not inherit the time spent dialling.
+    private func startAttemptTimeout() {
+        attemptTimeout?.cancel()
+        attemptTimeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(12))
+            guard let self, !Task.isCancelled, !self.retries.isSuspended else { return }
+            self.allProbesFailed(reason: "Connection timed out")
+        }
+    }
 
-    /// Backoff 0.5s → 1s → 2s → 4s (capped), up to six attempts; an attempt that doesn't
-    /// reach `welcome` in time counts as failed (e.g. a socket stuck waiting for a network).
-    private func scheduleReconnect() {
+    private func scheduleReconnect(immediately: Bool = false) {
         reconnectTask?.cancel()
         teardown()
-        guard reconnectAttempt < Self.maxReconnectAttempts else {
-            autoReconnect = false
+        connectionState = .reconnecting
+        guard !retries.isSuspended else { return }
+        guard let delay = retries.nextDelay() else {
             connectionState = .failed("Connection lost")
             return
         }
-        connectionState = .reconnecting
-        let delay = min(0.5 * Double(1 << reconnectAttempt), 4)
-        reconnectAttempt += 1
         reconnectTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(delay))
-            guard let self, !Task.isCancelled, self.connectionState == .reconnecting else { return }
-            self.startAttempt(.reconnecting)
-            try? await Task.sleep(for: Self.reconnectAttemptTimeout)
+            if !immediately { try? await Task.sleep(for: delay) }
+            guard let self, !Task.isCancelled else { return }
+            // A LAN stream can fall back to a cached iroh route after changing networks.
+            let targets = Set(self.candidatesProvider().map(\.target) + [self.activeTarget])
+            for case let .address(host, _) in targets {
+                if let endpointID = IrohTunnel.endpointID(fromHost: host) {
+                    await IrohTunnel.shared.invalidateConnection(to: endpointID)
+                }
+            }
             guard !Task.isCancelled, self.connectionState == .reconnecting else { return }
-            self.scheduleReconnect()
+            self.startAttempt(.reconnecting)
         }
     }
 
     private func fail(_ reason: String) {
+        autoReconnect = false
         teardown()
         connectionState = .failed(reason)
     }
 
-    private func openMediaChannel(port: UInt16) {
+    /// Discard everything decoded before suspension / EOF. A surviving control channel
+    /// can restore media with the existing session cipher without rebuilding the display.
+    private func probeStream() {
+        if mediaClient == nil { isRecoveringVideo = true }
+        decoder.reset()
+        startTelemetry(resuming: true)
+        if mediaClient != nil { requestIDR() }
+    }
+
+    private func closeMediaChannel() {
         mediaClient?.stop()
+        mediaClient = nil
+        mediaRoute?.close()
+        mediaRoute = nil
+    }
+
+    private func openMediaChannel(port: UInt16) {
+        closeMediaChannel()
         let host: String? = switch activeTarget {
         case let .address(addr, _): addr
         case .service: control?.remoteHostString
         }
-        guard let host else { return }
-        let route = TailnetRoute.resolve(host: host, port: port, using: activeTransport)
-        proxies.track(route)
+        guard let host, port != 0, let mediaCipher,
+              let route = TailnetRoute.open(host: host, port: port, using: activeTransport ?? .direct)
+        else { return }
+        mediaRoute = route
         let client = MediaStreamClient(host: route.host, port: route.port, cipher: mediaCipher)
         mediaClient = client
         client.start(
-            onReady: { [weak self] in
-                Task { @MainActor in self?.requestIDR() }
+            onReady: { [weak self, weak client] in
+                Task { @MainActor in
+                    guard let self, let client, self.mediaClient === client else { return }
+                    self.requestIDR()
+                }
+            },
+            onClose: { [weak self, weak client] in
+                Task { @MainActor in
+                    guard let self, let client, self.mediaClient === client else { return }
+                    self.closeMediaChannel()
+                    // A second EOF must not extend the probe deadline or race a host bye.
+                    guard !self.retries.isSuspended, !self.reopeningMedia else { return }
+                    self.probeStream()
+                }
             },
             onFrame: { [decoder, audioPlayer] frame in
                 if frame.kind == .audio {
@@ -907,6 +1007,9 @@ final class ClientSession {
     }
 
     private func teardown() {
+        attemptTimeout?.cancel()
+        watchdog = nil
+        isRecoveringVideo = false
         stopClipboardMonitoring()
         #if os(iOS)
         stopTalking()
@@ -940,8 +1043,10 @@ final class ClientSession {
         let control = self.control
         self.control = nil
         control?.close()
-        mediaClient?.stop()
-        mediaClient = nil
+        closeMediaChannel()
+        mediaPort = nil
+        reopeningMedia = false
+        decoder.reset(suspended: true)
         activeTransport = nil
         proxies.closeAll()
         audioPlayer.stop()
@@ -952,15 +1057,41 @@ final class ClientSession {
         irohPath = nil
     }
 
-    private func startTelemetry() {
+    private func sendPing() {
+        pingNonce &+= 1
+        control?.send(.ping(nonce: pingNonce, sentAtUs: Self.nowUs))
+    }
+
+    private func startTelemetry(resuming: Bool) {
         telemetryTask?.cancel()
+        watchdog = StreamWatchdog(firstPing: pingNonce &+ 1, resuming: resuming)
+        sendPing()
         telemetryTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, !Task.isCancelled else { return }
                 self.fps = self.decoder.drainRenderedFrameCount()
-                self.pingNonce &+= 1
-                self.control?.send(.ping(nonce: self.pingNonce, sentAtUs: Self.nowUs))
+                switch self.watchdog?.check(videoAdvanced: self.mediaClient != nil && self.fps > 0) {
+                case .reconnect:
+                    // A layer that stayed black despite receiving samples must not be
+                    // reused for every retry. Ordinary network drops keep the canvas.
+                    if self.fps == 0, self.decoder.rendererStalled {
+                        self.videoSurfaceGeneration &+= 1
+                    }
+                    self.scheduleReconnect()
+                    return
+                case .requestKeyframe:
+                    self.requestIDR()
+                default:
+                    break
+                }
+                if self.watchdog?.hasRecovered == true {
+                    self.retries.reset()
+                    self.reopeningMedia = false
+                    self.isRecoveringVideo = false
+                    self.sendResizeIfNeeded()
+                }
+                self.sendPing()
                 if self.activeRoute == .iroh, case let .address(host, _) = self.activeTarget,
                    let endpointID = IrohTunnel.endpointID(fromHost: host) {
                     let path = await IrohTunnel.shared.path(to: endpointID)

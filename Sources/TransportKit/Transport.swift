@@ -802,6 +802,7 @@ public final class MediaStreamClient: @unchecked Sendable {
     private let cipher: SessionCipher?
     private let lock = NSLock()
     private var stopped = false
+    private var onClose: (@Sendable () -> Void)?
     private var isStopped: Bool { lock.withLock { stopped } }
 
     public init(host: String, port: UInt16 = NeoseiProtocol.defaultMediaPort, cipher: SessionCipher? = nil) {
@@ -811,20 +812,26 @@ public final class MediaStreamClient: @unchecked Sendable {
         self.connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!, using: params)
     }
 
+    /// Reports an unexpected end (including EOF and invalid encrypted frames) once. A local stop is silent.
     public func start(
         onReady: (@Sendable () -> Void)? = nil,
+        onClose: (@Sendable () -> Void)? = nil,
         onFrame: @escaping @Sendable (MediaReassembler.AssembledFrame) -> Void
     ) {
+        let shouldStart = lock.withLock {
+            guard !stopped else { return false }
+            self.onClose = onClose
+            return true
+        }
+        guard shouldStart else { return }
         connection.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
+            guard let self, !self.isStopped else { return }
             switch state {
             case .ready:
                 onReady?()
                 self.receiveNextFrame(onFrame: onFrame)
-            case .failed:
-                self.stop()
-            case .cancelled:
-                self.lock.withLock { self.stopped = true }
+            case .failed, .cancelled:
+                self.finish()
             default:
                 break
             }
@@ -833,8 +840,17 @@ public final class MediaStreamClient: @unchecked Sendable {
     }
 
     public func stop() {
-        lock.withLock { stopped = true }
+        finish(notify: false)
+    }
+
+    private func finish(notify: Bool = true) {
+        let callback = lock.withLock {
+            stopped = true
+            defer { onClose = nil }
+            return onClose
+        }
         connection.cancel()
+        if notify { callback?() }
     }
 
     private func receiveNextFrame(onFrame: @escaping @Sendable (MediaReassembler.AssembledFrame) -> Void) {
@@ -845,42 +861,40 @@ public final class MediaStreamClient: @unchecked Sendable {
             // End of stream, an error, or a header that isn't one: a byte stream can't be resynchronized.
             guard error == nil, let data, data.count == hdrSize,
                   let header = MediaPacketHeader.deserialize(data) else {
-                self.stop()
+                self.finish()
                 return
             }
             let len = Int(header.payloadLength)
             guard len > 0, len <= 16 * 1024 * 1024 else {
-                self.stop()
+                self.finish()
                 return
             }
             self.connection.receive(minimumIncompleteLength: len, maximumLength: len) { [weak self] payload, _, isComplete, err in
                 guard let self, !self.isStopped else { return }
-                guard err == nil else {
-                    self.stop()
+                guard err == nil, let payload, payload.count == len else {
+                    self.finish()
                     return
                 }
-                if let payload, payload.count == len {
-                    let plain: Data
-                    if let cipher = self.cipher {
-                        guard let opened = try? cipher.open(payload) else {
-                            self.stop()
-                            return
-                        }
-                        plain = opened
-                    } else {
-                        plain = payload
+                let plain: Data
+                if let cipher = self.cipher {
+                    guard let opened = try? cipher.open(payload) else {
+                        self.finish()
+                        return
                     }
-                    let frame = MediaReassembler.AssembledFrame(
-                        kind: header.kind,
-                        flags: header.flags,
-                        frameSeq: header.frameSeq,
-                        timestampUs: header.timestampUs,
-                        payload: plain
-                    )
-                    onFrame(frame)
+                    plain = opened
+                } else {
+                    plain = payload
                 }
+                guard !self.isStopped else { return }
+                onFrame(MediaReassembler.AssembledFrame(
+                    kind: header.kind,
+                    flags: header.flags,
+                    frameSeq: header.frameSeq,
+                    timestampUs: header.timestampUs,
+                    payload: plain
+                ))
                 if isComplete {
-                    self.stop()
+                    self.finish()
                 } else {
                     self.receiveNextFrame(onFrame: onFrame)
                 }
